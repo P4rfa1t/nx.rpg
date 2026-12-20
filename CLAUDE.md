@@ -6,7 +6,10 @@
 
 ## Claude Code Working Notes
 
-- **Language**: Primary documentation and user communication in this repository are in **Simplified Chinese** (with standard English technical identifiers, paths, and code comments). Match the language of existing docs when editing `docs/` or `README.md`.
+- **Language**: Follow the user's language in conversation. Use English for the main README and maintainer guidance. Maintain the linked Simplified Chinese README alongside the English one. Retain the language of other existing engineering documents unless asked to translate them.
+- **Start here**: Read `docs/HANDOFF.md` for the current implementation and verification boundaries. Check the working tree before editing; other sessions may share it. Do not discard unrelated changes.
+- **UI review**: Render production LVGL views with synthetic data and show the resulting screenshots before deployment. Distinguish host rendering from a real Switch capture. Do not infer permission to deploy, commit or publish from a preview request.
+- **Releases**: Use neutral feature and fix descriptions in commit messages and release notes. Do not include game names or private test data. Verify the release target and both assets before calling a release complete.
 - **Single Source of Truth**: Keep shared architecture rules, directory layout, and commands in `AGENTS.md`. Only place Claude-specific workflow preferences here so the two files never drift.
 - **Scope Discipline**:
   - Do not clone or check in upstream core repositories (`EasyRPG/Player`, `TooTallNate/nx.js`, `mkxp-z/mkxp-z`) unless the user explicitly asks to bootstrap/build them — `third_party/` is intentionally gitignored.
