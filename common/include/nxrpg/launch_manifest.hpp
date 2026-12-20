@@ -4,8 +4,8 @@
 #include <filesystem>
 #include <optional>
 #include <string>
-#include <vector>
 
+#include "nxrpg/controller_bindings.hpp"
 #include "nxrpg/types.hpp"
 
 namespace nxrpg {
@@ -48,10 +48,9 @@ struct LaunchManifest {
     bool show_fps = false;
   } video;
 
-  struct InputSection {
+  struct InputSection : ControllerBindings {
     std::string profile = "default";
     bool swap_confirm_cancel = false;
-    std::vector<std::string> exit_combo = {"L", "R", "PLUS"};
   } input;
 
   struct CoreOptionsSection {

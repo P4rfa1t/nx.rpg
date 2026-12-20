@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "nx.rpg Archive Install Receipt (ZIP, RAR, 7Z)",
+  "description": "Launcher-local, disposable cache under cache/zip-installs/<game_id>.json. This is not used by the game cores.",
+  "type": "object",
+  "required": ["schemaVersion", "archive", "archiveSize", "archiveMtime", "title", "engine"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "archive": { "type": "string", "minLength": 1 },
+    "archiveSize": { "type": "integer", "minimum": 0 },
+    "archiveMtime": { "type": "string", "pattern": "^-?[0-9]+$" },
+    "title": { "type": "string" },
+    "engine": { "enum": ["rm2k", "rm2k3", "rmxp", "rmvx", "rmvxa", "rmmv", "rmmz"] }
+  },
+  "additionalProperties": false
+}

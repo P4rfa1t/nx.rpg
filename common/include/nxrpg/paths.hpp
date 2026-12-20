@@ -9,6 +9,24 @@
 
 namespace nxrpg::paths {
 
+// Serialized paths always use UTF-8 and forward slashes, including on Windows.
+inline std::string utf8(const std::filesystem::path& path) {
+#ifdef _WIN32
+  const auto bytes = path.generic_u8string();
+  return {reinterpret_cast<const char*>(bytes.data()), bytes.size()};
+#else
+  return path.generic_string();
+#endif
+}
+
+inline std::filesystem::path from_utf8(std::string_view bytes) {
+#ifdef _WIN32
+  return std::filesystem::path(std::u8string(bytes.begin(), bytes.end()));
+#else
+  return std::filesystem::path(bytes);
+#endif
+}
+
 inline constexpr std::string_view kSdRoot          = "sdmc:/switch/nx.rpg";
 inline constexpr std::string_view kLauncherNro     = "sdmc:/switch/nx.rpg/nx.rpg.nro";
 inline constexpr std::string_view kCoresDir        = "sdmc:/switch/nx.rpg/cores";

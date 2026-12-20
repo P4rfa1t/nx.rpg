@@ -83,7 +83,11 @@ bool Logger::open_file(const std::filesystem::path& log_path) {
     std::filesystem::create_directories(log_path.parent_path(), ec);
   }
 
-  FILE* fp = std::fopen(log_path.string().c_str(), "ab");
+#ifdef _WIN32
+  FILE* fp = _wfopen(log_path.c_str(), L"ab");
+#else
+  FILE* fp = std::fopen(log_path.c_str(), "ab");
+#endif
   if (!fp) {
     log_path_.clear();
     return false;

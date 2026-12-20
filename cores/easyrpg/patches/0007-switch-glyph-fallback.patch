@@ -1,0 +1,152 @@
+--- a/src/font.cpp
++++ b/src/font.cpp
+@@ -58,7 +58,25 @@
+ #include "game_clock.h"
+ 
+ // Static variables.
++#include "glyph_support.hpp"
++extern std::string nxGlyphLog, nxGlyphEngine;
+ namespace {
++    struct GlyphTrace {
++        static const GlyphTrace *current;
++        const GlyphTrace *parent;
++        const std::string &name;
++        explicit GlyphTrace(const std::string &n) : parent(current), name(n) { current = this; }
++        ~GlyphTrace() { current = parent; }
++    };
++    const GlyphTrace *GlyphTrace::current = nullptr;
++	const BitmapFontGlyph *nxrpg_symbol(char32_t code) {
++		static const BitmapFontGlyph symbols[] = {
++#include "glyph_rows.hpp"
++		};
++		for (const auto &symbol : symbols) if (symbol.code == code) return &symbol;
++		return nullptr;
++	}
++
+ 	template <typename T>
+ 	BitmapFontGlyph const* find_glyph(const T& glyphset, char32_t code) {
+ 		auto iter = std::lower_bound(std::begin(glyphset), std::end(glyphset), code);
+@@ -77,7 +95,14 @@
+ 			return wqy;
+ 		}
+ 		else {
+-			Output::Debug("glyph not found: {:#x}", uint32_t(code));
++			if (auto *symbol = nxrpg_symbol(code)) return symbol;
++            static nxglyph::MissLog misses;
++            if (misses.first(code)) {
++                std::string tried;
++                for (auto *t = GlyphTrace::current; t; t = t->parent) tried = t->name + "," + tried;
++                nxglyph::MissLog::write(code, nxGlyphEngine.c_str(),
++                    tried + "Shinonome Gothic,Baekmuk,WenQuanYi,nx.rpg Symbols", nxGlyphLog.c_str());
++            }
+ 			return &BITMAPFONT_REPLACEMENT_GLYPH;
+ 		}
+ 	}
+@@ -280,6 +305,7 @@
+ {}
+ 
+ Rect BitmapFont::vGetSize(char32_t glyph) const {
++	GlyphTrace trace(name);
+ 	auto bm_glyph = func(glyph);
+ 	size_t units = bm_glyph->is_full ? 2 : 1;
+ 	return {0, 0, static_cast<int>(units * HALF_WIDTH), HEIGHT};
+@@ -291,6 +317,7 @@
+ 	if (EP_UNLIKELY(!glyph_bm)) {
+ 		glyph_bm = Bitmap::Create(nullptr, FULL_WIDTH, HEIGHT, 0, DynamicFormat(8, 8, 0, 8, 0, 8, 0, 8, 0, PF::Alpha));
+ 	}
++	GlyphTrace trace(name);
+ 	auto bm_glyph = func(glyph);
+ 	auto width = bm_glyph->is_full ? FULL_WIDTH : HALF_WIDTH;
+ 
+@@ -441,14 +468,22 @@
+ 	return face;
+ }
+ 
++static bool missingGlyph(FT_Face face, FT_UInt index, char32_t cp) {
++    if (!index) return true;
++    if (!nxglyph::symbol(cp)) return false;
++    return FT_Load_Glyph(face, index, FT_LOAD_DEFAULT) != FT_Err_Ok ||
++           !face->glyph->metrics.width || !face->glyph->metrics.height;
++}
++
+ Rect FTFont::vGetSize(char32_t glyph) const {
+ 	auto glyph_index = FT_Get_Char_Index(face, glyph);
+ 
+-	if (glyph_index == 0) {
++	if (missingGlyph(face, glyph_index, glyph)) {
++		GlyphTrace trace(name);
+ 		if (fallback_font) {
+ 			return fallback_font->vGetSize(glyph);
+ 		} else {
+-			return {0, 0, 0, current_style.size};
++			return Font::DefaultBitmapFont()->vGetSize(glyph);
+ 		}
+ 	}
+ 
+@@ -498,11 +533,12 @@
+ Font::GlyphRet FTFont::vRender(char32_t glyph) const {
+ 	auto glyph_index = FT_Get_Char_Index(face, glyph);
+ 
+-	if (glyph_index == 0) {
++	if (missingGlyph(face, glyph_index, glyph)) {
++		GlyphTrace trace(name);
+ 		if (fallback_font) {
+ 			return fallback_font->vRender(glyph);
+ 		} else {
+-			return { {}, {0, current_style.size}, {0, 0}, false };
++			return Font::DefaultBitmapFont()->vRender(glyph);
+ 		}
+ 	}
+ 
+@@ -626,7 +662,7 @@
+ 		auto& info = glyph_info[i];
+ 		auto& pos = glyph_pos[i];
+ 
+-		if (info.codepoint == 0) {
++		if (missingGlyph(face, info.codepoint, txt[info.cluster])) {
+ 			auto s = vGetSize(txt[info.cluster]);
+ 			advance.x = s.width;
+ 			advance.y = s.height;
+--- a/src/platform/switch/main.cpp
++++ b/src/platform/switch/main.cpp
+@@ -128,6 +128,7 @@
+ }
+ #endif
+ 
++std::string nxGlyphLog, nxGlyphEngine;
+ namespace {
+ 	int nxlinkSocket = -1;
+ 	bool is_nro = true;
+@@ -268,6 +269,8 @@
+ 
+ 		nxrpg_return_to = ExtractJsonString(json, "returnTo");
+ 		nxrpg_log_path = ExtractJsonString(json, "logPath");
++        nxGlyphLog = nxrpg_log_path;
++        nxGlyphEngine = ExtractJsonString(json, "engine") == "rm2k3" ? "rm2k3" : "rm2k";
+ 		nxrpg_game_id = ExtractJsonString(json, "id");
+ 		std::string content_root = ExtractJsonString(json, "contentRoot");
+ 		std::string save_path = ExtractJsonString(json, "savePath");
+--- a/src/player.cpp
++++ b/src/player.cpp
+@@ -1149,7 +1149,10 @@
+ 		auto ft = Font::CreateFtFont(std::move(gothic), 12, false, false);
+ 		player_config.font1.SetLocked(ft != nullptr);
+ 		if (ft) {
++			// A bundled game face wins; retain the configured font behind it.
++			auto previous = Font::Default(false);
+ 			Font::SetDefault(ft, false);
++			if (previous && previous != ft) ft->SetFallbackFont(previous);
+ 		}
+ 	}
+ 
+@@ -1158,7 +1161,10 @@
+ 		auto ft = Font::CreateFtFont(std::move(mincho), 12, false, false);
+ 		player_config.font2.SetLocked(ft != nullptr);
+ 		if (ft) {
++			// A bundled game face wins; retain the configured font behind it.
++			auto previous = Font::Default(true);
+ 			Font::SetDefault(ft, true);
++			if (previous && previous != ft) ft->SetFallbackFont(previous);
+ 		}
+ 	}
+ #endif

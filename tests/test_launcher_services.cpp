@@ -4,6 +4,8 @@
 #include "launcher/services/environment_doctor.hpp"
 #include "launcher/services/i18n_service.hpp"
 #include "launcher/services/library_service.hpp"
+#include "launcher/views/game_grid_tab.hpp"
+#include "nxrpg/config_merger.hpp"
 #include "nxrpg/launch_manifest.hpp"
 #include "nxrpg/paths.hpp"
 #include "test_common.hpp"
@@ -45,6 +47,16 @@ int main() {
     NXRPG_CHECK(loaded.video.integer_scale == true);
     NXRPG_CHECK(loaded.library.max_scan_depth == 3);
     NXRPG_CHECK(loaded.library.sort_order == "title");
+    NXRPG_CHECK(!loaded.legacy_warn_on_applet_mode.has_value());
+
+    const auto legacy_sd = sd / "legacy-album-config";
+    test::write_bytes(legacy_sd / "config/global.json", R"({"warnOnAppletMode":false})");
+    auto legacy = ConfigService::load_global(legacy_sd);
+    NXRPG_CHECK(legacy.legacy_warn_on_applet_mode == false);
+    legacy.video.show_fps = true;
+    NXRPG_CHECK(ConfigService::save_global(legacy_sd, legacy));
+    legacy = ConfigService::load_global(legacy_sd);
+    NXRPG_CHECK(legacy.video.show_fps && legacy.legacy_warn_on_applet_mode == false);
 
     PerGameConfig pg;
     pg.display_title = "Custom Title";
@@ -60,9 +72,59 @@ int main() {
     NXRPG_CHECK(loaded_pg.easyrpg_disable_rtp == true);
   }
 
+  // Controller changes are retained across reloads; reset removes only the override.
+  {
+    const auto controller_sd = sd / "controller-test";
+    constexpr std::string_view id = "controller-mv";
+    const auto global_path = controller_sd / "config/global.json";
+    const auto game_path = controller_sd / "config/games/controller-mv.json";
+    nxrpg::test::write_bytes(global_path, R"({"input":{"exitCombo":["L","R","MINUS"]}})");
+    auto global = ConfigService::load_global(controller_sd);
+    NXRPG_CHECK(global.input.menu == "X" && !global.input.swap_confirm_cancel);
+    NXRPG_CHECK(global.input.exit_combo == (std::vector<std::string>{"L", "R", "MINUS"}));
+    global.input.menu = "ZR";
+    global.input.page_up = "ZL";
+    global.input.page_down = "RSTICK";
+    global.input.auxiliary = "LSTICK";
+    NXRPG_CHECK(ConfigService::save_global(controller_sd, global));
+
+    PerGameConfig config;
+    config.controller.menu = "Y";
+    config.controller.auxiliary = "X";
+    config.controller.exit_combo = std::vector<std::string>{"ZL", "ZR"};
+    NXRPG_CHECK(ConfigService::save_per_game(controller_sd, id, config));
+    DetectedGame game;
+    game.id = id;
+    game.engine = EngineKind::Rmmv;
+    auto build = [&] { return ConfigMerger::build_launch_manifest(game, global_path, game_path, "controller"); };
+    auto manifest = build();
+    NXRPG_CHECK(manifest.input.menu == "Y" && manifest.input.auxiliary == "X");
+    NXRPG_CHECK(manifest.input.page_up == "ZL" && manifest.input.page_down == "RSTICK");
+    NXRPG_CHECK(manifest.input.exit_combo == (std::vector<std::string>{"ZL", "ZR"}));
+
+    auto reloaded = ConfigService::load_per_game(controller_sd, id);
+    NXRPG_CHECK(reloaded.controller.menu == "Y" && reloaded.controller.auxiliary == "X" &&
+                reloaded.controller.exit_combo == config.controller.exit_combo);
+    reloaded.controller.menu.reset();
+    reloaded.controller.exit_combo.reset();
+    NXRPG_CHECK(ConfigService::save_per_game(controller_sd, id, reloaded));
+    reloaded = ConfigService::load_per_game(controller_sd, id);
+    NXRPG_CHECK(!reloaded.controller.menu && !reloaded.controller.exit_combo && reloaded.controller.auxiliary == "X");
+
+    global = ConfigService::load_global(controller_sd);
+    NXRPG_CHECK(global.input.menu == "ZR" && global.input.auxiliary == "LSTICK");
+    global.input.menu = "MINUS";
+    global.input.exit_combo = {"LSTICK", "RSTICK"};
+    NXRPG_CHECK(ConfigService::save_global(controller_sd, global));
+    manifest = build();
+    NXRPG_CHECK(manifest.input.menu == "MINUS" && manifest.input.auxiliary == "X");
+    NXRPG_CHECK(manifest.input.exit_combo == (std::vector<std::string>{"LSTICK", "RSTICK"}));
+  }
+
   // 2. LibraryService full scan + cache persistence + incremental refresh
   {
     const auto g1 = sd / "games/SampleMV";
+    nxrpg::test::write_bytes(g1 / "www/index.html", "<script src=main.js></script>");
     nxrpg::test::write_bytes(g1 / "www/js/rpg_core.js", "// mv");
     nxrpg::test::write_bytes(g1 / "www/data/System.json", R"({"gameTitle":"Alpha MV"})");
     nxrpg::test::write_bytes(g1 / "www/img/titles1/Title.png", "PNG");
@@ -102,6 +164,44 @@ int main() {
     }
   }
 
+  // Library filters combine title, favorite, engine and the recent tab's eligibility.
+  {
+    views::GameGridFilterState filters;
+    LibraryEntry entry;
+    entry.game.id = "folder-name";
+    entry.game.title = "RPG 废都物语 Chronicle";
+    entry.game.engine = EngineKind::Rmmv;
+    NXRPG_CHECK(filters.matches(entry, false));
+    NXRPG_CHECK(!filters.matches(entry, true));
+
+    filters.title_query = "rpg 废都";
+    NXRPG_CHECK(filters.matches(entry, false));
+    filters.title_query = "物语 cHRON";
+    NXRPG_CHECK(filters.matches(entry, false));
+    filters.title_query = "folder-name";
+    NXRPG_CHECK(!filters.matches(entry, false));  // Search visible titles, not folder IDs.
+    filters.title_query = "物語";
+    NXRPG_CHECK(!filters.matches(entry, false));  // No implicit simplified/traditional conversion.
+
+    filters.title_query = "都物语";
+    filters.engine = EngineKind::Rmmv;
+    filters.favorites_only = true;
+    entry.last_played_at = 1;
+    NXRPG_CHECK(!filters.matches(entry, true));  // Played, but not a favorite.
+    entry.favorite = true;
+    entry.last_played_at = 0;
+    NXRPG_CHECK(filters.matches(entry, true));  // Favorites are eligible even if never played.
+    filters.engine = EngineKind::Rm2k;
+    NXRPG_CHECK(!filters.matches(entry, false));
+
+    NXRPG_CHECK(filters.is_filtered());
+    filters.clear();
+    NXRPG_CHECK(!filters.is_filtered());
+    NXRPG_CHECK(filters.matches(entry, true));
+    entry.favorite = false;
+    NXRPG_CHECK(!filters.matches(entry, true));  // Clearing doesn't change recent-tab semantics.
+  }
+
   // 3. CoreDispatcher precheck & dispatch
   {
     LibraryService svc(sd);
@@ -121,21 +221,79 @@ int main() {
     nxrpg::test::write_bytes(sd / "cores/nxjs-mvz.nro", "NRO0");
     nxrpg::test::write_bytes(sd / "cores/easyrpg.nro", "NRO0");
 
-    // Applet mode warning for nxjs-mvz
-    auto r2 = CoreDispatcher::precheck(mv_game, MemoryExecutionMode::AppletRestrictedRam, sd);
-    NXRPG_CHECK(r2.status == LaunchPrecheckStatus::WarnAppletModeHighRamCore);
+    const auto applet = MemoryExecutionMode::AppletRestrictedRam;
+    const auto full = MemoryExecutionMode::ApplicationFullRam;
+    const auto ready = LaunchPrecheckStatus::Ready;
+    const auto requires_full = LaunchPrecheckStatus::ErrorFullMemoryRequired;
 
-    // Ready in Application mode
-    auto r3 = CoreDispatcher::precheck(mv_game, MemoryExecutionMode::ApplicationFullRam, sd);
-    NXRPG_CHECK(r3.status == LaunchPrecheckStatus::Ready);
+    // MV can use the Canvas2D path unless the game explicitly requests WebGL2.
+    NXRPG_CHECK(CoreDispatcher::precheck(mv_game, applet, sd).status == ready);
+    auto mv_cfg = ConfigService::load_per_game(sd, mv_game.id);
+    mv_cfg.mvz_renderer = "canvas2d";
+    NXRPG_CHECK(ConfigService::save_per_game(sd, mv_game.id, mv_cfg));
+    NXRPG_CHECK(CoreDispatcher::precheck(mv_game, applet, sd).status == ready);
+    mv_cfg.mvz_renderer = "webgl2";
+    NXRPG_CHECK(ConfigService::save_per_game(sd, mv_game.id, mv_cfg));
+    NXRPG_CHECK(CoreDispatcher::precheck(mv_game, applet, sd).status == requires_full);
+    NXRPG_CHECK(CoreDispatcher::precheck(mv_game, full, sd).status == ready);
+
+    const auto mz_path = sd / "games/SampleMZ";
+    nxrpg::test::write_bytes(mz_path / "js/rmmz_core.js", "// mz");
+    nxrpg::test::write_bytes(mz_path / "data/System.json", R"({"gameTitle":"Sample MZ"})");
+    const auto mz_game = EngineDetector::inspect_directory(mz_path);
+    NXRPG_CHECK(mz_game && mz_game->engine == EngineKind::Rmmz);
+    if (mz_game) {
+      NXRPG_CHECK(CoreDispatcher::precheck(*mz_game, applet, sd).status == requires_full);
+      NXRPG_CHECK(CoreDispatcher::precheck(*mz_game, full, sd).status == LaunchPrecheckStatus::ErrorMissingEntry);
+      nxrpg::test::write_bytes(mz_path / "INDEX.HTML", "<script src=main.js></script>");
+      NXRPG_CHECK(CoreDispatcher::precheck(*mz_game, full, sd).status == ready);
+      NXRPG_CHECK(CoreDispatcher::dispatch(*mz_game, sd, false));
+      auto mz_manifest = LaunchManifest::load_from_file(sd / "runtime/launch.json");
+      NXRPG_CHECK(mz_manifest && mz_manifest->game.engine == EngineKind::Rmmz);
+    }
+
+    nxrpg::test::write_bytes(sd / "cores/mkxp-z.nro", "NRO0");
+    const auto vx_path = sd / "games/SampleVX";
+    nxrpg::test::write_bytes(vx_path / "Game.ini", "[Game]\nLibrary=RGSS202E.dll\nTitle=Test VX\n");
+    nxrpg::test::write_bytes(vx_path / "Data/Scripts.rvdata", "scripts");
+    const auto vx_game = EngineDetector::inspect_directory(vx_path);
+    NXRPG_CHECK(vx_game && vx_game->engine == EngineKind::Rmvx);
+    if (vx_game) NXRPG_CHECK(CoreDispatcher::precheck(*vx_game, applet, sd).status == ready);
 
     // RM2k missing shared RTP warning when needs_rtp == true and rtp/rm2000 only has .gitkeep
     nxrpg::test::write_bytes(sd / "rtp/rm2000/.gitkeep", "");
     auto r4 = CoreDispatcher::precheck(k2_game, MemoryExecutionMode::AppletRestrictedRam, sd);
     NXRPG_CHECK(r4.status == LaunchPrecheckStatus::WarnMissingSharedRtp);
 
-    // Populated RTP clears warning
+    // A launcher executable alone contains no RTP resources.
     nxrpg::test::write_bytes(sd / "rtp/rm2000/RPG_RT.exe", "dummy");
+    NXRPG_CHECK(CoreDispatcher::precheck(k2_game, full, sd).status == LaunchPrecheckStatus::WarnMissingSharedRtp);
+    nxrpg::test::write_bytes(sd / "rtp/rm2000/Standard/CharSet/Hero.png", "sprite");
+    nxrpg::test::write_bytes(sd / "fonts/Shared.TTF", "font");
+    NXRPG_CHECK(CoreDispatcher::dispatch(k2_game, sd, false));
+    const auto shared = LaunchManifest::load_from_file(sd / "runtime/launch.json");
+    NXRPG_CHECK(shared && shared->assets.rtp_path == (sd / "rtp/rm2000/Standard").generic_string());
+    NXRPG_CHECK(shared && shared->assets.fallback_font_path == (sd / "fonts/Shared.TTF").generic_string());
+    auto legacy = k2_game;
+    legacy.engine = EngineKind::Rm2k3;
+    legacy.needs_rtp = false;
+    NXRPG_CHECK(CoreDispatcher::precheck(legacy, full, sd).status == ready);
+    auto custom = mv_game;
+    custom.id = "override-test";
+    const auto cfg = sd / "config/games/override-test.json";
+    nxrpg::test::write_bytes(cfg, R"({"engineOverride":"rmvxa","execNameOverride":"Story"})");
+    NXRPG_CHECK(CoreDispatcher::precheck(custom, full, sd).status == LaunchPrecheckStatus::ErrorMissingEntry);
+    nxrpg::test::write_bytes(std::filesystem::path(custom.game_path) / "Story.rgss3a", "archive");
+    NXRPG_CHECK(CoreDispatcher::precheck(custom, full, sd).status == ready);
+    NXRPG_CHECK(CoreDispatcher::dispatch(custom, sd, false));
+    const auto ace = LaunchManifest::load_from_file(sd / "runtime/launch.json");
+    NXRPG_CHECK(ace && ace->game.core == CoreKind::MkxpZ && ace->game.content_root == custom.game_path);
+    nxrpg::test::write_bytes(cfg, R"({"engineOverride":"rmxp"})");
+    nxrpg::test::write_bytes(std::filesystem::path(custom.game_path) / "data/SCRIPTS.rxdata", "scripts");
+    NXRPG_CHECK(CoreDispatcher::precheck(custom, full, sd).status == ready);
+    std::filesystem::create_directory(sd / "runtime/active_session.json.tmp");
+    NXRPG_CHECK(!CoreDispatcher::dispatch(custom, sd, false));
+    std::filesystem::remove(sd / "runtime/active_session.json.tmp");
     auto r5 = CoreDispatcher::precheck(k2_game, MemoryExecutionMode::AppletRestrictedRam, sd);
     NXRPG_CHECK(r5.status == LaunchPrecheckStatus::Ready);
 
@@ -155,7 +313,9 @@ int main() {
     NXRPG_CHECK(std::filesystem::is_regular_file(sd / "runtime/active_session.json"));
 
     // Simulate returning via `--from-core` after 45 seconds
-    NXRPG_CHECK(LauncherApp::finalize_active_session(sd, 9999999999ULL));
+    std::string returned_game_id;
+    NXRPG_CHECK(LauncherApp::finalize_active_session(sd, 9999999999ULL, &returned_game_id));
+    NXRPG_CHECK(returned_game_id == mv_game.id);
     NXRPG_CHECK(!std::filesystem::exists(sd / "runtime/active_session.json"));
 
     GlobalConfig updated = ConfigService::load_global(sd);
@@ -182,6 +342,7 @@ int main() {
 
   // 4. EnvironmentDoctor checks, .tmp cleanup & [nx.rpg][FATAL] parser
   {
+    nxrpg::test::write_bytes(sd / "saves/demo/slot.json.tmp", "recovery");
     nxrpg::test::write_bytes(sd / "runtime/stale.json.tmp", "partial");
     // Per-game run log: logs/games/<id>.log (manifest logPath target)
     nxrpg::test::write_bytes(
@@ -191,6 +352,7 @@ int main() {
     auto items = EnvironmentDoctor::run_all_checks(MemoryExecutionMode::AppletRestrictedRam, sd);
     NXRPG_CHECK(!items.empty());
     NXRPG_CHECK(!std::filesystem::exists(sd / "runtime/stale.json.tmp"));
+    NXRPG_CHECK(std::filesystem::exists(sd / "saves/demo/slot.json.tmp"));
 
     bool saw_applet_warn = false;
     bool saw_fatal_err = false;
@@ -212,6 +374,22 @@ int main() {
     NXRPG_CHECK(log_sum.fatal_code == "SCRIPT_ERR");
     NXRPG_CHECK(log_sum.fatal_message == "NoMethodError: foo");
 
+    // A later session supersedes errors from the same game's previous run.
+    const auto history = sd / "runtime/history.log";
+    const std::string old_error = "[nx.rpg][FATAL][core=mkxp-z][game=old][code=SCRIPT_ERR] old\n";
+    for (const char* banner : {"---- mkxp-z session start (game=new) ----",
+                               "[nx.rpg] easyrpg session start game=new",
+                               "[2026-12-11T21:18:05.526Z] [INFO] nxjs-mvz session start game=new engine=rmmv"}) {
+      nxrpg::test::write_bytes(history, old_error + banner + "\nRTP missing" + std::string(455, '\0') + "\r\nOK\n");
+      const auto current = EnvironmentDoctor::inspect_last_run_log(history, 2);
+      NXRPG_CHECK(current.exists && !current.has_fatal && current.fatal_message.empty());
+      NXRPG_CHECK(current.tail_lines.size() == 2 && current.tail_lines.front() == "RTP missing");
+    }
+    nxrpg::test::write_bytes(history, "[2026-12-11T21:18:48.934Z] [FATAL][core=nxjs-mvz][game=new][code=JS_ERR] error [map]\n");
+    const auto legacy = EnvironmentDoctor::inspect_last_run_log(history, 0);
+    NXRPG_CHECK(legacy.has_fatal && legacy.fatal_game == "new" && legacy.fatal_code == "JS_ERR");
+    NXRPG_CHECK(legacy.fatal_message == "error [map]" && legacy.tail_lines.empty());
+
     // list_game_logs / most_recent_game_log on the per-game logs dir
     auto logs = EnvironmentDoctor::list_game_logs(sd / "logs/games");
     NXRPG_CHECK(logs.size() == 1);
@@ -226,13 +404,27 @@ int main() {
     I18nService i18n;
     NXRPG_CHECK(i18n.load_from_directory(NXRPG_I18N_DIR, "zh-CN"));
     NXRPG_CHECK(!i18n.translate("tabs.library").empty());
+    NXRPG_CHECK(i18n.translate("settings.cpu_inherit") == "继承全局");
+    NXRPG_CHECK(i18n.translate("settings.cpu_follow_system") == "跟随系统");
     NXRPG_CHECK(i18n.translate("missing.key", "fallback") == "fallback");
+    NXRPG_CHECK(i18n.load_from_directory(NXRPG_I18N_DIR, "en-US"));
+    NXRPG_CHECK(i18n.translate("settings.cpu_inherit") == "Inherit Global");
+    NXRPG_CHECK(i18n.translate("settings.cpu_follow_system") == "Follow System");
 
     const char* argv[] = {"nx.rpg.nro", "--from-core", "--simulate-applet", "--sd-root", "/tmp/nx"};
     BootContext ctx = LauncherApp::parse_boot_context(5, argv);
     NXRPG_CHECK(ctx.returned_from_core);
     NXRPG_CHECK(ctx.memory_mode == MemoryExecutionMode::AppletRestrictedRam);
+    NXRPG_CHECK(ctx.needs_full_memory_guide());
     NXRPG_CHECK(ctx.sd_root == "/tmp/nx");
+    NXRPG_CHECK(!LauncherApp::parse_boot_context(1, argv).needs_full_memory_guide());
+    ctx.memory_mode = MemoryExecutionMode::ApplicationFullRam;
+    NXRPG_CHECK(!ctx.needs_full_memory_guide());
+    NXRPG_CHECK(LauncherApp::parse_boot_context(2, argv).returned_from_core);
+    NXRPG_CHECK(!LauncherApp::parse_boot_context(2, argv).needs_full_memory_guide());
+    const char* failed[] = {"nx.rpg.nro", "--core-load-failed", "--simulate-applet"};
+    ctx = LauncherApp::parse_boot_context(3, failed);
+    NXRPG_CHECK(ctx.failed_core_load && !ctx.returned_from_core && ctx.needs_full_memory_guide());
   }
 
   return nxrpg::test::finish();

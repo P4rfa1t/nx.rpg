@@ -84,7 +84,9 @@ int main(int argc, char **argv) {
         struct mtp_ctx ctx = { .root = argv[2], .log = argc == 4 ? fopen(argv[3], "w") : NULL };
         MtpCore *core = mtp_core_new(argv[2], receive, send_data, on_mtp_progress, &ctx);
         if (!core) return 1;
-        while (mtp_core_step(core)) {}
+        while (mtp_core_step(core)) {
+            if (*mtp_core_error(core)) fprintf(stderr, "%s\n", mtp_core_error(core));
+        }
         mtp_core_free(core);
         if (ctx.log) fclose(ctx.log);
     } else {
@@ -125,7 +127,8 @@ def _mtp_cmd(op, tx, *args):
 
 
 def _mtp_name(value):
-    return bytes([len(value) + 1]) + (value + '\0').encode('utf-16le')
+    units = (value + '\0').encode('utf-16le')
+    return bytes([len(units) // 2]) + units
 
 
 def _mtp_upload_meta(filename, size, parent=0xFFFFFFFF):
@@ -227,6 +230,11 @@ class TransferTests(unittest.TestCase):
                         ftp.cwd('..')
                         self.assertEqual(ftp.pwd(), '/')
                         ftp.cwd('/games')
+                        mixed = '中文 일본語 한글 𠮷🌙.zip'
+                        ftp.storbinary('STOR ' + mixed, io.BytesIO(b'utf8'))
+                        self.assertIn(mixed, ftp.nlst())
+                        self.assertEqual((root / 'games' / mixed).read_bytes(), b'utf8')
+                        ftp.delete(mixed)
                         ftp.mkd('Example')
                         ftp.storbinary('STOR Example/Game.ini', io.BytesIO(b'fixture'))
                         with self.assertRaises(ftplib.error_perm):
@@ -380,6 +388,248 @@ class TransferTests(unittest.TestCase):
                     proc.stdin.close()
                     proc.wait(timeout=5)
                 self.assertEqual(proc.returncode, 0)
+
+    def test_mtp_unicode_and_failed_upload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            name = '鬼と刀のメリトクラシー(内层)한글𠮷🌙.zip'
+            def upload(tx, size, data):
+                return (_mtp_cmd(0x100C, tx, 0x10001, 0xFFFFFFFF)
+                        + _mtp_packet(2, 0x100C, tx, _mtp_upload_meta(name, size))
+                        + _mtp_cmd(0x100D, tx + 1) + _mtp_packet(2, 0x100D, tx + 1, data))
+            data = b'abc' * 1000000
+            stream = _mtp_cmd(0x1002, 1, 1) + upload(2, 3940172855, b'bad') + upload(4, len(data), data)
+            run = subprocess.run([self.executable, 'mtp', tmp], input=stream, capture_output=True,
+                                 check=True, timeout=20)
+            replies = io.BytesIO(run.stdout)
+            self.assertEqual([_read_mtp_container(replies)[1] for _ in range(5)],
+                             [0x2001, 0x2001, 0x2007, 0x2001, 0x2001])
+            self.assertIn(b'written=0 rx=3 total=3 meta=3940172855', run.stderr)
+            self.assertEqual(os.listdir(tmp), [name])
+            self.assertEqual((Path(tmp) / name).read_bytes(), data)
+
+    def test_mtp_delete_selected_directory_tree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'nx.rpg'
+            cache = root / 'cache'
+            nested = cache / 'covers'
+            nested.mkdir(parents=True)
+            (cache / 'library.json').write_text('{}')
+            (nested / '.temporary').write_text('hidden file')
+            (nested / 'cover.png').write_bytes(b'img')
+            outside = Path(tmp) / 'outside'
+            outside.mkdir()
+            (outside / 'keep.txt').write_text('outside share')
+            (nested / 'linked-folder').symlink_to(outside, target_is_directory=True)
+            (root / 'empty').mkdir()
+            (root / 'cache-backup').mkdir()
+            (root / 'cache-backup/keep.txt').write_text('keep')
+            (root / 'delete.txt').write_text('one file')
+
+            with subprocess.Popen([self.executable, 'mtp', root, Path(tmp) / 'progress.log'],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+                tx = 0
+
+                def command(op, *args):
+                    nonlocal tx
+                    tx += 1
+                    proc.stdin.write(_mtp_cmd(op, tx, *args))
+                    proc.stdin.flush()
+                    kind, code, received_tx, body = _read_mtp_container(proc.stdout)
+                    self.assertEqual(received_tx, tx)
+                    if kind == 2:
+                        self.assertEqual(code, op)
+                        self.assertEqual(_read_mtp_container(proc.stdout)[:3], (3, 0x2001, tx))
+                    else:
+                        self.assertEqual(kind, 3)
+                    return code, body
+
+                self.assertEqual(command(0x1002, 1)[0], 0x2001)
+                _, payload = command(0x1007, 0x10001, 0, 0xFFFFFFFF)
+                count, *handles = struct.unpack(f'<{len(payload) // 4}I', payload)
+                self.assertEqual(count, 4)
+                objects = {}
+                for handle in handles:
+                    _, info = command(0x1008, handle)
+                    name_units = info[52]
+                    objects[info[53:53 + (name_units - 1) * 2].decode('utf-16le')] = handle
+                _, payload = command(0x1007, 0x10001, 0, objects['cache'])
+                self.assertEqual(struct.unpack_from('<I', payload)[0], 2)
+                cached_children = struct.unpack_from('<2I', payload, 4)
+
+                # An explicit folder handle deletes all descendants, even ones
+                # the client has not enumerated. All-objects deletes stay unsupported.
+                self.assertNotEqual(command(0x100B, 0xFFFFFFFF, 0)[0], 0x2001)
+                self.assertNotEqual(command(0x100B, 0, 0)[0], 0x2001)
+                self.assertEqual(command(0x100B, objects['cache'], 0)[0], 0x2001)
+                self.assertFalse(cache.exists())
+                self.assertEqual((outside / 'keep.txt').read_text(), 'outside share')
+                self.assertEqual((root / 'cache-backup/keep.txt').read_text(), 'keep')
+                for handle in (objects['cache'], *cached_children):
+                    self.assertEqual(command(0x1008, handle)[0], 0x2009)
+                self.assertEqual(command(0x100B, objects['empty'])[0], 0x2001)
+                self.assertEqual(command(0x100B, objects['delete.txt'])[0], 0x2001)
+                self.assertEqual(list(root.iterdir()), [root / 'cache-backup'])
+                proc.stdin.close()
+                self.assertEqual(proc.wait(timeout=5), 0)
+
+    def test_mtp_zip_display_name_preserves_filename(self):
+        import zipfile
+
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, 'w') as game:
+            game.writestr('www/js/rpg_core.js', '// MV')
+            game.writestr('www/data/System.json', '{"gameTitle":"MTP MV"}')
+        payload = archive.getvalue()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'nx.rpg'
+            root.mkdir()
+            log_path = Path(tmp) / 'progress.log'
+            with subprocess.Popen([self.executable, 'mtp', root, log_path],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+                def request(code, tx, *args, data=None):
+                    command = _mtp_cmd(code, tx, *args)
+                    if data is not None:
+                        command += _mtp_packet(2, code, tx, data)
+                    proc.stdin.write(command)
+                    proc.stdin.flush()
+                    return _read_mtp_container(proc.stdout)
+
+                self.assertEqual(request(0x1002, 1, 1)[:2], (3, 0x2001))
+                folder = bytearray(_mtp_upload_meta('games', 0))
+                struct.pack_into('<H', folder, 4, 0x3001)
+                kind, code, _, body = request(0x100C, 2, 0x10001, 0xFFFFFFFF, data=folder)
+                self.assertEqual((kind, code), (3, 0x2001))
+                parent = struct.unpack('<III', body)[2]
+                kind, code, _, body = request(0x100C, 3, 0x10001, parent,
+                                               data=_mtp_upload_meta('Adventure.zip', len(payload)))
+                self.assertEqual((kind, code), (3, 0x2001))
+                handle = struct.unpack('<III', body)[2]
+                self.assertFalse((root / 'games/Adventure.zip').exists())
+                self.assertEqual(request(0x100D, 4, data=payload)[:2], (3, 0x2001))
+                self.assertEqual(request(0x9804, 5, handle, 0xDC44, data=_mtp_name('Adventure'))[:2],
+                                 (3, 0x2001))
+                self.assertEqual((root / 'games/Adventure.zip').read_bytes(), payload)
+                self.assertFalse((root / 'games/Adventure').exists())
+                if probe := os.environ.get('NXRPG_ZIP_PROBE'):
+                    pending = subprocess.check_output([probe, '--pending', root], text=True)
+                    self.assertEqual(pending.splitlines(), ['Adventure.zip'])
+
+                self.assertEqual(request(0x9804, 6, handle, 0xDC07,
+                                         data=_mtp_name('Renamed.zip'))[:2], (3, 0x2001))
+                self.assertEqual((root / 'games/Renamed.zip').read_bytes(), payload)
+                self.assertFalse((root / 'games/Adventure.zip').exists())
+                # WPD sends extensionless display labels for other archives too.
+                # Discovery is name-based. Format validation runs on installation.
+                for tx, filename in [(7, 'Legacy.RAR'), (10, 'Modern.7z')]:
+                    kind, code, _, body = request(0x100C, tx, 0x10001, parent,
+                                                   data=_mtp_upload_meta(filename, len(payload)))
+                    self.assertEqual((kind, code), (3, 0x2001))
+                    handle = struct.unpack('<III', body)[2]
+                    self.assertEqual(request(0x100D, tx + 1, data=payload)[:2], (3, 0x2001))
+                    self.assertEqual(request(0x9804, tx + 2, handle, 0xDC44,
+                                             data=_mtp_name(Path(filename).stem))[:2], (3, 0x2001))
+                    self.assertEqual((root / 'games' / filename).read_bytes(), payload)
+                if probe:
+                    pending = subprocess.check_output([probe, '--pending', root], text=True)
+                    self.assertEqual(pending.splitlines(), ['Legacy.RAR', 'Modern.7z', 'Renamed.zip'])
+                proc.stdin.close()
+                self.assertEqual(proc.wait(timeout=5), 0)
+
+    def test_mtp_index_moves_and_upload_boundaries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'nx.rpg'
+            folder = root / 'original'
+            folder.mkdir(parents=True)
+            for i in range(350):
+                (folder / f'asset{i}').touch()
+            (root / 'link').symlink_to(folder, target_is_directory=True)
+            with subprocess.Popen([self.executable, 'mtp', root], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE) as proc:
+                tx = 0
+
+                def transact(op, *args, data=None, expected=0x2001):
+                    nonlocal tx
+                    tx += 1
+                    proc.stdin.write(_mtp_cmd(op, tx, *args))
+                    if data is not None:
+                        proc.stdin.write(_mtp_packet(2, op, tx, data))
+                    proc.stdin.flush()
+                    kind, code, tid, body = _read_mtp_container(proc.stdout)
+                    self.assertEqual(tid, tx)
+                    if kind == 2:
+                        self.assertEqual(code, op)
+                        kind, code, tid, _ = _read_mtp_container(proc.stdout)
+                    self.assertEqual((kind, code, tid), (3, expected, tx))
+                    return body
+
+                def handles(parent):
+                    body = transact(0x1007, 0x10001, 0, parent)
+                    count, = struct.unpack_from('<I', body)
+                    return set(struct.unpack_from(f'<{count}I', body, 4))
+
+                transact(0x1002, 1)
+                parent, = handles(0xffffffff)
+                children = handles(parent)
+                self.assertEqual(len(children), 350)
+                self.assertEqual(handles(0), children | {parent})
+                transact(0x9804, parent, 0xdc07, data=_mtp_name('游戏'))
+                self.assertEqual(handles(0), children | {parent})
+                for size in (0, 1, 2**21 - 1, 2**21, 2**21 + 1, 2**23 + 97):
+                    payload = os.urandom(size)
+                    meta = _mtp_upload_meta('sample.bin', size)
+                    info = transact(0x100c, 0x10001, parent, data=meta)
+                    handle, = struct.unpack_from('<I', info, 8)
+                    transact(0x100d, data=payload)
+                    self.assertEqual(transact(0x1009, handle), payload)
+                    self.assertEqual(handles(parent), children | {handle})
+                    transact(0x100b, handle)
+                    transact(0x1008, handle, expected=0x2009)
+                transact(0x100c, 0x10001, parent, data=_mtp_upload_meta('broken.bin', 5))
+                transact(0x100d, data=b'bad', expected=0x2007)
+                self.assertEqual(handles(parent), children)
+                transact(0x1003)
+                transact(0x1002, 2)
+                self.assertEqual(len(handles(0)), 351)
+                proc.stdin.close()
+                self.assertEqual(proc.wait(timeout=5), 0)
+
+    def test_mtp_data_container_size_limit(self):
+        # Sparse files let us check the actual download response without sending 4 GiB.
+        max_payload = (1 << 32) - 1 - 12
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'nx.rpg'
+            root.mkdir()
+            for name, size in [('max.bin', max_payload), ('over.bin', max_payload + 1)]:
+                with (root / name).open('wb') as stream:
+                    stream.truncate(size)
+            with subprocess.Popen([self.executable, 'mtp', root, Path(tmp) / 'progress.log'],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+                def send(command):
+                    proc.stdin.write(command)
+                    proc.stdin.flush()
+
+                send(_mtp_cmd(0x1002, 1, 1))
+                self.assertEqual(_read_mtp_container(proc.stdout)[:2], (3, 0x2001))
+                send(_mtp_cmd(0x1007, 2, 0x10001, 0, 0xFFFFFFFF))
+                kind, code, _, body = _read_mtp_container(proc.stdout)
+                self.assertEqual((kind, code), (2, 0x1007))
+                count, *handles = struct.unpack('<III', body)
+                self.assertEqual(count, 2)
+                self.assertEqual(_read_mtp_container(proc.stdout)[:2], (3, 0x2001))
+                by_size = {}
+                for tx, handle in enumerate(handles, 3):
+                    send(_mtp_cmd(0x1008, tx, handle))
+                    kind, code, _, body = _read_mtp_container(proc.stdout)
+                    self.assertEqual((kind, code), (2, 0x1008))
+                    by_size[struct.unpack_from('<I', body, 8)[0]] = handle
+                    self.assertEqual(_read_mtp_container(proc.stdout)[:2], (3, 0x2001))
+                send(_mtp_cmd(0x1009, 5, by_size[max_payload + 1]))
+                self.assertEqual(_read_mtp_container(proc.stdout)[:2], (3, 0x200A))
+                send(_mtp_cmd(0x1009, 6, by_size[max_payload]))
+                length, kind, code, tx = struct.unpack('<IHHI', proc.stdout.read(12))
+                self.assertEqual((length, kind, code, tx), (0xFFFFFFFF, 2, 0x1009, 6))
+                proc.kill()
+                proc.wait(timeout=5)
 
     def test_mtp_upload_download_interrupted_and_rate(self):
         with tempfile.TemporaryDirectory() as tmp:

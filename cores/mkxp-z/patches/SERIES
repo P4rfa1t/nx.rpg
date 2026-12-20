@@ -6,3 +6,10 @@
 0005-switch-sdl2-image-disable-jxl.patch
 0006-switch-boot-trace-diagnostics.patch
 0007-switch-fps-and-orderly-return.patch
+0008-switch-per-game-controls.patch
+0009-switch-return-before-sdl-shutdown.patch
+0010-switch-release-graphics-before-return.patch
+0011-switch-keep-egl-surface-and-trace-rgss.patch
+0012-switch-script-and-font-fallback.patch
+0013-switch-touch-and-scaling.patch
+0014-switch-glyph-fallback.patch

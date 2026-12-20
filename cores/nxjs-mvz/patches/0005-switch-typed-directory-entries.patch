@@ -1,0 +1,54 @@
+--- a/packages/runtime/src/$.ts
++++ b/packages/runtime/src/$.ts
+@@ -454,6 +454,7 @@
+ 	readDirNext(handle: object): Promise<DirEntry | null>;
+ 	closeDir(handle: object): Promise<void>;
+ 	readDirSync(path: string): string[] | null;
++	readDirSync(path: string, withTypes: true): DirEntry[] | null;
+ 	readFile(path: string, opts?: ReadFileOptions): Promise<ArrayBuffer | null>;
+ 	readFileSync(path: string, opts?: ReadFileOptions): ArrayBuffer | null;
+ 	remove(path: string): Promise<void>;
+--- a/packages/runtime/src/fs.ts
++++ b/packages/runtime/src/fs.ts
+@@ -192,6 +192,11 @@
+  */
+ export function readDirSync(path: PathLike) {
+ 	return $.readDirSync(pathToString(path));
++}
++
++/** Return entry types in one native call per directory for the game index. */
++export function readDirEntriesSync(path: PathLike): DirEntry[] | null {
++	return $.readDirSync(pathToString(path), true);
+ }
+ 
+ /**
+--- a/source/fs.cc
++++ b/source/fs.cc
+@@ -421,10 +421,25 @@
+ 	Local<Array> arr = Array::New(iso, 0);
+ 	struct dirent *entry;
+ 	uint32_t i = 0;
+-	while ((entry = readdir(dir)) != NULL) {
++	const bool with_types = info.Length() > 1 && info[1]->IsTrue();
++	for (;;) {
++		errno = 0;
++		entry = readdir(dir);
++		if (!entry) break;
+ 		if (!strcmp(".", entry->d_name) || !strcmp("..", entry->d_name))
+ 			continue;
+-		arr->Set(context, i++, nx_str_lossy(iso, entry->d_name)).Check();
++		HandleScope scope(iso);
++		auto name = nx_str_lossy(iso, entry->d_name);
++		if (!with_types) {
++			arr->Set(context, i++, name).Check();
++			continue;
++		}
++		Local<Object> item = Object::New(iso);
++		item->Set(context, nx_str(iso, "name"), name).Check();
++		item->Set(context, nx_str(iso, "isDirectory"), Boolean::New(iso, entry->d_type == DT_DIR)).Check();
++		item->Set(context, nx_str(iso, "isFile"), Boolean::New(iso, entry->d_type == DT_REG)).Check();
++		item->Set(context, nx_str(iso, "isSymlink"), Boolean::New(iso, entry->d_type == DT_LNK)).Check();
++		arr->Set(context, i++, item).Check();
+ 	}
+ 	if (errno) {
+ 		closedir(dir);

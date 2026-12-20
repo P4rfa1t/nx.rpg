@@ -1,4 +1,5 @@
 #include "nxrpg/config_merger.hpp"
+#include "nxrpg/json.hpp"
 #include "nxrpg/launch_manifest.hpp"
 #include "nxrpg/paths.hpp"
 #include "test_common.hpp"
@@ -70,7 +71,9 @@ int main() {
   NXRPG_CHECK(m.video.vsync == true);       // inherited from global
   NXRPG_CHECK(m.video.show_fps == true);    // overridden by per-game
   NXRPG_CHECK(m.input.swap_confirm_cancel == false);  // per-game overrides global's true
-  NXRPG_CHECK(m.input.exit_combo.size() == 3 && m.input.exit_combo[2] == "MINUS");
+  NXRPG_CHECK(m.input.menu == "X" && m.input.page_up == "L" && m.input.page_down == "R");
+  NXRPG_CHECK(m.input.auxiliary == "Y");
+  NXRPG_CHECK(m.input.exit_combo == (std::vector<std::string>{"L", "R", "MINUS"}));
   NXRPG_CHECK(m.core_options.mkxp.solid_fonts == true);
   NXRPG_CHECK(m.core_options.mkxp.smooth_scaling == 2);
   NXRPG_CHECK(m.core_options.mkxp.frame_skip == true);
@@ -101,6 +104,36 @@ int main() {
   NXRPG_CHECK(m2.game.core == CoreKind::NxjsMvz);
   NXRPG_CHECK(m2.runtime.rgss_version == 0);
   NXRPG_CHECK(m2.runtime.cpu_profile == CpuProfile::Boost1581);
+
+  // Keep valid bindings even if another binding in the same layer is malformed.
+  nxrpg::test::write_bytes(global_cfg, R"({"input": {
+    "menu": "ZR", "pageUp": "ZL", "pageDown": "PLUS", "auxiliary": "Y",
+    "exitCombo": ["ZL", "ZL", "MINUS"]
+  }})");
+  nxrpg::test::write_bytes(game_cfg, R"({"input": {
+    "menu": "Y", "pageDown": "HOME", "auxiliary": "X", "exitCombo": ["PLUS", "PLUS"]
+  }})");
+  auto updated = ConfigMerger::build_launch_manifest(game, global_cfg, game_cfg, "sess-44");
+  NXRPG_CHECK(updated.input.menu == "Y" && updated.input.auxiliary == "X");
+  NXRPG_CHECK(updated.input.page_up == "ZL" && updated.input.page_down == "PLUS");
+  NXRPG_CHECK(updated.input.exit_combo == (std::vector<std::string>{"ZL", "MINUS"}));
+  const auto updated_round_trip = LaunchManifest::from_json_string(updated.to_json_string());
+  NXRPG_CHECK(updated_round_trip && updated_round_trip->input.menu == "Y" &&
+              updated_round_trip->input.page_up == "ZL" && updated_round_trip->input.page_down == "PLUS" &&
+              updated_round_trip->input.auxiliary == "X" &&
+              updated_round_trip->input.exit_combo == updated.input.exit_combo);
+
+  // Old version-1 manifests did not specify the four action bindings.
+  auto legacy = JsonValue::parse(m.to_json_string());
+  legacy->set("input", *JsonValue::parse(R"({
+    "profile": "default", "swapConfirmCancel": true, "exitCombo": ["L", "MINUS"]
+  })"));
+  const auto old = LaunchManifest::from_json_string(legacy->dump());
+  NXRPG_CHECK(old && old->input.menu == "X" && old->input.page_up == "L" &&
+              old->input.page_down == "R" && old->input.auxiliary == "Y" && old->input.swap_confirm_cancel &&
+              old->input.exit_combo == (std::vector<std::string>{"L", "MINUS"}));
+  legacy->find_mut("input")->set("exitCombo", *JsonValue::parse(R"(["PLUS", "PLUS"])"));
+  NXRPG_CHECK(!LaunchManifest::from_json_string(legacy->dump()));
 
   return nxrpg::test::finish();
 }

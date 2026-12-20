@@ -1,0 +1,142 @@
+--- a/packages/runtime/src/$.ts
++++ b/packages/runtime/src/$.ts
+@@ -223,6 +223,7 @@
+ 	appletSetMediaPlaybackState(state: boolean): void;
+ 	envSetNextLoad(path: string, argv?: string): void;
+ 	nxrpgSetShowFps(enabled: boolean): void;
++	nxrpgRunStartupScript(callback: () => void): boolean;
+ 
+ 	// battery.c
+ 	batteryInit(): void;
+--- a/packages/runtime/src/switch/index.ts
++++ b/packages/runtime/src/switch/index.ts
+@@ -316,6 +316,11 @@
+ 	$.nxrpgSetShowFps(enabled);
+ }
+ 
++/** Bound a synchronous startup script. False aborts the game boot. */
++export function runStartupScript(callback: () => void): boolean {
++	return $.nxrpgRunStartupScript(callback);
++}
++
+ /**
+  * Returns the current working directory as a URL string with a trailing slash.
+  *
+--- a/source/main.cc
++++ b/source/main.cc
+@@ -518,6 +518,99 @@
+ 	info.GetReturnValue().Set(env);
+ }
+ 
++// A JS timer cannot fire while a synchronous boot plugin owns the isolate.
++// The worker only signals V8. The calling thread logs the script and exits
++// through the usual launcher return path. No timed-out game is resumed.
++namespace {
++struct BootGuard {
++	uv_thread_t thread;
++	uv_mutex_t lock;
++	uv_cond_t wake;
++	Isolate *isolate = nullptr;
++	uint64_t deadline = 0;
++	bool stop = false;
++	bool expired = false;
++};
++static BootGuard guard;
++
++static void watch_boot(void *) {
++	uv_mutex_lock(&guard.lock);
++	while (!guard.stop) {
++		if (!guard.deadline) {
++			uv_cond_wait(&guard.wake, &guard.lock);
++			continue;
++		}
++		uint64_t now = uv_hrtime();
++		if (now < guard.deadline) {
++			uv_cond_timedwait(&guard.wake, &guard.lock, guard.deadline - now);
++			continue;
++		}
++		guard.expired = true;
++		guard.deadline = 0;
++		guard.isolate->TerminateExecution();
++	}
++	uv_mutex_unlock(&guard.lock);
++}
++
++static bool start_boot_guard(Isolate *iso) {
++	if (uv_mutex_init(&guard.lock)) return false;
++	if (!uv_cond_init(&guard.wake)) {
++		guard.isolate = iso;
++		if (!uv_thread_create(&guard.thread, watch_boot, nullptr)) return true;
++		guard.isolate = nullptr;
++		uv_cond_destroy(&guard.wake);
++	}
++	uv_mutex_destroy(&guard.lock);
++	return false;
++}
++
++static void stop_boot_guard() {
++	if (!guard.isolate) return;
++	uv_mutex_lock(&guard.lock);
++	guard.stop = true;
++	uv_cond_signal(&guard.wake);
++	uv_mutex_unlock(&guard.lock);
++	uv_thread_join(&guard.thread);
++	uv_cond_destroy(&guard.wake);
++	uv_mutex_destroy(&guard.lock);
++	guard.isolate = nullptr;
++}
++
++static void nxrpg_run_startup_script(const FunctionCallbackInfo<Value> &info) {
++	Isolate *iso = info.GetIsolate();
++	if (!info[0]->IsFunction()) return;
++	if (!guard.isolate && !start_boot_guard(iso)) {
++		iso->ThrowException(Exception::Error(String::NewFromUtf8Literal(iso, "Cannot start script timer")));
++		return;
++	}
++	uv_mutex_lock(&guard.lock);
++	if (guard.deadline || guard.expired) {
++		uv_mutex_unlock(&guard.lock);
++		info.GetReturnValue().Set(false);
++		return;
++	}
++	guard.deadline = uv_hrtime() + 30000000000ULL;
++	uv_cond_signal(&guard.wake);
++	uv_mutex_unlock(&guard.lock);
++	TryCatch caught(iso);
++	Local<Value> result;
++	bool ok = info[0].As<Function>()->Call(iso->GetCurrentContext(), Undefined(iso), 0, nullptr).ToLocal(&result);
++	uv_mutex_lock(&guard.lock);
++	guard.deadline = 0;
++	bool expired = guard.expired;
++	uv_mutex_unlock(&guard.lock);
++	if (expired) {
++		iso->CancelTerminateExecution();
++		caught.Reset();
++		info.GetReturnValue().Set(false);
++	} else if (!ok) {
++		caught.ReThrow();
++	} else {
++		info.GetReturnValue().Set(true);
++	}
++}
++} // namespace
++
+ bool nxrpg_show_fps = false;
+ 
+ static void nxrpg_set_show_fps(const FunctionCallbackInfo<Value> &info) {
+@@ -1018,6 +1111,7 @@
+ 	NX_SET_FUNC(init_obj, "onExit", nx_set_exit_handler);
+ 	NX_SET_FUNC(init_obj, "onFrame", nx_set_frame_handler);
+ 	NX_SET_FUNC(init_obj, "nxrpgSetShowFps", nxrpg_set_show_fps);
++	NX_SET_FUNC(init_obj, "nxrpgRunStartupScript", nxrpg_run_startup_script);
+ 	NX_SET_FUNC(init_obj, "framebufferInit", nx_framebuffer_init);
+ 	NX_SET_FUNC(init_obj, "hidInitializeTouchScreen",
+ 	            js_hid_initialize_touch_screen);
+@@ -2060,6 +2154,7 @@
+ 	g_loop_initialized = false;
+ 	g_loop = NULL;
+ 
++	stop_boot_guard();
+ 	iso->Dispose();
+ 	delete create_params.array_buffer_allocator;
+ 	V8::Dispose();

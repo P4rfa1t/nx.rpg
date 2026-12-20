@@ -28,6 +28,7 @@ git -C "$EASYRPG_DIR" reset --hard -q HEAD
 git -C "$EASYRPG_DIR" clean -fdq
 bash "$ROOT_DIR/scripts/apply-patches.sh" easyrpg
 
+cp "$ROOT_DIR/common/include/nxrpg/glyph_"*.hpp "$EASYRPG_DIR/src/"
 cmake -S "$EASYRPG_DIR" -B "$BUILD_DIR" -G Ninja \
   -DCMAKE_TOOLCHAIN_FILE="$DEVKITPRO/cmake/Switch.cmake" \
   -DCMAKE_BUILD_TYPE=Release \

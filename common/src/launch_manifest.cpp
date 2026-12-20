@@ -11,10 +11,37 @@ namespace nxrpg {
 
 namespace {
 
-bool is_valid_exit_button(std::string_view btn) noexcept {
-  return btn == "A" || btn == "B" || btn == "X" || btn == "Y" ||
-         btn == "L" || btn == "R" || btn == "ZL" || btn == "ZR" ||
-         btn == "PLUS" || btn == "MINUS" || btn == "LSTICK" || btn == "RSTICK";
+bool is_controller_button(std::string_view button) {
+  return std::ranges::find(kControllerButtons, button) != kControllerButtons.end();
+}
+
+std::optional<std::vector<std::string>> normalize_exit_combo(const std::vector<std::string>& buttons) {
+  std::vector<std::string> distinct;
+  for (const auto& button : buttons) {
+    if (!is_controller_button(button)) return std::nullopt;
+    // Preserve the meaning and order of legacy chords with repeated buttons.
+    if (std::ranges::find(distinct, button) == distinct.end()) distinct.push_back(button);
+  }
+  if (distinct.size() < 2) return std::nullopt;
+  return distinct;
+}
+
+std::optional<std::vector<std::string>> read_exit_combo(const JsonValue* value) {
+  const auto* array = value ? value->as_array() : nullptr;
+  if (!array) return std::nullopt;
+  std::vector<std::string> buttons;
+  for (const auto& item : *array) {
+    const auto* button = item.as_string();
+    if (!button) return std::nullopt;
+    buttons.push_back(*button);
+  }
+  return normalize_exit_combo(buttons);
+}
+
+JsonValue exit_combo_json(const std::vector<std::string>& buttons) {
+  JsonValue array = JsonValue::make_array();
+  for (const auto& button : buttons) array.push_back(button);
+  return array;
 }
 
 bool is_valid_game_id(std::string_view id) noexcept {
@@ -43,6 +70,45 @@ std::optional<std::int64_t> get_int(const JsonValue& obj, std::string_view key) 
 }
 
 }  // namespace
+
+ControllerOverrides ControllerOverrides::read_from(const JsonValue& input) {
+  ControllerOverrides overrides;
+  for (const auto& action : kControllerActions) {
+    if (const auto* button = get_str(input, action.key); button && is_controller_button(*button)) {
+      overrides.*action.override_field = *button;
+    }
+  }
+  overrides.exit_combo = read_exit_combo(input.find("exitCombo"));
+  return overrides;
+}
+
+void ControllerOverrides::apply_to(ControllerBindings& bindings) const {
+  for (const auto& action : kControllerActions) {
+    if (const auto& button = this->*action.override_field) bindings.*action.binding = *button;
+  }
+  if (exit_combo) bindings.exit_combo = *exit_combo;
+}
+
+void ControllerOverrides::write_to(JsonValue& input) const {
+  for (const auto& action : kControllerActions) {
+    if (const auto& button = this->*action.override_field; button && is_controller_button(*button)) {
+      input.set(std::string(action.key), *button);
+    }
+  }
+  if (exit_combo) {
+    if (auto buttons = normalize_exit_combo(*exit_combo)) input.set("exitCombo", exit_combo_json(*buttons));
+  }
+}
+
+void ControllerBindings::write_to(JsonValue& input) const {
+  const ControllerBindings defaults;
+  for (const auto& action : kControllerActions) {
+    const auto& button = this->*action.binding;
+    input.set(std::string(action.key), is_controller_button(button) ? button : defaults.*action.binding);
+  }
+  auto buttons = normalize_exit_combo(exit_combo);
+  input.set("exitCombo", exit_combo_json(buttons ? *buttons : defaults.exit_combo));
+}
 
 std::string LaunchManifest::to_json_string(bool pretty) const {
   JsonValue root = JsonValue::make_object();
@@ -85,11 +151,7 @@ std::string LaunchManifest::to_json_string(bool pretty) const {
   JsonValue input_obj = JsonValue::make_object();
   input_obj.set("profile", input.profile);
   input_obj.set("swapConfirmCancel", input.swap_confirm_cancel);
-  JsonValue combo_arr = JsonValue::make_array();
-  for (const auto& btn : input.exit_combo) {
-    combo_arr.push_back(btn);
-  }
-  input_obj.set("exitCombo", std::move(combo_arr));
+  input.write_to(input_obj);
   root.set("input", std::move(input_obj));
 
   if (game.core == CoreKind::EasyRpg || game.core == CoreKind::NxjsMvz || game.core == CoreKind::MkxpZ) {
@@ -220,17 +282,11 @@ std::optional<LaunchManifest> LaunchManifest::from_json_string(std::string_view 
   {
     const auto* prof = get_str(*inp_v, "profile");
     auto swap = get_bool(*inp_v, "swapConfirmCancel");
-    const JsonValue* combo_v = inp_v->find("exitCombo");
-    const auto* combo_arr = combo_v ? combo_v->as_array() : nullptr;
-    if (!prof || !swap || !combo_arr || combo_arr->size() < 2) return std::nullopt;
+    const auto overrides = ControllerOverrides::read_from(*inp_v);
+    if (!prof || !swap || !overrides.exit_combo) return std::nullopt;
     m.input.profile = *prof;
     m.input.swap_confirm_cancel = *swap;
-    m.input.exit_combo.clear();
-    for (const auto& elem : *combo_arr) {
-      const auto* btn = elem.as_string();
-      if (!btn || !is_valid_exit_button(*btn)) return std::nullopt;
-      m.input.exit_combo.push_back(*btn);
-    }
+    overrides.apply_to(m.input);
   }
 
   if (const JsonValue* copts = root.find("coreOptions")) {

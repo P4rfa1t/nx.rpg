@@ -1,3 +1,4 @@
+#include "nxrpg/paths.hpp"
 #include "launcher/views/game_detail_activity.hpp"
 
 #include <array>
@@ -5,6 +6,7 @@
 #include <system_error>
 
 #include "launcher/services/config_service.hpp"
+#include "launcher/views/controller_settings.hpp"
 
 namespace nxrpg::launcher::views {
 
@@ -51,8 +53,8 @@ brls::View* GameDetailActivity::createContentView() {
   auto* box = new brls::Box(brls::Axis::COLUMN);
   box->setPadding(24);
 
-  PerGameConfig cfg = ConfigService::load_per_game(ctx_.sd_root, game.id);
-  GlobalConfig gcfg = ConfigService::load_global(ctx_.sd_root);
+  PerGameConfig cfg = ConfigService::load_per_game(ctx_.sd_path(), game.id);
+  GlobalConfig gcfg = ConfigService::load_global(ctx_.sd_path());
 
   // Launch action button
   auto* launch_btn = new brls::DetailCell();
@@ -65,12 +67,12 @@ brls::View* GameDetailActivity::createContentView() {
   box->addView(launch_btn);
 
   // Save folder & Play time summary
-  std::filesystem::path save_dir = std::filesystem::path(ctx_.sd_root) / "saves" / game.id;
+  std::filesystem::path save_dir = ctx_.sd_path() / "saves" / game.id;
   auto* stats_cell = new brls::DetailCell();
   stats_cell->setText(i18n_->translate("stats.play_time", "Play Time") + ": " +
                       format_play_time(entry_.play_time_seconds));
   stats_cell->setDetailText(i18n_->translate("stats.save_dir", "Save Path") + ": " +
-                            save_dir.generic_string() + " (" +
+                            nxrpg::paths::utf8(save_dir) + " (" +
                             std::to_string(count_save_files(save_dir)) + " files)");
   box->addView(stats_cell);
 
@@ -80,7 +82,7 @@ brls::View* GameDetailActivity::createContentView() {
       i18n_->translate("stats.favorite", "Favorite"),
       entry_.favorite,
       [this](bool val) {
-        LibraryService svc(ctx_.sd_root);
+        LibraryService svc(ctx_.sd_path());
         auto all = svc.load_cached_entries();
         for (auto& e : all) {
           if (e.game.id == entry_.game.id) {
@@ -108,9 +110,9 @@ brls::View* GameDetailActivity::createContentView() {
       {"auto", "utf-8", "shift_jis", "gbk", "big5", "cp949", "cp1252"},
       enc_idx,
       [this](int selected) {
-        PerGameConfig updated = ConfigService::load_per_game(ctx_.sd_root, entry_.game.id);
+        PerGameConfig updated = ConfigService::load_per_game(ctx_.sd_path(), entry_.game.id);
         updated.encoding = kEncodings[static_cast<std::size_t>(selected)];
-        (void)ConfigService::save_per_game(ctx_.sd_root, entry_.game.id, updated);
+        (void)ConfigService::save_per_game(ctx_.sd_path(), entry_.game.id, updated);
       });
   box->addView(enc_cell);
 
@@ -125,12 +127,14 @@ brls::View* GameDetailActivity::createContentView() {
   auto* cpu_cell = new brls::SelectorCell();
   cpu_cell->init(
       i18n_->translate("settings.cpu_profile", "CPU Profile"),
-      {"Inherit Global", "Follow System", "1020 MHz", "1581 MHz", "1785 MHz"},
+      {i18n_->translate("settings.cpu_inherit", "继承全局"),
+       i18n_->translate("settings.cpu_follow_system", "跟随系统"),
+       "1020 MHz", "1581 MHz", "1785 MHz"},
       cpu_idx,
       [this](int selected) {
-        PerGameConfig updated = ConfigService::load_per_game(ctx_.sd_root, entry_.game.id);
+        PerGameConfig updated = ConfigService::load_per_game(ctx_.sd_path(), entry_.game.id);
         updated.cpu_profile = kCpus[static_cast<std::size_t>(selected)];
-        (void)ConfigService::save_per_game(ctx_.sd_root, entry_.game.id, updated);
+        (void)ConfigService::save_per_game(ctx_.sd_path(), entry_.game.id, updated);
       });
   box->addView(cpu_cell);
 
@@ -148,18 +152,23 @@ brls::View* GameDetailActivity::createContentView() {
       {"fit", "stretch", "native"},
       scale_idx,
       [this](int selected) {
-        PerGameConfig updated = ConfigService::load_per_game(ctx_.sd_root, entry_.game.id);
+        PerGameConfig updated = ConfigService::load_per_game(ctx_.sd_path(), entry_.game.id);
         updated.scaling_mode = kScales[static_cast<std::size_t>(selected)];
-        (void)ConfigService::save_per_game(ctx_.sd_root, entry_.game.id, updated);
+        (void)ConfigService::save_per_game(ctx_.sd_path(), entry_.game.id, updated);
       });
   box->addView(scale_cell);
 
+  auto save_options = [this](const PerGameConfig& updated) {
+    if (ConfigService::save_per_game(ctx_.sd_path(), entry_.game.id, updated)) return true;
+    brls::Application::notify(i18n_->translate("settings.save_failed", "Could not save game settings."));
+    return false;
+  };
   auto add_bool = [&](const std::string& label, bool initial, std::function<void(PerGameConfig&, bool)> setter) {
     auto* cell = new brls::BooleanCell();
-    cell->init(label, initial, [this, setter](bool val) {
-      PerGameConfig updated = ConfigService::load_per_game(ctx_.sd_root, entry_.game.id);
+    cell->init(label, initial, [this, cell, setter, save_options](bool val) {
+      PerGameConfig updated = ConfigService::load_per_game(ctx_.sd_path(), entry_.game.id);
       setter(updated, val);
-      (void)ConfigService::save_per_game(ctx_.sd_root, entry_.game.id, updated);
+      if (!save_options(updated)) cell->setOn(!val, false);
     });
     box->addView(cell);
   };
@@ -180,7 +189,12 @@ brls::View* GameDetailActivity::createContentView() {
            cfg.enable_touch.value_or(gcfg.input.enable_touch),
            [](PerGameConfig& c, bool v) { c.enable_touch = v; });
 
-  // Core-specific toggles
+  add_controller_settings(box, i18n_, ctx_.sd_path(), gcfg.input, &cfg.controller, game.id);
+
+  auto* compat = new brls::Header();
+  compat->setTitle(i18n_->translate("settings.compatibility", "Compatibility"));
+  box->addView(compat);
+
   if (game.core == CoreKind::EasyRpg) {
     add_bool(i18n_->translate("settings.disable_rtp", "Disable Shared RTP"),
              cfg.easyrpg_disable_rtp,
@@ -189,10 +203,41 @@ brls::View* GameDetailActivity::createContentView() {
     add_bool(i18n_->translate("settings.pretend_nwjs", "Emulate NW.js"),
              cfg.mvz_pretend_nwjs,
              [](PerGameConfig& c, bool v) { c.mvz_pretend_nwjs = v; });
+    auto* hint = new brls::Label();
+    hint->setSingleLine(false);
+    hint->setFontSize(16);
+    hint->setMarginBottom(12);
+    if (game.engine == EngineKind::Rmmv) {
+      static constexpr std::array<const char*, 3> kRenderers = {"auto", "canvas2d", "webgl2"};
+      auto* renderer = new brls::SelectorCell();
+      const int selected = cfg.mvz_renderer == "canvas2d" ? 1 : cfg.mvz_renderer == "webgl2" ? 2 : 0;
+      renderer->init(i18n_->translate("settings.mv_renderer", "MV Renderer"),
+                     {i18n_->translate("settings.renderer_auto", "Automatic"), "Canvas2D", "WebGL2"}, selected,
+                     [this, renderer, current = selected, save_options](int next) mutable {
+                       PerGameConfig updated = ConfigService::load_per_game(ctx_.sd_path(), entry_.game.id);
+                       updated.mvz_renderer = kRenderers[static_cast<std::size_t>(next)];
+                       if (save_options(updated)) current = next;
+                       else renderer->setSelection(current, true);
+                     });
+      box->addView(renderer);
+      hint->setText(i18n_->translate("settings.mv_renderer_hint",
+          "Automatic is recommended. Try Canvas2D to diagnose a black screen; some plugins need WebGL2. "
+          "Explicit WebGL2 requires full memory. Changes apply on the next launch."));
+    } else {
+      hint->setText(i18n_->translate("settings.mz_renderer_hint",
+          "MZ uses WebGL and Effekseer and requires full memory. The renderer is not selectable here."));
+    }
+    box->addView(hint);
   } else if (game.core == CoreKind::MkxpZ) {
     add_bool(i18n_->translate("settings.win32_stubs", "Enable Win32API Stubs"),
              cfg.mkxp_enable_win32_api_stubs,
              [](PerGameConfig& c, bool v) { c.mkxp_enable_win32_api_stubs = v; });
+    add_bool(i18n_->translate("settings.solid_fonts", "Solid Text Rendering"), cfg.mkxp_solid_fonts,
+             [](PerGameConfig& c, bool v) { c.mkxp_solid_fonts = v; });
+    add_bool(i18n_->translate("settings.sub_image_fix", "Bitmap Drawing Workaround"), cfg.mkxp_sub_image_fix,
+             [](PerGameConfig& c, bool v) { c.mkxp_sub_image_fix = v; });
+    add_bool(i18n_->translate("settings.frame_skip", "Allow Frame Skipping"), cfg.mkxp_frame_skip,
+             [](PerGameConfig& c, bool v) { c.mkxp_frame_skip = v; });
   }
 
   scroll->setContentView(box);

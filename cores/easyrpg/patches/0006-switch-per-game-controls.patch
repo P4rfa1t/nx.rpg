@@ -1,0 +1,118 @@
+--- a/src/platform/switch/main.cpp
++++ b/src/platform/switch/main.cpp
+@@ -30,6 +30,10 @@
+ 
+ namespace nxrpg_bridge {
+ 	uint64_t exit_combo_mask = HidNpadButton_L | HidNpadButton_R | HidNpadButton_Plus;
++	uint64_t menu_button = HidNpadButton_X;
++	uint64_t page_up_button = HidNpadButton_L;
++	uint64_t page_down_button = HidNpadButton_R;
++	uint64_t auxiliary_button = HidNpadButton_Y;
+ 	bool swap_confirm_cancel = false;
+ 	bool enable_touch = true;
+ 	bool enable_swkbd = true;
+@@ -225,10 +229,12 @@
+ 			if (q1 == std::string_view::npos) break;
+ 			size_t q2 = arr.find('"', q1 + 1);
+ 			if (q2 == std::string_view::npos) break;
+-			mask |= MapSwitchButton(arr.substr(q1 + 1, q2 - q1 - 1));
++			const auto btn = MapSwitchButton(arr.substr(q1 + 1, q2 - q1 - 1));
++			if (btn == 0) return HidNpadButton_L | HidNpadButton_R | HidNpadButton_Plus;
++			mask |= btn;
+ 			cur = q2 + 1;
+ 		}
+-		return mask != 0 ? mask : (HidNpadButton_L | HidNpadButton_R | HidNpadButton_Plus);
++		return (mask & (mask - 1)) != 0 ? mask : (HidNpadButton_L | HidNpadButton_R | HidNpadButton_Plus);
+ 	}
+ 
+ 	void ApplyCpuProfile(std::string_view profile) {
+@@ -279,6 +285,15 @@
+ 		nxrpg_bridge::enable_swkbd = ExtractJsonBool(json, "enableSoftwareKeyboard", true);
+ 		nxrpg_bridge::swap_confirm_cancel = ExtractJsonBool(json, "swapConfirmCancel", false);
+ 		nxrpg_bridge::exit_combo_mask = ExtractExitComboMask(json);
++		const auto input_pos = FindJsonKeyValuePos(json, "input");
++		auto binding = [&](std::string_view key, uint64_t fallback) {
++			const auto button = MapSwitchButton(ExtractJsonString(json, key, input_pos));
++			return button ? button : fallback;
++		};
++		nxrpg_bridge::menu_button = binding("menu", HidNpadButton_X);
++		nxrpg_bridge::page_up_button = binding("pageUp", HidNpadButton_L);
++		nxrpg_bridge::page_down_button = binding("pageDown", HidNpadButton_R);
++		nxrpg_bridge::auxiliary_button = binding("auxiliary", HidNpadButton_Y);
+ 
+ 		if (!content_root.empty()) {
+ 			args.push_back("--project-path");
+--- a/src/platform/switch/ui.cpp
++++ b/src/platform/switch/ui.cpp
+@@ -48,6 +48,10 @@
+ 
+ namespace nxrpg_bridge {
+ 	extern uint64_t exit_combo_mask;
++	extern uint64_t menu_button;
++	extern uint64_t page_up_button;
++	extern uint64_t page_down_button;
++	extern uint64_t auxiliary_button;
+ 	extern bool swap_confirm_cancel;
+ 	extern bool enable_touch;
+ }
+@@ -430,14 +434,19 @@
+ 		keys[Input::Keys::JOY_A] = (input & HidNpadButton_A);
+ 		keys[Input::Keys::JOY_B] = (input & HidNpadButton_B);
+ 	}
+-	keys[Input::Keys::JOY_X] = (input & HidNpadButton_X);
+-	keys[Input::Keys::JOY_Y] = (input & HidNpadButton_Y);
+-	keys[Input::Keys::JOY_LSTICK] = (input & HidNpadButton_StickL);
+-	keys[Input::Keys::JOY_RSTICK] = (input & HidNpadButton_StickR);
+-	keys[Input::Keys::JOY_SHOULDER_LEFT] = (input & (HidNpadButton_L|HidNpadButton_AnySL)) > 0;
+-	keys[Input::Keys::JOY_SHOULDER_RIGHT] = (input & (HidNpadButton_R|HidNpadButton_AnySR)) > 0;
+-	keys[Input::Keys::JOY_BACK] = (input & HidNpadButton_Minus);
+-	keys[Input::Keys::JOY_START] = (input & HidNpadButton_Plus);
++	using namespace nxrpg_bridge;
++	const auto mapped = menu_button | page_up_button | page_down_button | auxiliary_button;
++	const auto unmapped = input & ~mapped;
++	keys[Input::Keys::JOY_X] = (input & menu_button) != 0;
++	keys[Input::Keys::JOY_Y] = (input & auxiliary_button) != 0;
++	keys[Input::Keys::PGUP] = (input & page_up_button) != 0;
++	keys[Input::Keys::PGDN] = (input & page_down_button) != 0;
++	keys[Input::Keys::JOY_LSTICK] = (unmapped & HidNpadButton_StickL) != 0;
++	keys[Input::Keys::JOY_RSTICK] = (unmapped & HidNpadButton_StickR) != 0;
++	keys[Input::Keys::JOY_SHOULDER_LEFT] = (unmapped & (HidNpadButton_L | HidNpadButton_AnySL)) != 0;
++	keys[Input::Keys::JOY_SHOULDER_RIGHT] = (unmapped & (HidNpadButton_R | HidNpadButton_AnySR)) != 0;
++	keys[Input::Keys::JOY_BACK] = (unmapped & HidNpadButton_Minus) != 0;
++	keys[Input::Keys::JOY_START] = (unmapped & HidNpadButton_Plus) != 0;
+ 
+ 	HidAnalogStickState analog_left = padGetStickPos(&pad, 0);
+ 	HidAnalogStickState analog_right = padGetStickPos(&pad, 1);
+@@ -450,8 +459,8 @@
+ 	analog_input.primary.y = -normalize(analog_left.y);
+ 	analog_input.secondary.x = normalize(analog_right.x);
+ 	analog_input.secondary.y = -normalize(analog_right.y);
+-	analog_input.trigger_left = (input & HidNpadButton_ZL) ? Input::AnalogInput::kMaxValue : 0.f;
+-	analog_input.trigger_right = (input & HidNpadButton_ZR) ? Input::AnalogInput::kMaxValue : 0.f;
++	analog_input.trigger_left = (unmapped & HidNpadButton_ZL) ? Input::AnalogInput::kMaxValue : 0.f;
++	analog_input.trigger_right = (unmapped & HidNpadButton_ZR) ? Input::AnalogInput::kMaxValue : 0.f;
+ 
+ 	// do not handle touch when not displaying buttons or no touch happened
+ 	if (!nxrpg_bridge::enable_touch || is_docked || vcfg.touch_ui.IsLocked() || !vcfg.touch_ui.Get() || !hidGetTouchScreenStates(&touch, 1))
+--- a/src/platform/switch/input_buttons.cpp
++++ b/src/platform/switch/input_buttons.cpp
+@@ -31,6 +31,8 @@
+ 		{CANCEL, Keys::JOY_B},
+ 		{CANCEL, Keys::JOY_X},
+ 		{SHIFT, Keys::JOY_Y},
++		{PAGE_UP, Keys::PGUP},
++		{PAGE_DOWN, Keys::PGDN},
+ 		{N0, Keys::JOY_LSTICK},
+ 		{N5, Keys::JOY_RSTICK},
+ 		{DEBUG_THROUGH, Keys::JOY_SHOULDER_LEFT},
+@@ -84,7 +86,9 @@
+ 		{Keys::JOY_A, "A"},
+ 		{Keys::JOY_B, "B"},
+ 		{Keys::JOY_X, "X"},
+-		{Keys::JOY_Y, "Y"},
++		{Keys::JOY_Y, "Auxiliary"},
++		{Keys::PGUP, "Page Up"},
++		{Keys::PGDN, "Page Down"},
+ 		{Keys::JOY_SHOULDER_LEFT, "L"},
+ 		{Keys::JOY_SHOULDER_RIGHT, "R"},
+ 		{Keys::JOY_LTRIGGER_FULL, "ZL"},

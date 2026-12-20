@@ -19,6 +19,7 @@ class TransferService {
     bool active = false;      // switched on from the transfer page
     bool running = false;     // its thread is still serving
     bool connected = false;   // a client is attached right now
+    bool in_progress = false; // MTP payload is in flight
     std::string peer;         // "USB" or the client's IPv4 address
     std::string file;         // last file sent or received
     std::string error;        // why a service stopped by itself

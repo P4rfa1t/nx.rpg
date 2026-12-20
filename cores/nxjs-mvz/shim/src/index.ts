@@ -16,7 +16,10 @@ function appendRunLog(fs: RuntimeFs, logPath: string, line: string): void {
     const stamp = new Date().toISOString();
     const parent = logPath.replace(/\\/g, '/').replace(/\/+$/, '').replace(/\/[^/]*$/, '');
     if (parent && !parent.endsWith(':')) fs.mkdirSync(parent, 0o777);
-    const bytes = new TextEncoder().encode(`[${stamp}] ${line}\n`);
+    // Keep the standardized fatal prefix at column zero for older launchers.
+    const record = line.startsWith('[nx.rpg][FATAL]') ? line : `[${stamp}] ${line}`;
+    const bytes = new TextEncoder().encode(`${record}\n`);
+    if (fs.appendFileSync) return fs.appendFileSync(logPath, bytes);
     const prev = fs.readFileSync(logPath);
     const merged = new Uint8Array((prev?.byteLength ?? 0) + bytes.byteLength);
     if (prev) merged.set(prev instanceof Uint8Array ? prev : new Uint8Array(prev), 0);
@@ -58,6 +61,7 @@ export class MvzBootstrapImpl implements MvzBootstrap {
   }
 
   async boot(manifestPath: string = DEFAULT_MANIFEST_PATH): Promise<void> {
+    this.input.blockNativePlusExit();
     const raw = this.fs.readFileSync(manifestPath);
     if (!raw) {
       throw new Error(`Launch manifest not found at ${manifestPath}`);
@@ -75,12 +79,20 @@ export class MvzBootstrapImpl implements MvzBootstrap {
     const sw = (globalThis as any).Switch;
     sw?.setShowFps?.(manifest.video.showFps);
     this.perf.applyCpuProfile(manifest.runtime.cpuProfile);
-    this.perf.installMemoryPressureGuard(manifest.coreOptions?.mvz?.maxTextureSize ?? 4096);
+    this.perf.installMemoryPressureGuard(manifest.coreOptions?.mvz?.maxTextureSize ?? 4096, (line) => {
+      if (manifest.logPath) appendRunLog(this.fs, manifest.logPath, line);
+    });
+    this.vfs.onRead = (ms, background) => this.perf.recordRead(ms, background);
+    this.dom.onImageReady = (ms, shared) => this.perf.recordImage(ms, shared);
+    this.dom.onUpload = (duration, direct) => this.perf.recordUpload(duration, direct);
+    this.input.onFrame = (time) => this.perf.recordFrame(time);
 
     // 2. Build case-insensitive VFS index over contentRoot
+    const indexStart = performance.now();
     await this.vfs.buildIndex(manifest.game.contentRoot);
+    const indexMs = Math.round(performance.now() - indexStart);
     if (manifest.logPath) {
-      appendRunLog(this.fs, manifest.logPath, `[INFO] cpuProfile=${manifest.runtime.cpuProfile} vfs index built`);
+      appendRunLog(this.fs, manifest.logPath, `[INFO] cpuProfile=${manifest.runtime.cpuProfile} vfs index built files=${this.vfs.size()} statFallbacks=${this.vfs.statFallbacks} indexMs=${indexMs}`);
     }
 
     // 3. Configure asset decryptor from data/System.json before installing XHR/fetch hooks
@@ -98,7 +110,30 @@ export class MvzBootstrapImpl implements MvzBootstrap {
 
     // 4. Install isolated storage, NW.js sandbox, VFS network hooks, DOM/WebGL2 bridge, and input
     await this.storage.install(manifest);
+    this.nwjs.onQuit = () => { void this.shutdownAndReturn(); };
     this.nwjs.install(manifest);
+    if (typeof sw?.addGameFontFallback === 'function') {
+      const mz = manifest.game.engine === 'rmmz';
+      sw.addGameFontFallback('', new ArrayBuffer(0), mz);
+      // Limit extra allocations; the primary CSS/FontFace path remains independent.
+      let budget = 24 * 1024 * 1024;
+      let count = 0;
+      const paths = this.vfs.fontPaths().slice(0, 7);
+      if (manifest.assets.fallbackFontPath) paths.push(manifest.assets.fallbackFontPath);
+      for (const path of new Set(paths)) {
+        if (count >= 8) break;
+        try {
+          const size = this.fs.statSync(path)?.size ?? 0;
+          if (size <= 0 || size > budget) continue;
+          const bytes = this.fs.readFileSync(path);
+          if (!bytes || bytes.byteLength !== size) continue;
+          const data = bytes instanceof ArrayBuffer ? bytes : bytes.slice().buffer as ArrayBuffer;
+          sw.addGameFontFallback(path.split('/').pop(), data, mz);
+          budget -= size;
+          count++;
+        } catch { /* Optional font unavailable: keep the system fallbacks. */ }
+      }
+    }
     this.vfs.installNetworkInterceptors();
     this.dom.install(manifest);
     const g = globalThis as any;
@@ -113,6 +148,8 @@ export class MvzBootstrapImpl implements MvzBootstrap {
       appendRunLog(this.fs, manifest.logPath, '[INFO] evaluating game scripts (index.html)');
     }
     await this.dom.evaluateIndexHtmlScripts('index.html', () => {
+      this.perf.observePictures(g, this.vfs);
+      this.perf.observeScene(g.SceneManager);
       this.input.install(manifest, () => {
         void this.shutdownAndReturn();
       });
@@ -126,9 +163,10 @@ export class MvzBootstrapImpl implements MvzBootstrap {
       this.perf.restoreStockClocks();
 
       if (this.manifest?.logPath) {
-        if (fatalError) {
-          const msg = fatalError instanceof Error ? fatalError.message : String(fatalError);
-          appendRunLog(this.fs, this.manifest.logPath, `[FATAL][core=nxjs-mvz][game=${this.manifest.game.id}][code=JS_ERR] ${msg}`);
+        const error = fatalError ?? this.dom.lastSceneError;
+        if (error != null) {
+          const msg = error instanceof Error ? error.message : String(error);
+          appendRunLog(this.fs, this.manifest.logPath, `[nx.rpg][FATAL][core=nxjs-mvz][game=${this.manifest.game.id}][code=JS_ERR] ${msg}`);
         } else {
           appendRunLog(this.fs, this.manifest.logPath, `[INFO] clean exit game=${this.manifest.game.id}`);
         }

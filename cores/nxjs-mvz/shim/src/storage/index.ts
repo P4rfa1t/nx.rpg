@@ -88,6 +88,19 @@ export class IsolatedSaveStorageImpl implements IsolatedSaveStorage {
       },
     };
 
+    // Session keys live only for the current game launch and never touch SD.
+    const session = new Map<string, string>();
+    const sessionStorage: Storage = {
+      get length() { return session.size; },
+      key: index => [...session.keys()][index] ?? null,
+      getItem: key => session.get(String(key)) ?? null,
+      setItem: (key, value) => { session.set(String(key), String(value)); },
+      removeItem: key => { session.delete(String(key)); },
+      clear: () => session.clear(),
+    };
+    Object.defineProperty(globalThis, 'sessionStorage', {
+      value: sessionStorage, configurable: true, writable: true,
+    });
     Object.defineProperty(globalThis, 'localStorage', {
       value: storageShim,
       configurable: true,

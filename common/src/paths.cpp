@@ -1,4 +1,5 @@
 #include "nxrpg/paths.hpp"
+#include "nxrpg/encoding.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -121,14 +122,18 @@ std::optional<std::filesystem::path> resolve_case_insensitive(
 
     std::optional<fs::path> exact_match;
     std::optional<fs::path> ci_match;
+    bool ambiguous = false;
+    const bool ascii = encoding::is_pure_ascii(seg);
+    const auto key = ascii ? std::string{} : encoding::filename_key(seg);
 
     for (fs::directory_iterator it(current, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
-      std::string entry_name = it->path().filename().string();
+      std::string entry_name = nxrpg::paths::utf8(it->path().filename());
       if (entry_name == seg) {
         exact_match = it->path();
         break;
       }
-      if (!ci_match && ascii_iequals(entry_name, seg)) {
+      if (ascii ? ascii_iequals(entry_name, seg) : encoding::filename_key(entry_name) == key) {
+        if (ci_match) ambiguous = true;
         ci_match = it->path();
       }
     }
@@ -139,7 +144,7 @@ std::optional<std::filesystem::path> resolve_case_insensitive(
 
     if (exact_match) {
       current = std::move(*exact_match);
-    } else if (ci_match) {
+    } else if (ci_match && !ambiguous) {
       current = std::move(*ci_match);
     } else {
       return std::nullopt;

@@ -22,7 +22,7 @@
 4. **关闭 NACP 系统账户存档（`userAccountSaveDataSize: 0`）**：
    - `nx.js` 内置 `localStorage`（`storage.ts`）在 `userAccountSaveDataSize > 0` 时会强制拉起 Switch 系统选人弹窗并把数据写入主机 NAND。我们将 `userAccountSaveDataSize` 设为 `0`，由 `shim/src/storage/` 提供基于 `sdmc:/switch/nx.rpg/saves/<game_id>/` 的原子写 `localStorage` 与 `NW.js` `fs` 后端。
 5. **MZ 的 `effekseer.wasm` 与 Applet 模式限制**：
-   - 在相册 Applet 模式下，`nx.js` 以 `jitless` 运行，V8 对象堆仅约 `89 MiB` 且 WASM 编译受限；因此在启动 MZ 游戏或大型 MV 游戏时，Launcher 默认提示使用 Title Takeover 全内存模式。
+   - 相册 Applet 模式下的锁定版 `nx.js` 默认禁用 WebGL，WASM 编译受限。当前 Launcher 在相册模式只显示启动引导，不调度任何核心。通过 R 键进入全内存 Homebrew Menu，或使用可选的 HOME 快捷方式。
 
 ---
 
@@ -31,9 +31,9 @@
 接口骨架已就位于 [cores/nxjs-mvz/shim/src/](../../cores/nxjs-mvz/shim/src/)：
 
 - **原生补丁（`patches/0001-applet-bind-env-set-next-load.patch`）**：在 `source/applet.cc` 中暴露 `Switch.setNextLoad(nroPath, argv)` 封装 `libnx` `envSetNextLoad`。
-- **`vfs/index.ts`**：一次性构建 `contentRoot` 小写路径索引表，拦截 `XMLHttpRequest` 与 `fetch()`，彻底消除大小写 404。
+- `vfs/index.ts` 使用补丁 `0005` 提供的 `readDirEntriesSync`，一次枚举获得名称和类型，只有旧版接口或类型未知时才单独查询。索引保留实际文件名，按小写路径匹配 `XMLHttpRequest` 与 `fetch()`。
 - **`crypto/rpgm-decryptor.ts`**：解析 `System.json -> encryptionKey`，流式解密 MV `.rpgmvp`/`.rpgmvo`/`.rpgmvm` 与 MZ `.png_`/`.ogg_`/`.m4a_` 的 16 字节伪头与前 16 字节异或载荷。
-- **`dom/index.ts`**：提供 `window` / `document` / `HTMLCanvasElement` / `HTMLImageElement` / `HTMLVideoElement` / `FontFace` 垫片与脚本顺序加载器。
+- `dom/index.ts` 负责 DOM、Canvas、音视频、字体与脚本加载，支持 jQuery 探测文档节点、克隆表单和创建独立 HTML 文档。补丁 `0006` 为启动期间每个同步脚本单独计时。脚本连续执行超过 30 秒时，V8 中止本次加载，记录脚本名并请求返回启动器。资源索引、异步等待和正常游戏帧不计入这个时限。
 - **`nwjs/index.ts` & `storage/index.ts`**：兼容 `Utils.isNwjs()`，为 `StorageManager` 与常见插件（YEP / VisuStella）提供沙箱化 `require('fs')`、`require('path')` 与原子写存档隔离。
 - **`input/index.ts` & `perf/index.ts`**：桥接手柄、掌机触屏（含双指取消）、系统软键盘与 `@nx.js/clkrst` CPU 调频。
 

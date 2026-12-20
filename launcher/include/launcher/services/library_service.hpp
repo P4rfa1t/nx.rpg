@@ -16,6 +16,9 @@ struct LibraryEntry {
   bool favorite = false;
   std::uint64_t last_played_at = 0;
   std::uint64_t play_time_seconds = 0;
+  // Runtime only: the cache keeps the detected title, not the user's override.
+  std::string display_title;
+  const std::string& title() const { return display_title.empty() ? game.title : display_title; }
 };
 
 /// Manages incremental SD library scanning and `cache/library.json` persistence.
@@ -42,8 +45,11 @@ class LibraryService {
       std::uint64_t played_at_epoch,
       std::uint64_t added_seconds = 0);
 
-  /// Toggles favorite status for `game_id` in `cache/library.json`.
-  [[nodiscard]] bool toggle_favorite(std::string_view game_id);
+  /// Toggles the saved favorite status. Writes the new value to `favorite` on success.
+  [[nodiscard]] bool toggle_favorite(std::string_view game_id, bool* favorite = nullptr);
+
+  // Only for an explicitly confirmed uninstall. Never trust a cached path alone.
+  [[nodiscard]] bool delete_game(const DetectedGame& game, std::filesystem::file_time_type confirmed_mtime) const;
 
   /// Generates or retrieves cached thumbnail under `cache/covers/<id>.jpg` (or source image path).
   [[nodiscard]] std::filesystem::path ensure_cover_thumbnail(const DetectedGame& game);

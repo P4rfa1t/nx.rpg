@@ -8,7 +8,6 @@
     "schemaVersion",
     "uiLanguage",
     "defaultEncoding",
-    "warnOnAppletMode",
     "performance",
     "video",
     "input",
@@ -35,8 +34,8 @@
     },
     "warnOnAppletMode": {
       "type": "boolean",
-      "default": true,
-      "description": "Warn before launching RAM-intensive cores (nxjs-mvz, mkxp-z) when running in ~440 MB Applet Mode."
+      "deprecated": true,
+      "description": "Legacy field retained when saving existing configs. Ignored by the launcher: full-memory mode is required regardless of this value."
     },
     "performance": {
       "type": "object",
@@ -92,13 +91,15 @@
           "type": "boolean",
           "default": true
         },
+        "menu": { "$ref": "#/$defs/controllerButton", "default": "X" },
+        "pageUp": { "$ref": "#/$defs/controllerButton", "default": "L" },
+        "pageDown": { "$ref": "#/$defs/controllerButton", "default": "R" },
+        "auxiliary": { "$ref": "#/$defs/controllerButton", "default": "Y" },
         "exitCombo": {
           "type": "array",
           "minItems": 2,
-          "items": {
-            "type": "string",
-            "enum": ["A", "B", "X", "Y", "L", "R", "ZL", "ZR", "PLUS", "MINUS", "LSTICK", "RSTICK"]
-          },
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/controllerButton" },
           "default": ["L", "R", "PLUS"]
         }
       },
@@ -127,5 +128,11 @@
       "additionalProperties": false
     }
   },
-  "additionalProperties": false
+  "additionalProperties": false,
+  "$defs": {
+    "controllerButton": {
+      "type": "string",
+      "enum": ["A", "B", "X", "Y", "L", "R", "ZL", "ZR", "PLUS", "MINUS", "LSTICK", "RSTICK"]
+    }
+  }
 }

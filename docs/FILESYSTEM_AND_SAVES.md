@@ -18,20 +18,28 @@ Horizon OS 内置的 `exFAT` 驱动在进程异常中止（崩溃、强行按电
      1. 写入同目录临时文件 `<filename>.tmp`
      2. 调用 `fflush()` + `fsync(fd)` 确保数据块落盘
      3. 调用 `rename("<filename>.tmp", "<filename>")` 原子替换目标文件
-3. **前端环境医生巡检**：
-   - `EnvironmentDoctor` 在诊断页提示用户优先使用 FAT32 格式 SD 卡，并在每次启动时自动清理残留的孤立 `.tmp` 文件。
+3. **启动器自动清理**
+   - `EnvironmentDoctor` 在启动器以全内存模式进入前端时自动清理残留的孤立 `.tmp` 文件。相册模式的启动引导不触碰这些文件。
 
 ---
 
 ## 2. 大小写不敏感路径解析（Case-Insensitive VFS）
 
-绝大多数 RPG Maker 游戏在 Windows（NTFS 大小写不敏感）上制作，经常出现脚本请求 `Audio/BGM/Town1.ogg`，而实际文件名为 `audio/bgm/TOWN1.OGG` 的情况。三大核心分别采取以下零开销方案：
+脚本可能请求 `Audio/BGM/Town1.ogg`，而磁盘上保存的是 `audio/bgm/TOWN1.OGG`。启动器先查找原名。对于非 ASCII 查询，公共路径解析器还会按 Unicode 16 的大小写折叠和规范分解比较。多个候选同时命中时，只接受原名精确匹配。匹配键不会写回磁盘，也不参与存档 ID 计算。用 Python 3.14 运行 `scripts/generate-unicode-lookup.py` 可重新生成查找表。
+
+### 文件名、归档和文字编码
+
+- 启动器和启动清单使用 UTF-8。Windows 原生文件接口使用宽字符路径。MTP 名称使用 UTF-16LE，长度包含末尾的空字符，最多容纳 254 个 UTF-16 代码单元。FTP 客户端应使用 UTF-8。SD 卡和系统的路径长度限制仍然适用。
+- ZIP 优先遵循 UTF-8 标志。未标记时检查 `0x7075` Unicode Path 的版本与原名 CRC，随后对实际解压路径执行安全检查。RAR 和 7Z 使用 libarchive 返回的 UTF-8 名称。缺少可靠编码信息的旧压缩包可能需要在电脑上用原始代码页打开，再以 UTF-8 文件名重新打包。
+- 启动器可读取带 BOM 的 UTF-16LE/BE INI 和 JSON 元数据。运行时仍由相应引擎读取原始数据，安装器不会改写游戏脚本或配置。文字能否显示还取决于字体字形和排版支持。
+
+### 运行时资源查找
 
 | 核心 | 大小写兼容实现机制 |
 | :--- | :--- |
 | **EasyRPG Player** | 上游 `DirectoryTree` 已原生对目录条目建立小写键映射缓存，天然大小写无关。 |
 | **mkxp-z** | 上游 `mkxp.json` 默认开启 `"pathCache": true`，启动时通过 PhysFS 枚举并建立全小写路径映射表，零额外开发成本。 |
-| **nxjs-mvz** | 由 `cores/nxjs-mvz/shim/src/vfs/` 在启动阶段一次性扫描 `contentRoot` 构建 `Map<lowercaseRelPath, actualSdPath>`，拦截所有 `fetch()`、`XMLHttpRequest`、`Image.src` 与 `Audio.src` 请求。 |
+| **nxjs-mvz** | `cores/nxjs-mvz/shim/src/vfs/` 扫描 `contentRoot` 后保留原名索引，并对资源请求尝试唯一的 NFC 小写别名。URL 路径先拆分再解码，避免中文和转义字符被重复处理。 |
 
 ---
 

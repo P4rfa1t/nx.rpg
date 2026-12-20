@@ -15,7 +15,9 @@
   "input": {
     "profile": "default",
     "swapConfirmCancel": false,
-    "enableTouch": true
+    "enableTouch": true,
+    "menu": "ZR",
+    "exitCombo": ["ZL", "ZR", "MINUS"]
   },
   "mvzOptions": {
     "renderer": "auto",

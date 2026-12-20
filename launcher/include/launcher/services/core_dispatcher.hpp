@@ -11,9 +11,10 @@ namespace nxrpg::launcher {
 
 enum class LaunchPrecheckStatus {
   Ready = 0,
-  WarnAppletModeHighRamCore,  // Applet Mode (~440 MB) + nxjs-mvz or mkxp-z (WASM/JIT/RAM risk)
+  ErrorFullMemoryRequired,   // The selected renderer/runtime cannot run in Applet Mode
   WarnMissingSharedRtp,       // Game likely requires RTP, and rtp/<engine>/ is empty
   ErrorCoreNroMissing,        // Target cores/<core>.nro does not exist on SD card
+  ErrorMissingEntry,
   ErrorGamePathMissing,       // Target game directory disappeared
   ErrorManifestWriteFailed,   // Failed atomic write to runtime/launch.json
 };

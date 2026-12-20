@@ -22,6 +22,17 @@ int main() {
   auto p2 = paths::resolve_case_insensitive(root.path(), "AUDIO\\bgm\\./Town1.ogg");
   NXRPG_CHECK(p2.has_value());
 
+  const auto mixed = root.path() / paths::from_utf8("Café/Школа/한글🌙.ogg");
+  test::write_bytes(mixed, "OggS");
+  NXRPG_CHECK(paths::resolve_case_insensitive(root.path(), "CAFE\u0301/школа/한글🌙.OGG") == mixed);
+#ifndef _WIN32
+  test::write_bytes(root.path() / "MixA", "a");
+  test::write_bytes(root.path() / "mixa", "b");
+  if (!std::filesystem::equivalent(root.path() / "MixA", root.path() / "mixa")) {
+    NXRPG_CHECK(!paths::resolve_case_insensitive(root.path(), "MIXA"));
+    NXRPG_CHECK(paths::resolve_case_insensitive(root.path(), "MixA") == root.path() / "MixA");
+  }
+#endif
   auto p_missing = paths::resolve_case_insensitive(root.path(), "audio/bgm/missing.ogg");
   NXRPG_CHECK(!p_missing.has_value());
 

@@ -1,6 +1,8 @@
 export type MvzEngineKind = 'rmmv' | 'rmmz';
 export type CpuProfile = 'system_default' | 'stock_1020' | 'boost_1581' | 'boost_1785';
 export type ScalingMode = 'fit' | 'stretch' | 'native';
+export type ControllerButton = 'A' | 'B' | 'X' | 'Y' | 'L' | 'R' | 'ZL' | 'ZR' |
+  'PLUS' | 'MINUS' | 'LSTICK' | 'RSTICK';
 
 export interface LaunchManifest {
   schemaVersion: 1;
@@ -37,7 +39,12 @@ export interface LaunchManifest {
   input: {
     profile: string;
     swapConfirmCancel: boolean;
-    exitCombo: string[];
+    // Optional for schema v1 manifests written before controller overrides.
+    menu?: ControllerButton;
+    pageUp?: ControllerButton;
+    pageDown?: ControllerButton;
+    auxiliary?: ControllerButton;
+    exitCombo: ControllerButton[];
   };
   coreOptions?: {
     mvz?: {

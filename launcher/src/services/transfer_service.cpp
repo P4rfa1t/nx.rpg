@@ -1,6 +1,8 @@
+#include "nxrpg/paths.hpp"
 #include "launcher/services/transfer_service.hpp"
 
 #if defined(__SWITCH__) || defined(NINTENDO_SWITCH)
+#include "nxrpg/logger.hpp"
 #include <arpa/inet.h>
 #include <switch.h>
 #include <sys/socket.h>
@@ -17,7 +19,7 @@ namespace {
 
 #if defined(__SWITCH__) || defined(NINTENDO_SWITCH)
 bool usable_root(const std::filesystem::path& sd_root, std::string& root) {
-  root = sd_root.lexically_normal().generic_string();
+  root = nxrpg::paths::utf8(sd_root.lexically_normal());
   while (root.ends_with('/')) root.pop_back();
   std::error_code ec;
   return root.starts_with("sdmc:/") && root.find_first_of(":\\", 5) == std::string::npos &&
@@ -43,7 +45,7 @@ std::string TransferService::start(Mode mode, const std::filesystem::path& sd_ro
     return {};
   }
 
-  // Borealis initializes the Switch socket and NIFM services before main().
+  // The launcher owns the Switch socket and NIFM sessions.
   struct in_addr local{};
   char address[INET_ADDRSTRLEN]{};
   if (R_FAILED(nifmGetCurrentIpAddress(&local.s_addr)) || !local.s_addr ||
@@ -65,7 +67,11 @@ std::string TransferService::start(Mode mode, const std::filesystem::path& sd_ro
 void TransferService::stop(Mode mode) {
 #if defined(__SWITCH__) || defined(NINTENDO_SWITCH)
   if (mode == Mode::Mtp && mtp_active_) {
-    rsl_mtp_stop();
+    const auto stats = rsl_mtp_stop();
+    NXLOG_INFO("mtp", "received=%llu recvMs=%llu sent=%llu sendMs=%llu",
+               static_cast<unsigned long long>(stats.received), static_cast<unsigned long long>(stats.recv_ns / 1000000),
+               static_cast<unsigned long long>(stats.sent), static_cast<unsigned long long>(stats.send_ns / 1000000));
+    if (stats.last_error[0]) NXLOG_ERROR("mtp", "Upload failed %s", stats.last_error);
     mtp_active_ = false;
     mtp_speed_.reset(0);
   } else if (mode == Mode::Ftp && ftp_active_) {
@@ -98,8 +104,10 @@ TransferService::Status TransferService::status() {
     out.mtp.active = true;
     out.mtp.running = st.running;
     out.mtp.connected = st.connected;
+    out.mtp.in_progress = st.connected && st.expect != 0;
     out.mtp.peer = st.client;
     out.mtp.file = st.file;
+    out.mtp.error = st.error;
     out.mtp.bytes = st.bytes;
     out.mtp.files = st.files;
     out.mtp.bytes_per_second = mtp_speed_.sample(st.bytes + st.sent);

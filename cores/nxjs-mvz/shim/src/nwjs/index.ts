@@ -40,6 +40,7 @@ function normalizePosix(p: string): string {
 
 export class NwjsSandboxShimImpl implements NwjsSandboxShim {
   private readonly fs: RuntimeFs;
+  onQuit?: () => void;
   private contentRoot = '';
   private saveRoot = '';
 
@@ -100,6 +101,9 @@ export class NwjsSandboxShimImpl implements NwjsSandboxShim {
     const self = this;
     const pathModule = {
       sep: '/',
+      delimiter: ':',
+      isAbsolute: (p: string) => /^(?:[\w-]+:)?[\\/]/.test(p),
+      normalize: (p: string) => normalizePosix(p) || '.',
       join: (...args: string[]) => {
         const joined = args.filter(Boolean).join('/');
         const normalized = normalizePosix(joined) || '.';
@@ -116,8 +120,9 @@ export class NwjsSandboxShimImpl implements NwjsSandboxShim {
       },
       extname: (p: string) => {
         const clean = p.replace(/\\/g, '/');
-        const idx = clean.lastIndexOf('.');
-        return idx >= 0 ? clean.slice(idx) : '';
+        const base = clean.replace(/\/+$/, '').split('/').pop() ?? '';
+        const idx = base.lastIndexOf('.');
+        return idx > 0 && base !== '..' ? base.slice(idx) : '';
       },
     };
 
@@ -144,7 +149,13 @@ export class NwjsSandboxShimImpl implements NwjsSandboxShim {
         }
         const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
         const enc = typeof opts === 'string' ? opts : opts?.encoding;
-        if (enc === 'utf8' || enc === 'utf-8') {
+        const codec = enc?.toLowerCase().replace('-', '');
+        if (codec === 'utf16le' || codec === 'ucs2') {
+          let result = '';
+          for (let i = 0; i + 1 < bytes.length; i += 2) result += String.fromCharCode(bytes[i] | bytes[i + 1] << 8);
+          return result;
+        }
+        if (codec === 'utf8') {
           return new TextDecoder().decode(bytes);
         }
         return bytes;
@@ -155,6 +166,15 @@ export class NwjsSandboxShimImpl implements NwjsSandboxShim {
           throw new Error(`EROFS: write blocked outside isolated save directory '${target}'`);
         }
         writeFileAtomicSync(self.fs, writePath, data);
+      },
+      appendFileSync(target: string, data: string | Uint8Array): void {
+        if (!self.isInsideSaveRoot(self.resolvePath(target).writePath)) throw new Error('EROFS: append outside save directory');
+        const prior = fsModule.existsSync(target) ? fsModule.readFileSync(target) as Uint8Array : new Uint8Array();
+        const more = typeof data === 'string' ? new TextEncoder().encode(data) : data;
+        const result = new Uint8Array(prior.length + more.length);
+        result.set(prior);
+        result.set(more, prior.length);
+        fsModule.writeFileSync(target, result);
       },
       renameSync(source: string, target: string): void {
         const from = self.resolvePath(source);
@@ -194,6 +214,7 @@ export class NwjsSandboxShimImpl implements NwjsSandboxShim {
         if (!st) throw new Error(`ENOENT: '${target}'`);
         return {
           size: st.size,
+          mtime: new Date(st.mtime * 1000),
           mtimeMs: st.mtime * 1000,
           isFile: () => !isDirectoryMode(st.mode),
           isDirectory: () => isDirectoryMode(st.mode),
@@ -201,7 +222,30 @@ export class NwjsSandboxShimImpl implements NwjsSandboxShim {
       },
     };
 
+    // Callback and promise variants deliberately share the exact sandbox
+    // checks and legacy-save fallback of their synchronous counterparts.
+    const promises: Record<string, (...args: any[]) => Promise<any>> = {};
+    const api: any = { ...fsModule, promises };
+    for (const [key, fn] of Object.entries(fsModule)) {
+      const name = key.slice(0, -4);
+      if (name === 'exists') {
+        api.exists = (path: string, cb: (exists: boolean) => void) => queueMicrotask(() => cb(fsModule.existsSync(path)));
+        continue;
+      }
+      promises[name] = (...args) => Promise.resolve().then(() => Reflect.apply(fn, fsModule, args));
+      api[name] = (...args: any[]) => {
+        const callback = args.pop();
+        if (typeof callback !== 'function') throw new TypeError('Callback required');
+        queueMicrotask(() => {
+          let result;
+          try { result = Reflect.apply(fn, fsModule, args); }
+          catch (err) { callback(err); return; }
+          callback(null, result);
+        });
+      };
+    }
     const g = globalThis as any;
+    const quit = () => self.onQuit?.();
     // Effekseer uses the Node clock whenever it sees the NW.js process object.
     const startedAt = Date.now();
     const nanosecondsPerSecond = 1_000_000_000n;
@@ -217,9 +261,26 @@ export class NwjsSandboxShimImpl implements NwjsSandboxShim {
       return [Number((elapsed - nanoseconds) / nanosecondsPerSecond), Number(nanoseconds)];
     };
     hrtime.bigint = nowNanoseconds;
+    const events = new Map<string, Function[]>();
+    const on = (name: string, fn: Function) => {
+      const list = events.get(name) ?? [];
+      list.push(fn);
+      events.set(name, list);
+      return g.process;
+    };
+    const off = (name: string, fn: Function) => {
+      const list = events.get(name);
+      const i = list?.lastIndexOf(fn) ?? -1;
+      if (i >= 0) list!.splice(i, 1);
+      return g.process;
+    };
     g.process = {
+      version: 'v20.0.0',
+      execPath: joinPosix(this.contentRoot, 'Game.exe'),
+      title: manifest.game.title,
+      exit: quit,
       platform: 'win32',
-      versions: { node: '20.0.0', nw: '0.49.2', 'node-webkit': '0.49.2' },
+      versions: { node: '20.0.0', nw: '0.49.2', 'node-webkit': '0.49.2', 'nw-flavor': 'normal' },
       argv: [],
       mainModule: { filename: joinPosix(this.contentRoot, 'index.html') },
       cwd: () => this.contentRoot,
@@ -227,47 +288,65 @@ export class NwjsSandboxShimImpl implements NwjsSandboxShim {
       hrtime,
       nextTick: (fn: (...args: any[]) => void, ...args: any[]) =>
         queueMicrotask(() => fn(...args)),
-      on: () => g.process,
-      once: () => g.process,
-      off: () => g.process,
-      removeListener: () => g.process,
-      emit: () => false,
+      on, addListener: on, off, removeListener: off,
+      removeAllListeners: (name?: string) => {
+        if (name === undefined) events.clear(); else events.delete(name);
+        return g.process;
+      },
+      once(name: string, fn: Function) {
+        const once = (...args: any[]) => { off(name, once); fn.apply(g.process, args); };
+        return on(name, once);
+      },
+      emit(name: string, ...args: any[]) {
+        const list = events.get(name)?.slice() ?? [];
+        for (const fn of list) fn.apply(g.process, args);
+        return list.length > 0;
+      },
     };
     const makeWindowHandle = () => ({
       show: () => {},
       focus: () => {},
-      close: () => {},
+      close: quit,
       enterFullscreen: () => {},
       leaveFullscreen: () => {},
+      // The Switch runtime has no inspector window. Closing it is idempotent.
       showDevTools: () => {},
+      closeDevTools: () => {},
+      isDevToolsOpen: () => false,
       setResizable: () => {},
       resizeTo: () => {},
       moveTo: () => {},
       on: () => {},
     });
+    const mainWindow = makeWindowHandle();
+    let clipboard = '';
     g.nw = {
+      process: g.process,
       App: {
         argv: [],
         fullArgv: [],
         dataPath: this.saveRoot,
         manifest: { name: manifest.game.title },
-        quit: () => {},
+        quit,
         on: () => {},
       },
       Window: {
-        get: makeWindowHandle,
+        get: () => mainWindow,
         open: makeWindowHandle,
       },
       Clipboard: {
         get: () => ({
-          get: () => '',
-          set: () => {},
-          clear: () => {},
+          get: () => clipboard,
+          set: (text: string) => { clipboard = String(text); },
+          clear: () => { clipboard = ''; },
         }),
       },
     };
     g.require = (id: string): unknown => {
-      if (id === 'fs') return fsModule;
+      id = id.replace(/^node:/, '');
+      if (id === 'fs') return api;
+      if (id === 'fs/promises') return promises;
+      if (id === 'process') return g.process;
       if (id === 'path') return pathModule;
       if (id === 'nw.gui') return g.nw;
       throw new Error(`Module '${id}' is not available in nx.rpg NW.js sandbox`);

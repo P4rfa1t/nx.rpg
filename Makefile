@@ -14,7 +14,7 @@ help:
 	@echo ""
 	@echo "Planned build targets (Phase 1 ~ Phase 3):"
 	@echo "  make test-host        Build & run host C++20 unit tests under tests/"
-	@echo "  make launcher         Build nx.rpg.nro (C++20 + Borealis frontend)"
+	@echo "  make launcher         Build nx.rpg.nro (C++20 + LVGL frontend)"
 	@echo "  make core-easyrpg     Build cores/easyrpg.nro (RM2000 / RM2003)"
 	@echo "  make core-nxjs-mvz    Build cores/nxjs-mvz.nro (RM MV / MZ, --fat)"
 	@echo "  make core-mkxp-z      Build cores/mkxp-z.nro (RM XP / VX / VX Ace)"

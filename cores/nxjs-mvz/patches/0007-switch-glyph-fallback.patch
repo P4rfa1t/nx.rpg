@@ -1,0 +1,136 @@
+--- a/packages/runtime/src/$.ts
++++ b/packages/runtime/src/$.ts
+@@ -223,6 +223,7 @@
+ 	appletSetMediaPlaybackState(state: boolean): void;
+ 	envSetNextLoad(path: string, argv?: string): void;
+ 	nxrpgSetShowFps(enabled: boolean): void;
++	nxrpgAddGameFace(name: string, bytes: ArrayBuffer, mz: boolean): void;
+ 	nxrpgRunStartupScript(callback: () => void): boolean;
+ 
+ 	// battery.c
+--- a/packages/runtime/src/switch/index.ts
++++ b/packages/runtime/src/switch/index.ts
+@@ -317,6 +317,10 @@
+ }
+ 
+ /** Bound a synchronous startup script. False aborts the game boot. */
++export function addGameFontFallback(name: string, bytes: ArrayBuffer, mz: boolean): void {
++	$.nxrpgAddGameFace(name, bytes, mz);
++}
++
+ export function runStartupScript(callback: () => void): boolean {
+ 	return $.nxrpgRunStartupScript(callback);
+ }
+--- a/source/canvas.cc
++++ b/source/canvas.cc
+@@ -56,6 +56,10 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "include/core/SkString.h"
++#include "glyph_support.hpp"
++#include "glyph_ttf.hpp"
++#include <string>
+ using namespace v8;
+ 
+ namespace {
+@@ -341,7 +345,44 @@
+ 
+ // nx.rpg: keep the game font whenever possible, resolving only missing glyphs.
+ // Copy shared fonts lazily: plExit can unmap them before Skia releases the face.
+-static SkTypeface *fallback_face(uint32_t cp, SkGlyphID &glyph) {
++struct GameFace {
++    std::string label;
++    sk_sp<SkTypeface> face;
++};
++static std::vector<GameFace> game_faces;
++static bool is_mz;
++static void add_game_face(const FunctionCallbackInfo<Value> &info) {
++    if (!info[0]->IsString() || !info[1]->IsArrayBuffer()) return;
++    is_mz = info[2]->IsTrue();
++    auto data = info[1].As<ArrayBuffer>()->GetBackingStore();
++    if (!data->ByteLength() || game_faces.size() >= 8) return;
++    String::Utf8Value label(info.GetIsolate(), info[0]);
++    auto mgr = SkFontMgr_New_Custom_Empty();
++    auto face = mgr->makeFromData(SkData::MakeWithCopy(data->Data(), data->ByteLength()));
++    if (face && *label) game_faces.push_back({std::string(*label, std::min<size_t>(96, label.length())), std::move(face)});
++}
++
++static bool visible_symbol(SkTypeface *face, SkGlyphID glyph) {
++    if (!face || !glyph) return false;
++    SkFont font(sk_ref_sp(face), 32);
++    SkRect bounds;
++    font.getBounds({&glyph, 1}, {&bounds, 1}, nullptr);
++    return !bounds.isEmpty();
++}
++
++static SkTypeface *fallback_face(uint32_t cp, SkGlyphID &glyph, SkTypeface *primary) {
++    auto usable = [&](SkTypeface *face) {
++        glyph = face->unicharToGlyph(cp);
++        return glyph && (!nxglyph::symbol(cp) || visible_symbol(face, glyph));
++    };
++    auto game = [&]() -> SkTypeface * {
++        for (const auto &entry : game_faces)
++            if (usable(entry.face.get())) return entry.face.get();
++        return nullptr;
++    };
++    // Keep established system CJK metrics when no glyph exists in the active face.
++    const bool cjk = nxglyph::cjk(cp);
++    if (!cjk) if (auto *face = game()) return face;
+ 	struct SharedFace {
+ 		PlSharedFontType type;
+ 		bool tried = false;
+@@ -360,10 +401,25 @@
+ 				entry.face = mgr->makeFromData(SkData::MakeWithCopy(data.address, data.size));
+ 			}
+ 		}
+-		if (entry.face && (glyph = entry.face->unicharToGlyph(cp)) != 0)
++		if (entry.face && usable(entry.face.get()))
+ 			return entry.face.get();
+ 	}
+-	return nullptr;
++    if (cjk) if (auto *face = game()) return face;
++    static auto symbols = SkFontMgr_New_Custom_Empty()->makeFromData(
++        SkData::MakeWithoutCopy(nxglyph::ttf, sizeof(nxglyph::ttf)));
++    if (symbols && (glyph = symbols->unicharToGlyph(cp)) != 0) return symbols.get();
++    static nxglyph::MissLog misses;
++    if (misses.first(cp)) {
++        SkString name;
++        if (primary) primary->getFamilyName(&name);
++        std::string tried = name.isEmpty() ? "Canvas" : name.c_str();
++        const char *system = ",zh-Hans,zh-Hans-ext,zh-Hant,Standard,KO";
++        if (cjk) tried += system;
++        for (const auto &entry : game_faces) tried += "," + entry.label;
++        if (!cjk) tried += system;
++        nxglyph::MissLog::write(cp, is_mz ? "rmmz" : "rmmv", tried + ",nx.rpg Symbols");
++    }
++    return nullptr;
+ }
+ 
+ struct FontRun {
+@@ -423,12 +479,11 @@
+ 	for (unsigned int i = 0; i < glyph_count; ++i) {
+ 		out_glyphs[i] = (SkGlyphID)gi[i].codepoint;
+ 		SkTypeface *face = nullptr;
+-		if (out_glyphs[i] == 0) {
+-			uint32_t cp;
+-			const auto *at = reinterpret_cast<const uint8_t *>(text) + gi[i].cluster;
+-			if (decode_utf8(&cp, at) > 0 && cp >= 0x80)
+-				face = fallback_face(cp, out_glyphs[i]);
+-		}
++        const auto *at = reinterpret_cast<const uint8_t *>(text) + gi[i].cluster;
++        uint32_t cp = 0;
++        if ((!out_glyphs[i] || *at >= 0x80) && decode_utf8(&cp, at) > 0 && cp >= 0x20 &&
++            (!out_glyphs[i] || (nxglyph::symbol(cp) && !visible_symbol(primary.getTypeface(), out_glyphs[i]))))
++            face = fallback_face(cp, out_glyphs[i], primary.getTypeface());
+ 		SkTypeface *desired = face ? face : primary.getTypeface();
+ 		if (runs.empty() || runs.back().font.getTypeface() != desired) {
+ 			runs.push_back({i, primary});
+@@ -2906,6 +2961,7 @@
+ }
+ 
+ void nx_init_canvas(Isolate *iso, Local<Object> init_obj) {
++	NX_SET_FUNC(init_obj, "nxrpgAddGameFace", add_game_face);
+ 	NX_SET_FUNC(init_obj, "canvasNew", nx_canvas_new);
+ 	NX_SET_FUNC(init_obj, "canvasInitClass", nx_canvas_init_class);
+ 	NX_SET_FUNC(init_obj, "canvasContext2dNew", nx_canvas_context_2d_new);

@@ -57,7 +57,7 @@ std::string trim_ws(std::string_view sv) {
 }
 
 std::string normalize_path_string(const fs::path& p) {
-  std::string s = p.generic_string();
+  std::string s = nxrpg::paths::utf8(p);
   while (s.size() > 1 && s.back() == '/') {
     // Keep "sdmc:/" or "C:/" intact
     if (s.size() >= 2 && s[s.size() - 2] == ':') break;
@@ -275,7 +275,7 @@ std::string find_first_image_in_dir(const fs::path& base, std::string_view rel_d
   std::vector<fs::path> candidates;
   for (fs::directory_iterator it(*dir_opt, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
     if (!it->is_regular_file(ec)) continue;
-    std::string ext = to_lower_ascii(it->path().extension().string());
+    std::string ext = to_lower_ascii(nxrpg::paths::utf8(it->path().extension()));
     if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp") {
       candidates.push_back(it->path());
     }
@@ -299,7 +299,7 @@ bool dir_contains_encrypted_mvz_assets(const fs::path& content_root) {
         continue;
       }
       if (!it->is_regular_file(ec)) continue;
-      std::string ext = to_lower_ascii(it->path().extension().string());
+      std::string ext = to_lower_ascii(nxrpg::paths::utf8(it->path().extension()));
       if (ext == ".rpgmvp" || ext == ".rpgmvo" || ext == ".rpgmvm" ||
           ext == ".png_" || ext == ".ogg_" || ext == ".m4a_") {
         return true;
@@ -374,7 +374,7 @@ std::optional<DetectedGame> inspect_direct(
     }
 
     if (g.title.empty()) {
-      g.title = game_dir.filename().string();
+      g.title = nxrpg::paths::utf8(game_dir.filename());
     }
 
     g.cover_source_path = find_first_image_in_dir(content_root, "img/titles1");
@@ -420,13 +420,13 @@ std::optional<DetectedGame> inspect_direct(
   std::vector<RootArchiveFile> root_archives;
   for (fs::directory_iterator it(game_dir, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
     if (!it->is_regular_file(ec)) continue;
-    std::string ext = to_lower_ascii(it->path().extension().string());
-    std::string stem = it->path().stem().string();
+    std::string ext = to_lower_ascii(nxrpg::paths::utf8(it->path().extension()));
+    std::string stem = nxrpg::paths::utf8(it->path().stem());
     if (ext == ".rgss3a" || ext == ".rgss2a" || ext == ".rgssad") {
       root_archives.push_back({it->path(), stem, ext});
     } else if (ext == ".ini") {
       if (auto bytes = read_file_bytes(it->path(), 64u * 1024u)) {
-        root_inis.push_back({it->path(), stem, parse_ini(*bytes)});
+        root_inis.push_back({it->path(), stem, parse_ini(encoding::decode_bom_text(*bytes))});
       }
     }
   }
@@ -522,7 +522,7 @@ std::optional<DetectedGame> inspect_direct(
       g.detected_encoding = options.fallback_encoding;
     }
     if (g.title.empty()) {
-      g.title = game_dir.filename().string();
+      g.title = nxrpg::paths::utf8(game_dir.filename());
     }
     g.cover_source_path = find_first_image_in_dir(game_dir, "Graphics/Titles");
     if (g.cover_source_path.empty()) {
@@ -605,10 +605,9 @@ std::optional<DetectedGame> inspect_direct(
       if (raw_title) {
         TextEncoding det = TextEncoding::Auto;
         g.title = trim_ws(encoding::decode_to_utf8(*raw_title, TextEncoding::Auto, &det));
-        if (det == TextEncoding::Auto && !raw_title->empty()) {
-          det = TextEncoding::Utf8;
-        }
-        g.detected_encoding = det;
+        // An ASCII title carries no evidence about the LDB/LMU code page.
+        if (std::any_of(raw_title->begin(), raw_title->end(), [](unsigned char c) { return c >= 128; }))
+          g.detected_encoding = det;
       }
     }
 
@@ -616,7 +615,7 @@ std::optional<DetectedGame> inspect_direct(
       g.detected_encoding = options.fallback_encoding;
     }
     if (g.title.empty()) {
-      g.title = game_dir.filename().string();
+      g.title = nxrpg::paths::utf8(game_dir.filename());
     }
     g.cover_source_path = find_first_image_in_dir(game_dir, "Title");
     return g;
@@ -639,15 +638,15 @@ void scan_recursive(
   std::vector<fs::path> subdirs;
   for (fs::directory_iterator it(current_dir, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
     if (!it->is_directory(ec)) continue;
-    std::string fname = it->path().filename().string();
-    if (is_ignored_dir_name(fname)) continue;
+    std::string fname = nxrpg::paths::utf8(it->path().filename());
+    if (is_ignored_dir_name(fname) || EngineDetector::install_in_progress(it->path())) continue;
     subdirs.push_back(it->path());
   }
   std::sort(subdirs.begin(), subdirs.end());
 
   for (const auto& sub : subdirs) {
-    std::string rel = fs::relative(sub, games_root, ec).generic_string();
-    if (ec || rel.empty()) rel = sub.filename().string();
+    std::string rel = nxrpg::paths::utf8(fs::relative(sub, games_root, ec));
+    if (ec || rel.empty()) rel = nxrpg::paths::utf8(sub.filename());
 
     if (auto detected = inspect_direct(sub, rel, options)) {
       out.push_back(std::move(*detected));
@@ -661,6 +660,12 @@ void scan_recursive(
 }
 
 }  // namespace
+
+bool EngineDetector::install_in_progress(const fs::path& directory) {
+  std::error_code ec;
+  const auto marker = fs::symlink_status(directory / install_marker, ec);
+  return fs::exists(marker) || (ec && ec != std::errc::no_such_file_or_directory);
+}
 
 std::string EngineDetector::compute_game_id(std::string_view relative_game_path) {
   // Normalize separators and trim slashes
@@ -732,7 +737,7 @@ std::string EngineDetector::compute_game_id(std::string_view relative_game_path)
 std::optional<DetectedGame> EngineDetector::inspect_directory(
     const fs::path& candidate_dir,
     const ScanOptions& options) {
-  std::string rel = candidate_dir.filename().string();
+  std::string rel = nxrpg::paths::utf8(candidate_dir.filename());
   if (rel.empty()) rel = normalize_path_string(candidate_dir);
 
   if (auto direct = inspect_direct(candidate_dir, rel, options)) {
@@ -747,12 +752,12 @@ std::optional<DetectedGame> EngineDetector::inspect_directory(
   std::vector<fs::path> child_dirs;
   for (fs::directory_iterator it(candidate_dir, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
     if (!it->is_directory(ec)) continue;
-    std::string fname = it->path().filename().string();
+    std::string fname = nxrpg::paths::utf8(it->path().filename());
     if (is_ignored_dir_name(fname)) continue;
     child_dirs.push_back(it->path());
   }
   if (child_dirs.size() == 1) {
-    std::string nested_rel = rel + "/" + child_dirs[0].filename().string();
+    std::string nested_rel = rel + "/" + nxrpg::paths::utf8(child_dirs[0].filename());
     return inspect_direct(child_dirs[0], nested_rel, options);
   }
   return std::nullopt;

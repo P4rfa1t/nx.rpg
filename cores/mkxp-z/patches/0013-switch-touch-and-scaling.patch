@@ -1,0 +1,55 @@
+--- a/src/config.h
++++ b/src/config.h
+@@ -133,6 +133,8 @@
+         std::string pageDownButton = "R";
+         std::string auxiliaryButton = "Y";
+         bool enableSoftwareKeyboard = true;
++        bool enableTouch = true;
++        bool nativeSize = false;
+         std::vector<std::string> exitCombo = {"L", "R", "PLUS"};
+     } nxrpg;
+     float fontScale;
+--- a/src/config.cpp
++++ b/src/config.cpp
+@@ -270,6 +270,7 @@
+                 auto &ro = mo["runtime"].as_object();
+                 GUARD(opts["rgssVersion"] = ro["rgssVersion"];)
+                 GUARD(nxrpg.cpuProfile = ro["cpuProfile"].as_string();)
++                GUARD(nxrpg.enableTouch = ro["enableTouch"].as_boolean();)
+                 GUARD(nxrpg.enableSoftwareKeyboard = ro["enableSoftwareKeyboard"].as_boolean();)
+             }
+             if (mo["video"].is_object()) {
+@@ -278,6 +279,8 @@
+                 GUARD(opts["displayFPS"] = vo["showFps"];)
+                 GUARD(opts["integerScalingActive"] = vo["integerScale"];)
+                 if (vo["scalingMode"].is_string()) {
++                    nxrpg.nativeSize = vo["scalingMode"].as_string() == "native";
++                    if (nxrpg.nativeSize) opts["integerScalingActive"] = false;
+                     opts["fixedAspectRatio"] = (vo["scalingMode"].as_string() != "stretch");
+                 }
+             }
+--- a/src/eventthread.cpp
++++ b/src/eventthread.cpp
+@@ -285,7 +285,7 @@
+             case SDL_FINGERDOWN :
+             case SDL_FINGERUP :
+             case SDL_FINGERMOTION :
+-                if (event.tfinger.fingerId >= MAX_FINGERS)
++                if (!rtData.config.nxrpg.enableTouch || event.tfinger.fingerId < 0 || event.tfinger.fingerId >= MAX_FINGERS)
+                     continue;
+                 break;
+         }
+--- a/src/display/graphics.cpp
++++ b/src/display/graphics.cpp
+@@ -921,6 +921,11 @@
+     
+     /* Enforces fixed aspect ratio, if desired */
+     void recalculateScreenSize(bool fixedAspectRatio) {
++        if (threadData->config.nxrpg.nativeSize && scRes.x <= winSize.x && scRes.y <= winSize.y) {
++            scSize = scRes;
++            scOffset = Vec2i((winSize.x - scRes.x) / 2, (winSize.y - scRes.y) / 2);
++            return;
++        }
+         scSize = winSize;
+         
+         if (!fixedAspectRatio) {

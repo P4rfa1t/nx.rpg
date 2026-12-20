@@ -1,0 +1,63 @@
+diff --git a/src/main.cpp b/src/main.cpp
+index 081e85b..e36bd23 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -52,6 +52,7 @@
+ 
+ #ifdef __SWITCH__
+ #include <switch.h>
++#include <EGL/egl.h>
+ #include <cerrno>
+ #include <cstdlib>
+ #include <sys/resource.h>
+@@ -332,6 +333,16 @@ int rgssThreadFun(void *userdata) {
+ static int nxrpgRgssThread(void *userdata) {
+   auto *data = static_cast<RGSSThreadData *>(userdata);
+   const int result = rgssThreadFun(userdata);
++  if (data->glContext) {
++    // SDL can unbind a current context only on its owning thread.
++    nxrpg_boot("[exit] RGSS releasing GL context");
++    SDL_GL_DeleteContext(data->glContext);
++    data->glContext = nullptr;
++    if (eglReleaseThread() == EGL_FALSE)
++      nxrpg_boot("[exit] EGL thread release failed: 0x%x", eglGetError());
++    else
++      nxrpg_boot("[exit] RGSS GL context and EGL thread released");
++  }
+   data->rgssFinished.set();
+   data->ethread->requestTerminate();
+   return result;
+@@ -1060,19 +1071,12 @@ int main(int argc, char *argv[]) {
+ 
+     alcCloseDevice(alcDev);
+ #ifdef __SWITCH__
+-    nxrpg_boot("[exit] OpenAL device closed");
+-    if (!envIsNso() && envGetExitFuncPtr()) {
+-      // SDL window/subsystem teardown can stall on Switch. The loader can
+-      // take over even when no explicit launcher return was scheduled.
+-      restoreClock();
+-      romfsExit();
+-      fflush(stdout);
+-      fflush(stderr);
+-      nxrpg_boot("[exit] returning to NRO loader via _Exit before SDL shutdown");
+-      std::_Exit(0);
+-    }
++    nxrpg_boot("[exit] OpenAL closed; destroying SDL window");
+ #endif
+     SDL_DestroyWindow(win);
++#ifdef __SWITCH__
++    nxrpg_boot("[exit] SDL window destroyed");
++#endif
+ 
+ #if defined(__WIN32__)
+     if (wsadata.wVersion)
+@@ -1085,6 +1089,9 @@ int main(int argc, char *argv[]) {
+     Sound_Quit();
+     TTF_Quit();
+     IMG_Quit();
++#ifdef __SWITCH__
++    nxrpg_boot("[exit] quitting SDL subsystems");
++#endif
+     SDL_Quit();
+ 
+ #ifdef __SWITCH__

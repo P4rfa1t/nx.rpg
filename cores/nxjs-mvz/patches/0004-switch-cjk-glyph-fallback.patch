@@ -1,0 +1,266 @@
+--- a/source/canvas.cc
++++ b/source/canvas.cc
+@@ -30,6 +30,9 @@
+ #include "include/core/SkColor.h"
+ #include "include/core/SkData.h"
+ #include "include/core/SkFont.h"
++#include "include/core/SkFontMgr.h"
++#include "include/ports/SkFontMgr_empty.h"
++#include <switch.h>
+ #include "include/core/SkFontMetrics.h"
+ #include "include/core/SkImage.h"
+ #include "include/core/SkImageFilter.h"
+@@ -336,25 +339,39 @@
+ 	hb_font_set_scale(context->state->hb_font, font_size * 64, font_size * 64);
+ }
+ 
+-// Shape `text` and return the scale factor to fit within max_width (<= 1).
+-static double get_text_scale(nx_canvas_context_2d_t *context, const char *text,
+-                            double max_width) {
+-	if (!context->state->hb_font)
+-		return 1.;
+-	hb_buffer_t *buf = hb_buffer_create();
+-	hb_buffer_set_direction(buf, HB_DIRECTION_LTR);
+-	hb_buffer_set_script(buf, HB_SCRIPT_COMMON);
+-	hb_buffer_set_language(buf, hb_language_get_default());
+-	hb_buffer_add_utf8(buf, text, -1, 0, -1);
+-	hb_shape(context->state->hb_font, buf, NULL, 0);
+-	unsigned int glyph_count = hb_buffer_get_length(buf);
+-	hb_glyph_position_t *glyph_pos = hb_buffer_get_glyph_positions(buf, NULL);
+-	double width = 0;
+-	for (unsigned int i = 0; i < glyph_count; ++i)
+-		width += glyph_pos[i].x_advance / 64.0;
+-	hb_buffer_destroy(buf);
+-	return width > max_width ? max_width / width : 1.;
+-}
++// nx.rpg: keep the game font whenever possible, resolving only missing glyphs.
++// Copy shared fonts lazily: plExit can unmap them before Skia releases the face.
++static SkTypeface *fallback_face(uint32_t cp, SkGlyphID &glyph) {
++	struct SharedFace {
++		PlSharedFontType type;
++		bool tried = false;
++		sk_sp<SkTypeface> face;
++	};
++	static SharedFace fonts[] = {
++	    {PlSharedFontType_ChineseSimplified}, {PlSharedFontType_ExtChineseSimplified},
++	    {PlSharedFontType_ChineseTraditional}, {PlSharedFontType_Standard},
++	    {PlSharedFontType_KO}};
++	for (auto &entry : fonts) {
++		if (!entry.tried) {
++			entry.tried = true;
++			PlFontData data{};
++			if (R_SUCCEEDED(plGetSharedFontByType(&data, entry.type))) {
++				auto mgr = SkFontMgr_New_Custom_Empty();
++				entry.face = mgr->makeFromData(SkData::MakeWithCopy(data.address, data.size));
++			}
++		}
++		if (entry.face && (glyph = entry.face->unicharToGlyph(cp)) != 0)
++			return entry.face.get();
++	}
++	return nullptr;
++}
++
++struct FontRun {
++	size_t start;
++	SkFont font;
++};
++
++static SkFont current_font(nx_canvas_context_2d_t *context, double size);
+ 
+ // How far `textBaseline` moves the alignment point away from the alphabetic
+ // baseline, in pixels, y-down. Shared by layout and measurement so the two can
+@@ -384,10 +401,11 @@
+ // Shape `text` via HarfBuzz and produce Skia glyph IDs + baseline-relative
+ // positions (y-down), applying text-align and text-baseline offsets. Returns
+ // the laid-out glyph ids/positions through the out vectors.
+-static void layout_glyphs(nx_canvas_context_2d_t *context, const char *text,
++static double layout_glyphs(nx_canvas_context_2d_t *context, const char *text,
+                           double ox, double oy,
+                           std::vector<SkGlyphID> &out_glyphs,
+-                          std::vector<SkPoint> &out_pos) {
++                          std::vector<SkPoint> &out_pos,
++                          std::vector<FontRun> &runs, double size) {
+ 	hb_buffer_t *buf = hb_buffer_create();
+ 	hb_buffer_set_direction(buf, HB_DIRECTION_LTR);
+ 	hb_buffer_set_script(buf, HB_SCRIPT_COMMON);
+@@ -399,13 +417,27 @@
+ 	hb_glyph_position_t *gp = hb_buffer_get_glyph_positions(buf, NULL);
+ 	out_glyphs.resize(glyph_count);
+ 	out_pos.resize(glyph_count);
++	runs.clear();
++	SkFont primary = current_font(context, size);
+ 	double x = 0, y = 0;
+ 	for (unsigned int i = 0; i < glyph_count; ++i) {
+ 		out_glyphs[i] = (SkGlyphID)gi[i].codepoint;
++		SkTypeface *face = nullptr;
++		if (out_glyphs[i] == 0) {
++			uint32_t cp;
++			const auto *at = reinterpret_cast<const uint8_t *>(text) + gi[i].cluster;
++			if (decode_utf8(&cp, at) > 0 && cp >= 0x80)
++				face = fallback_face(cp, out_glyphs[i]);
++		}
++		SkTypeface *desired = face ? face : primary.getTypeface();
++		if (runs.empty() || runs.back().font.getTypeface() != desired) {
++			runs.push_back({i, primary});
++			if (face) runs.back().font.setTypeface(sk_ref_sp(face));
++		}
+ 		// Skia text space is y-down (no negation, unlike the Cairo path).
+ 		out_pos[i] = SkPoint::Make((SkScalar)(x + gp[i].x_offset / 64.0),
+ 		                           (SkScalar)(y + gp[i].y_offset / 64.0));
+-		x += gp[i].x_advance / 64.0;
++		x += face ? runs.back().font.getWidth(out_glyphs[i]) : gp[i].x_advance / 64.0;
+ 		y += gp[i].y_advance / 64.0;
+ 	}
+ 	double alignment_offset = 0;
+@@ -420,6 +452,7 @@
+ 		                  (SkScalar)(oy + offset));
+ 	}
+ 	hb_buffer_destroy(buf);
++	return x;
+ }
+ 
+ // Build an SkFont for the current state (typeface + size).
+@@ -1696,6 +1729,21 @@
+ // Slice 5: text (HarfBuzz shaping -> Skia glyphs)
+ // ===========================================================================
+ 
++// Use the same typefaces for width fitting, alignment and rendering.
++static void fit_text(nx_canvas_context_2d_t *context, const char *text,
++                     double x, double y, double limit, std::vector<SkGlyphID> &glyphs,
++                     std::vector<SkPoint> &pos, std::vector<FontRun> &runs) {
++	const double size = context->state->font_size;
++	set_font_size(context, size);
++	double width = layout_glyphs(context, text, x, y, glyphs, pos, runs, size);
++	if (width > limit && width > 0) {
++		double scaled = size * limit / width;
++		set_font_size(context, scaled);
++		layout_glyphs(context, text, x, y, glyphs, pos, runs, scaled);
++		set_font_size(context, size);
++	}
++}
++
+ void nx_canvas_context_2d_fill_text(const FunctionCallbackInfo<Value> &info) {
+ 	ENTER_THIS;
+ 	if (!context->state->hb_font || !context->state->ft_face)
+@@ -1713,28 +1761,23 @@
+ 	// the next text op on the other context reads glyphs at the wrong
+ 	// size. Re-pin per call — one FT_Set_Char_Size + one
+ 	// hb_font_set_scale, sub-microsecond on cached faces.
+-	set_font_size(context, context->state->font_size);
+-	double scale = 1., font_size = context->state->font_size;
++	double limit = INFINITY;
+ 	if (info.Length() >= 4 && info[3]->IsNumber()) {
+-		double max_width;
+-		if (!info[3]->NumberValue(iso->GetCurrentContext()).To(&max_width))
++		if (!info[3]->NumberValue(iso->GetCurrentContext()).To(&limit) || limit <= 0)
+ 			return;
+-		scale = get_text_scale(context, *text, max_width);
+-		if (scale != 1.)
+-			set_font_size(context, font_size * scale);
+ 	}
+ 	std::vector<SkGlyphID> glyphs;
+ 	std::vector<SkPoint> pos;
+-	layout_glyphs(context, *text, args[0], args[1], glyphs, pos);
+-	if (!glyphs.empty()) {
+-		SkFont font = current_font(context, font_size * scale);
+-		SkPaint p = make_fill_paint(context);
+-		cr->drawGlyphs(SkSpan<const SkGlyphID>(glyphs.data(), glyphs.size()),
+-		               SkSpan<const SkPoint>(pos.data(), pos.size()),
+-		               SkPoint::Make(0, 0), font, p);
+-	}
+-	if (scale != 1.)
+-		set_font_size(context, font_size);
++	std::vector<FontRun> runs;
++	fit_text(context, *text, args[0], args[1], limit, glyphs, pos, runs);
++	SkPaint p = make_fill_paint(context);
++	for (size_t r = 0; r < runs.size(); ++r) {
++		const size_t start = runs[r].start;
++		const size_t end = r + 1 < runs.size() ? runs[r + 1].start : glyphs.size();
++		cr->drawGlyphs(SkSpan<const SkGlyphID>(glyphs.data() + start, end - start),
++		               SkSpan<const SkPoint>(pos.data() + start, end - start),
++		               SkPoint::Make(0, 0), runs[r].font, p);
++	}
+ }
+ 
+ void nx_canvas_context_2d_stroke_text(
+@@ -1749,26 +1792,23 @@
+ 	if (!*text)
+ 		return;
+ 	// Re-pin per call — see fill_text for full rationale.
+-	set_font_size(context, context->state->font_size);
+-	double scale = 1., font_size = context->state->font_size;
++	double limit = INFINITY;
+ 	if (info.Length() >= 4 && info[3]->IsNumber()) {
+-		double max_width;
+-		if (!info[3]->NumberValue(iso->GetCurrentContext()).To(&max_width))
++		if (!info[3]->NumberValue(iso->GetCurrentContext()).To(&limit) || limit <= 0)
+ 			return;
+-		scale = get_text_scale(context, *text, max_width);
+-		if (scale != 1.)
+-			set_font_size(context, font_size * scale);
+ 	}
+ 	std::vector<SkGlyphID> glyphs;
+ 	std::vector<SkPoint> pos;
+-	layout_glyphs(context, *text, args[0], args[1], glyphs, pos);
++	std::vector<FontRun> runs;
++	fit_text(context, *text, args[0], args[1], limit, glyphs, pos, runs);
+ 	if (!glyphs.empty()) {
+-		SkFont font = current_font(context, font_size * scale);
++		size_t run = 0;
+ 		// Accumulate each glyph's outline (offset to its position) into a path,
+ 		// then stroke it.
+ 		SkPathBuilder acc;
+ 		for (size_t i = 0; i < glyphs.size(); i++) {
+-			std::optional<SkPath> gp = font.getPath(glyphs[i]);
++			if (run + 1 < runs.size() && i == runs[run + 1].start) ++run;
++			std::optional<SkPath> gp = runs[run].font.getPath(glyphs[i]);
+ 			if (!gp)
+ 				continue;
+ 			SkMatrix m = SkMatrix::Translate(pos[i].x(), pos[i].y());
+@@ -1777,8 +1817,6 @@
+ 		SkPaint p = make_stroke_paint(context);
+ 		cr->drawPath(acc.snapshot(), p);
+ 	}
+-	if (scale != 1.)
+-		set_font_size(context, font_size);
+ }
+ 
+ void nx_canvas_context_2d_measure_text(
+@@ -1809,20 +1847,8 @@
+ 
+ 		std::vector<SkGlyphID> glyphs;
+ 		std::vector<SkPoint> pos;
+-		layout_glyphs(context, str, 0, 0, glyphs, pos);
+-
+-		// The advance width is unaffected by alignment; sum it directly.
+-		hb_buffer_t *buf = hb_buffer_create();
+-		hb_buffer_set_direction(buf, HB_DIRECTION_LTR);
+-		hb_buffer_set_script(buf, HB_SCRIPT_COMMON);
+-		hb_buffer_set_language(buf, hb_language_get_default());
+-		hb_buffer_add_utf8(buf, str, -1, 0, -1);
+-		hb_shape(context->state->hb_font, buf, NULL, 0);
+-		unsigned int glyph_count = hb_buffer_get_length(buf);
+-		hb_glyph_position_t *gp = hb_buffer_get_glyph_positions(buf, NULL);
+-		for (unsigned int i = 0; i < glyph_count; ++i)
+-			width += gp[i].x_advance / 64.0;
+-		hb_buffer_destroy(buf);
++		std::vector<FontRun> runs;
++		width = layout_glyphs(context, str, 0, 0, glyphs, pos, runs, context->state->font_size);
+ 
+ 		SkFont font = current_font(context, context->state->font_size);
+ 
+@@ -1830,8 +1856,12 @@
+ 		// positions. An empty string has no ink, and stays all zeros.
+ 		if (!glyphs.empty()) {
+ 			std::vector<SkRect> bounds(glyphs.size());
+-			font.getBounds(SkSpan<const SkGlyphID>(glyphs.data(), glyphs.size()),
+-			               SkSpan<SkRect>(bounds.data(), bounds.size()), nullptr);
++			for (size_t r = 0; r < runs.size(); ++r) {
++				const size_t start = runs[r].start;
++				const size_t end = r + 1 < runs.size() ? runs[r + 1].start : glyphs.size();
++				runs[r].font.getBounds({glyphs.data() + start, end - start},
++				                       {bounds.data() + start, end - start}, nullptr);
++			}
+ 			SkRect ink = SkRect::MakeEmpty();
+ 			bool first = true;
+ 			for (size_t i = 0; i < glyphs.size(); ++i) {

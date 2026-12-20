@@ -1,0 +1,181 @@
+--- a/src/eventthread.cpp
++++ b/src/eventthread.cpp
+@@ -733,8 +733,13 @@
+ 
+ void EventThread::setFullscreen(SDL_Window *win, bool mode)
+ {
++#ifndef __SWITCH__
+     SDL_SetWindowFullscreen
+     (win, mode ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
++#else
++    // The Switch only has one native window. Keep the script-visible flag.
++    (void)win;
++#endif
+     fullscreen = mode;
+ }
+ 
+@@ -770,12 +775,21 @@
+ 
+ void EventThread::requestWindowResize(int width, int height)
+ {
++#ifdef __SWITCH__
++    // SDL's Switch backend recreates the EGL surface on the event thread,
++    // while the RGSS thread still owns it (nwindowConfigureBuffer: 0xf59).
++    // Don't post an adjustment or leave the RGSS thread waiting for an ack.
++    (void)width;
++    (void)height;
++    return;
++#else
+     shState->rtData().rqWindowAdjust.set();
+     SDL_Event event;
+     event.type = usrIdStart + REQUEST_WINRESIZE;
+     event.window.data1 = width;
+     event.window.data2 = height;
+     SDL_PushEvent(&event);
++#endif
+ }
+ 
+ void EventThread::requestWindowReposition(int x, int y)
+--- a/src/display/graphics.cpp
++++ b/src/display/graphics.cpp
+@@ -47,6 +47,7 @@
+ 
+ #ifdef __SWITCH__
+ #include "nxrpg_fps_overlay.hpp"
++extern void nxrpg_boot(const char *fmt, ...);
+ #endif
+ 
+ #include <SDL.h>
+@@ -1071,6 +1072,14 @@
+             metaBlitBufferFlippedScaled(args...);
+             drawFpsOverlay();
+             SDL_GL_SwapWindow(threadData->window);
++#ifdef __SWITCH__
++            static bool firstSwap = true;
++            if (firstSwap) {
++                firstSwap = false;
++                nxrpg_boot("[boot] first RGSS swap returned (screen=%dx%d window=%dx%d)",
++                           scRes.x, scRes.y, winSize.x, winSize.y);
++            }
++#endif
+             mkxp_angle_direct3d_resize_callback = nullptr;
+         }
+ 
+@@ -1546,6 +1555,10 @@
+     p->scResLores = sizeLores;
+     
+     p->screen.setResolution(width, height);
++#ifdef __SWITCH__
++    if (p->integerScaleActive)
++        p->findHighestIntegerScale();
++#endif
+     
+     if (p->integerScaleActive)
+         p->rebuildIntegerScaleBuffer();
+@@ -1557,7 +1570,16 @@
+     
+     glState.scissorBox.set(IntRect(0, 0, p->scRes.x, p->scRes.y));
+     
++#ifdef __SWITCH__
++    // A logical resize won't generate SDL_WINDOWEVENT_SIZE_CHANGED here.
++    p->recalculateScreenSize(p->threadData->config.fixedAspectRatio);
++    p->updateScreenResoRatio(p->threadData);
++    SDL_Rect screen = {p->scOffset.x, p->scOffset.y, p->scSize.x, p->scSize.y};
++    p->threadData->ethread->notifyGameScreenChange(screen);
++    Debug() << "[video] RGSS logical resize; keeping EGL surface:" << width << height;
++#else
+     shState->eThread().requestWindowResize(width, height);
++#endif
+ }
+ 
+ void Graphics::resizeWindow(int width, int height, bool center) {
+--- a/src/sharedstate.cpp
++++ b/src/sharedstate.cpp
+@@ -166,7 +166,7 @@
+ 			try {
+ 				fileSystem.addPath(config.rtps[i].c_str());
+ 			} catch (const Exception &e) {
+-				Debug() << "RTP mount failed (continuing without):" << e.msg;
++				Debug() << "RTP mount failed (continuing without):" << e.msg.c_str();
+ 			}
+ 		}
+ 
+--- a/binding/binding-mri.cpp
++++ b/binding/binding-mri.cpp
+@@ -1062,6 +1062,10 @@
+     if (exc != Qnil)
+         return;
+     
++#ifdef __SWITCH__
++    if (!shState->rtData().rqTerm)
++        nxrpg_boot2("[boot] starting RGSS game scripts (count=%ld)", scriptCount);
++#endif
+     while (true) {
+         for (long i = 0; i < scriptCount; ++i) {
+             if (shState->rtData().rqTerm)
+@@ -1191,7 +1195,13 @@
+     snprintf(&ms[0], ms.size(), "Script '%s' line %s: %s occurred.\n\n%s",
+              file.c_str(), line, RSTRING_PTR(name), RSTRING_PTR(msg));
+     
++#ifdef __SWITCH__
++    // Don't create another window while EGL owns the only Switch surface.
++    shState->rtData().rgssErrorMsg = ms.c_str();
++    nxrpg_boot2("[boot] RGSS script exception: %s", ms.c_str());
++#else
+     showMsg(ms);
++#endif
+ }
+ 
+ #ifdef __SWITCH__
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -78,7 +78,7 @@
+     fsync(fileno(fp));
+     fclose(fp);
+ }
+-static void nxrpg_boot(const char *fmt, ...)
++void nxrpg_boot(const char *fmt, ...)
+ {
+     va_list ap;
+     va_start(ap, fmt);
+@@ -493,8 +493,8 @@
+                 conf.nxrpg.gameId.empty() ? "unknown" : conf.nxrpg.gameId.c_str());
+         fflush(logfp);
+         fclose(logfp);
+-        if (!freopen(conf.nxrpg.logPath.c_str(), "a", stderr)) {
+-          /* keep going without the mirror */
++        if (freopen(conf.nxrpg.logPath.c_str(), "a", stderr)) {
++          setvbuf(stderr, nullptr, _IONBF, 0);
+         }
+       }
+     }
+@@ -1045,20 +1045,18 @@
+     if (!rtData.rgssErrorMsg.empty()) {
+       Debug() << rtData.rgssErrorMsg;
+ #ifdef __SWITCH__
++      // stderr already owns the game log; a second writable handle can fail.
+       if (conf.nxrpg.active && !conf.nxrpg.logPath.empty()) {
+-        FILE *fp = fopen(conf.nxrpg.logPath.c_str(), "a");
+-        if (fp) {
+-          fprintf(fp, "[nx.rpg][FATAL][core=mkxp-z][game=%s][code=SCRIPT_ERR] %s\n",
+-                  conf.nxrpg.gameId.empty() ? "unknown" : conf.nxrpg.gameId.c_str(),
+-                  rtData.rgssErrorMsg.c_str());
+-          fflush(fp);
+-          fsync(fileno(fp));
+-          fclose(fp);
+-        }
+-      }
+-#endif
++        fprintf(stderr, "[nx.rpg][FATAL][core=mkxp-z][game=%s][code=SCRIPT_ERR] %s\n",
++                conf.nxrpg.gameId.empty() ? "unknown" : conf.nxrpg.gameId.c_str(),
++                rtData.rgssErrorMsg.c_str());
++        fflush(stderr);
++        fsync(fileno(stderr));
++      }
++#else
+       SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, conf.game.title.c_str(),
+                                rtData.rgssErrorMsg.c_str(), win);
++#endif
+     }
+ 
+     if (rtData.glContext)

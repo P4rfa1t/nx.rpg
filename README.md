@@ -1,19 +1,19 @@
 # nx.rpg
 
-**nx.rpg** 是一款面向 **Nintendo Switch** 的全世代 RPG Maker 统一运行器（All-in-One Runner）：基于 **C++20 + Borealis** 的原生风格统一前端，通过 libnx `envSetNextLoad` 链式调度三个独立 `.nro` 核心，一台机器通吃 **RPG Maker 2000 / 2003 / XP / VX / VX Ace / MV / MZ** 共 7 代引擎作品。
+**nx.rpg** 是面向 **Nintendo Switch** 的 RPG Maker 运行器，支持 **RPG Maker 2000 / 2003 / XP / VX / VX Ace / MV / MZ**。启动器使用 **C++20 + LVGL**，通过 libnx `envSetNextLoad` 调用三个独立 `.nro` 核心。
 
-> **当前状态**：Phase 1–4 代码全部完成并已通过实机初验（游戏启动、存档隔离、封面缓存、游玩时长、诊断中心、软键盘输入均可用）。持续迭代中：插件兼容性、发布打包流水线。
+当前版本：`v0.2.0`。当前源码中的全量 LVGL 启动器已通过 Switch 交叉编译和主机交互测试，待 Switch 真机验收。
 
 ## ✨ 特性
 
 - **7 代引擎全覆盖** —— 2k/2k3 走 LCF 事件解释器，XP/VX/VX Ace 跑真实 Ruby MRI 3.1 (RGSS 1/2/3)，MV/MZ 跑真 V8 + PixiJS，均为原生 Switch 交叉编译，非模拟器。
-- **统一前端** —— Borealis 原生 UI：全部游戏 / 最近游玩 / 环境与日志自检 / 全局设置四个页签；封面缩略图缓存、收藏、累计游玩时长、按引擎筛选（ZL/ZR）。
-- **进程级隔离** —— 每代引擎一个独立 `.nro` 核心，GPL（EasyRPG / mkxp-z）与 MIT（nx.js / 自有代码）代码永不同进程链接；核心独占全部内存，退出经 `envSetNextLoad` 秒回启动器并恢复上次焦点。
+- **统一前端** —— 顶部提供游戏库、搜索、导入游戏和设置。游戏库突出标题和引擎标签，提供最近游玩、收藏与引擎筛选。游戏详情显示累计游玩时长、游戏目录及独立存档路径。
+- **进程级隔离** —— 三个核心各自运行于独立 `.nro` 进程。退出时经 `envSetNextLoad` 返回启动器，并恢复上次游戏的焦点。
 - **存档完全隔离** —— 所有代际的存档统一重定向到 `saves/<game_id>/`（RGSS `Save*.rxdata` / MV/MZ `localStorage` + `save/` 均含 Copy-on-Write 旧档回退），游戏目录运行期严格只读。
 - **exFAT/FAT32 防损** —— 全部配置、缓存、清单与存档走 `<file>.tmp` → fflush → fsync → rename 原子写入；启动时自动清理崩溃残留的 `.tmp`。
-- **按需 CPU 调频** —— 默认"跟随系统"（尊重系统 powerd 与自装超频 KIP），也可手动钳制 1020/1581/1785 MHz。
-- **完整可观测性** —— 启动器日志 `logs/launcher.log` + **每游戏独立运行日志** `logs/games/<game_id>.log`（EasyRPG 全量 / mkxp-z stderr 镜像 / nxjs 带时间戳事件行），诊断页按游戏分组查看尾部，崩溃时前端自动弹窗定位。
-- **中文化输入** —— 全部核心接入系统软键盘（swkbd），角色起名输入 CJK 无压力；界面内置 zh-CN / en-US 等五语言。
+- **按需 CPU 调频** —— 全局默认「跟随系统」，CPU 频率由系统管理，也可指定 1020/1581/1785 MHz。单游戏选「继承全局」会采用全局档位，选「跟随系统」则让系统管理该游戏的 CPU 频率。
+- **运行日志** —— 启动器写入 `logs/launcher.log`，核心按游戏写入 `logs/games/<game_id>.log`。返回启动器后，若最近的核心日志记录了致命错误，启动器会提示查看日志。
+- **中文输入** —— 搜索和兼容的游戏输入框使用系统软键盘（swkbd）。启动器内置简体中文与英文界面。
 
 ## 🎮 支持矩阵
 
@@ -39,34 +39,53 @@
        │   ├── easyrpg.nro         # RM2k / RM2k3 核心
        │   ├── nxjs-mvz.nro        # RM MV / MZ 核心
        │   └── mkxp-z.nro          # RM XP / VX / VXAce 核心
-       ├── games/                  # 游戏放这里（每游戏一个文件夹）
+       ├── games/                  # 游戏文件夹与待安装的 ZIP、RAR、7Z
        ├── rtp/{rm2000,rm2003,rmxp,rmvx,rmvxa}/   # 可选：共享 RTP 池
        ├── fonts/                  # 可选：NotoSansCJK-Regular.ttc CJK 回退字体
        ├── config/global.json      # 可选：全局配置（省略则用默认值）
-       ├── cache/                  # 自动生成：库缓存 + 封面缩略图
+       ├── cache/                  # 自动生成：游戏库缓存与压缩包安装记录
        ├── saves/                  # 自动生成：按游戏隔离的存档
        ├── logs/                   # 自动生成：launcher.log + games/<game_id>.log 每游戏运行日志
        └── runtime/                # 自动生成：launch.json 启动清单
    ```
 
-3. **务必用全内存模式启动**：从相册 hbmenu 启动会进入 Applet 模式（~440 MB，V8 JIT 与大型 RGSS 堆受限）；按住 **R** 键启动任意已安装游戏（Title Takeover）即获得 ~3.2 GB 全内存。前端标题栏会显示当前模式。
-4. 放入游戏后启动 `nx.rpg.nro`，前端自动识别引擎世代并匹配核心，按 A 启动；游戏内按 **L + R + ＋** 返回前端。
+3. **必须以全内存模式启动**：返回 HOME，按住 **R** 打开一个已安装的游戏，直到 Homebrew Menu 出现，再打开 nx.rpg。从相册打开时可确认创建 HOME 快捷方式，但不能直接进入游戏库。
+4. 在游戏库选中游戏按 **A**，启动器会匹配对应核心。游戏内按 **L + R + ＋** 返回启动器。
+5. 按 **Y → 概览** 查看目录、修改显示名称或删除游戏。**永久删除会移除所示游戏目录内的全部文件，包括旧存档和补丁。** `saves/<game_id>/` 下的独立存档和单游戏设置保留。
 
-### 不拔 SD 卡传输游戏
+### 可选：创建 Switch HOME 菜单快捷方式
 
-在 Launcher 的 **文件传输** 标签打开对应开关（可同时开启）：
+在相册启动页选择「创建快捷方式」，或以全内存模式进入「设置 → HOME 菜单快捷方式」，再确认创建。若相册环境缺少所需服务权限，请改用全内存模式。它会添加一个 `nx.rpg` 图标，打开 SD 卡上固定位置的 `switch/nx.rpg/nx.rpg.nro`，并以全内存模式运行。更新时保留该路径即可，无需重建图标。要移除图标，可在 Switch「系统设置 → 数据管理 → 管理软件」中删除对应的 `nx.rpg` 软件，不必删除 SD 卡上的游戏、存档或启动器文件。
 
-- **USB MTP**：用支持数据传输的 USB 线连接可信电脑，在支持 MTP 的文件管理器里打开 `nx.rpg`。新游戏放到设备里的 `games/` 文件夹。
+快捷方式需要已有兼容的 Atmosphère 环境和 Horizon 19.0.0 或更新版本。不会自动创建；若发现同 ID 的应用会停止。创建时不要同时使用其他安装器。**使用自制系统或非官方快捷方式并连接任天堂服务时，主机或账号可能被封禁。全内存模式不会消除这类风险。** 不创建快捷方式也能继续用 **R** 键方式启动。
+
+### 导入游戏
+
+用读卡器时，把游戏文件夹或 ZIP、RAR、7Z 压缩包直接放入 SD 卡的 `switch/nx.rpg/games/`。也可在顶部打开「导入游戏」，直接启用 USB MTP 或 Wi-Fi FTP。两个服务可以同时运行。
+
+- **USB MTP**：用支持数据传输的 USB 线连接可信电脑，在支持 MTP 的文件管理器里打开 `nx.rpg`。新游戏放到设备里的 `games/` 文件夹。删除文件夹时会一并删除其中的内容；重扫游戏库可重建 `cache/`，但删除它会清除收藏、最近游玩和累计时长；`saves/` 是实际存档，请勿误删。
 - **局域网 FTP**：在同一个可信局域网内，使用支持被动模式的 FTP 客户端连接页面显示的地址（端口 `5000`），匿名登录即可，无需用户名和密码。FTP 是明文协议，请勿转发端口或在公共网络使用。上传不会覆盖同名文件。
 
-两个开关切换页签后仍会继续运行，直到手动关闭或退出 nx.rpg；启动游戏前会提示先关闭传输。两种方式看到的根目录都是 `switch/nx.rpg/`，可以访问其中的游戏、配置、存档、日志和核心，但不能访问这一级目录以外的 SD 卡内容。传输过程中开关下方会显示当前文件名与实时速率；传完后关闭开关，回到游戏库重新扫描。
+切换页面后传输继续运行。导入页显示当前文件、实时速率和已接收字节数。两种方式均共享 `switch/nx.rpg/` 下的游戏、配置、存档、日志和核心。启动游戏前会提示停止传输。散文件传完后可在游戏库按 **X** 重新扫描。
+
+发现待安装的压缩包时，游戏库显示数量，可直接打开列表。也可从「导入游戏 → 压缩包安装」进入。选中待安装的包并确认。如果传输仍在运行，选择「停止传输并安装」。支持 ZIP（Store / Deflate）、RAR（含 RAR5）和 7Z，请使用未加密的单文件包。安装时会显示当前文件、已解压字节数与可用空间。启动器直接解压到与压缩包同名的新目录，验证通过后才会在游戏库显示。
+
+安装成功后自动删除 SD 卡上的源压缩包，选择「在游戏库中查看」即可定位游戏。取消、安装失败或清理失败时会保留仍在 SD 卡上的原包。以往安装后留下的压缩包可在核验安装记录后手动删除。如果目标名称已被文件、目录或独立存档占用，压缩包列表会显示「名称冲突」。若断电后显示「未完成」，请在电脑上核对含 `.nxrpg-incomplete` 的同名目录，先把该目录移到电脑保存，再用原包重试。
+
+安装期间需要同时容纳原包和一份解压文件，不再创建 `.nxrpg-install-*` 暂存目录。FAT32 单文件上限为 `4,294,967,295` 字节，MTP 数据容器有效载荷上限为 `4,294,967,283` 字节。
+
+### 在游戏库查找和调整兼容性
+
+- **标题搜索**：从顶部进入「搜索」，选择关键词或按 **X** 打开系统软键盘。搜索支持部分标题，匹配英文字母时忽略大小写。可用 **ZL/ZR** 筛选引擎，搜索的关键词和筛选在本页独立保存。
+- **快捷收藏**：在游戏库或搜索结果选中游戏，按 **−** 或点底部「收藏」即可收藏或取消。收藏的游戏可在「我的收藏」查看。
+- **游戏详情**：选中游戏按 **Y**，或触屏点底部「游戏详情」。概览可启动游戏并查看存档路径。单游戏可在「画面与性能」「游戏手柄」「兼容选项」中覆盖全局设置。MV 支持自动、Canvas2D 或 WebGL2，MZ 需要全内存模式。XP/VX/VX Ace 可调整位图兼容修正、实心字体及跳帧。游戏设置在下次启动游戏时生效。
 
 <details>
 <summary>📁 游戏目录形态与单文件归档（传输慢的解法）</summary>
 
-- **2k/2k3**：`games/<名字>/RPG_RT.ldb`（+ `RPG_RT.lmt`）。EasyRPG 原生透明挂载 `.zip` / `.tar` / `.easyrpg`（`.lzh` 亦支持），可以把整个游戏压成一个 zip 放进 `games/`——zip 根目录直接是 `RPG_RT.ldb`（或 zip 内一层文件夹），几万个小文件变 1 个文件，拷卡时间缩短一个数量级。
-- **XP/VX/VXAce**：`games/<名字>/Game.ini` + `Game.rgssad/.rgss2a/.rgss3a`（或解包后的 `Data/`/`Graphics/`）。带官方加密包的游戏资产天然就是单文件；解包版同样建议读卡器直拷。
-- **MV/MZ**：`games/<名字>/www/index.html`（或包一层 `www`）。nx.js 运行时暂不支持 zip 挂载，必须散文件；强烈建议用 **USB 3.0 读卡器**直插电脑拷贝（避免 FTP/MTP 逐文件通道）。
+- **2k/2k3**：`games/<名字>/RPG_RT.ldb`（+ `RPG_RT.lmt`）。压缩包根目录可以直接放这些游戏文件，也可以放一个外层包装目录。
+- **XP/VX/VXAce**：`games/<名字>/Game.ini` + `Game.rgssad/.rgss2a/.rgss3a`（或解包后的 `Data/`/`Graphics/`）。
+- **MV/MZ**：`games/<名字>/index.html` 或 `games/<名字>/www/index.html`。打包时请保留游戏原来的目录结构，包括 `www/`。
 - 游戏检测规则详见 [docs/ENGINE_DETECTION.md](docs/ENGINE_DETECTION.md)。
 
 </details>
@@ -82,21 +101,23 @@ make validate
 # 2. 按锁定 SHA 检出三大上游核心到 third_party/（源码 gitignored）
 make bootstrap-cores
 
-# 3. 宿主机单元测试（无需 Switch 硬件；7 组 ctest）
-make test-host
+# 3. 宿主机测试（含 LVGL 界面）
+cmake -S tests -B build/host-tests -DNXRPG_TEST_LVGL_HOME=ON
+cmake --build build/host-tests --parallel
+ctest --test-dir build/host-tests --output-on-failure
 
-# 4a. 本地构建（Docker，一键产出全部 NRO）
+# 4. 构建启动器
+docker run --rm -v "$(pwd):/work" -w /work devkitpro/devkita64:latest \
+  bash scripts/build-launcher-switch.sh
+
+# 5. 构建三个核心
 docker run --rm -v "$(pwd):/work" -w /work --dns 223.5.5.5 nxrpg-devkita64:latest \
-  bash -c "bash scripts/build-launcher-switch.sh && bash scripts/build-easyrpg-switch.sh && bash scripts/build-mkxp-z-switch.sh"
+  bash -c "bash scripts/build-easyrpg-switch.sh && bash scripts/build-mkxp-z-switch.sh"
 docker run --rm -v "$(pwd):/work" -w /work --dns 223.5.5.5 nxrpg-nxjs-build:latest \
   bash -c "bash scripts/build-nxjs-mvz-switch.sh"
-
-# 4b. 或者直接推 main —— 每个构建目标有独立 workflow（按路径过滤，只重编译改动的目标）：
-#      build-launcher.yml / build-easyrpg.yml / build-nxjs-mvz.yml / build-mkxp-z.yml
-#      打 v* tag 会触发 release.yml：全量构建 + 单个安装 ZIP + GPL 源码归档 → GitHub Releases
 ```
 
-构建脚本特性：每次从干净上游树按序重放补丁队列（`git reset --hard` + `git clean`），产物直接落到 `sdcard/switch/nx.rpg/` 对应位置。工具链镜像、Meson 交叉文件与已知坑位清单见 [docs/BUILD_AND_CI.md](docs/BUILD_AND_CI.md)。
+宿主机测试需要 liblzma、bzip2、minizip 与 zlib 的开发包。CMake 会下载并校验 libarchive 3.8.9。启动器可独立构建。核心脚本从干净的上游树按序重放补丁队列。NRO 写入 `sdcard/switch/nx.rpg/` 中对应位置。CI 按路径构建各目标，`v*` 标签触发完整构建与发布包生成。[构建与 CI](docs/BUILD_AND_CI.md)
 
 ## 📚 文档
 
@@ -116,7 +137,7 @@ docker run --rm -v "$(pwd):/work" -w /work --dns 223.5.5.5 nxrpg-nxjs-build:late
 - [x] Phase 1 — EasyRPG 核心（RM2k/2k3）：manifest 解析、clkrst 调频、自定义 RTP、swkbd、回跳
 - [x] Phase 2 — nx.js MV/MZ 核心：TypeScript shim（大小写无关 VFS、RPGMV 加密解密、NW.js 沙箱、存档隔离、软键盘）
 - [x] Phase 3 — mkxp-z 核心（XP/VX/VXAce）：静态 Ruby 3.1、存档重定向、Win32API 垫片、swkbd 绑定
-- [x] Phase 4 — 统一前端打磨：封面缓存、游玩时长、诊断中心、完整日志、单列布局
+- [x] Phase 4 — 统一前端打磨：封面缓存、游玩时长、运行日志、单列布局
 - [x] Phase 5 — CI/CD：四作业并行构建 + 全仓契约校验 workflow
 - [ ] 实机全面验收（MV/MZ Effekseer、插件重度游戏）
 - [ ] 插件兼容性迭代（YEP / VisuStella / Galv 常用插件适配）

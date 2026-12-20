@@ -1,6 +1,8 @@
+import { PerformanceControllerImpl } from '../src/perf';
 import { describe, expect, it, vi } from 'vitest';
 import { RpgmAssetDecryptorImpl } from '../src/crypto/rpgm-decryptor';
 import { DomShimControllerImpl } from '../src/dom';
+import { DEFAULT_MANIFEST_PATH, MvzBootstrapImpl } from '../src/index';
 import type { FsStat, RuntimeFs } from '../src/fs-adapter';
 import { isExitComboPressed, SwitchInputBridgeImpl } from '../src/input';
 import { NwjsSandboxShimImpl } from '../src/nwjs';
@@ -111,6 +113,472 @@ function makeManifest(): LaunchManifest {
 }
 
 describe('CaseInsensitiveVfsImpl, IsolatedSaveStorageImpl & NwjsSandboxShimImpl', () => {
+  it('warms only a definite next picture, shares one read and expires unused bytes', async () => {
+    vi.useFakeTimers();
+    const mem = new MemoryRuntimeFs();
+    const readFile = vi.fn(async (path: string) => mem.readFileSync(path));
+    Object.assign(mem, { readFile });
+    mem.writeFileSync('sdmc:/test/img/pictures/肖像.png', new Uint8Array([42]));
+    const vfs = new CaseInsensitiveVfsImpl(new RpgmAssetDecryptorImpl(), mem);
+    await vfs.buildIndex('sdmc:/test');
+    class Interpreter {
+      _waitMode = 'message'; _index = 0;
+      _list = [{ code: 102, parameters: [] }, { code: 231, parameters: [1, '肖像'] }];
+      command101() { return false; }
+    }
+    try {
+      new PerformanceControllerImpl().observePictures({ Game_Interpreter: Interpreter }, vfs);
+      const event = new Interpreter();
+      expect(event.command101()).toBe(false);
+      expect(readFile).not.toHaveBeenCalled();
+      event._index = 1;
+      event.command101(); event.command101();
+      expect(readFile).toHaveBeenCalledTimes(1);
+      expect((await vfs.readAssetAsync('img/pictures/肖像.png'))?.bytes[0]).toBe(42);
+      expect(vfs.prefetchHits).toBe(1);
+      event.command101();
+      await vi.advanceTimersByTimeAsync(5100);
+      await vfs.readAssetAsync('img/pictures/肖像.png');
+      expect(readFile).toHaveBeenCalledTimes(3);
+      vfs.prefetchPaused = true;
+      event.command101();
+      expect(readFile).toHaveBeenCalledTimes(3);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('trims idle textures immediately on a large native spike and pauses speculative reads', () => {
+    vi.useFakeTimers();
+    const perf = new PerformanceControllerImpl();
+    const vfs = new CaseInsensitiveVfsImpl(new RpgmAssetDecryptorImpl(), new MemoryRuntimeFs());
+    perf.observePictures({}, vfs);
+    let used = 1083;
+    const gc = { maxIdle: 3600, run: vi.fn(() => expect(gc.maxIdle).toBe(300)) };
+    vi.stubGlobal('Switch', { memoryUsage: () => ({ nativeHeapTotal: 3110 * 1048576, nativeHeapUsed: used * 1048576 }) });
+    vi.stubGlobal('Graphics', { _app: { renderer: { textureGC: gc } } });
+    try {
+      perf.installMemoryPressureGuard(4096);
+      vi.advanceTimersByTime(5000);
+      used = 2031;
+      vi.advanceTimersByTime(5000);
+      expect(vfs.prefetchPaused).toBe(true);
+      expect(gc.maxIdle).toBe(3600);
+      used = 1085;
+      vi.advanceTimersByTime(5000);
+      expect(vfs.prefetchPaused).toBe(false);
+      used = 2031;
+      vi.advanceTimersByTime(5000);
+      expect(gc.run).toHaveBeenCalledOnce();
+    } finally { perf.restoreStockClocks(); vi.unstubAllGlobals(); vi.useRealTimers(); }
+  });
+
+  it('keeps parallel boot reads ordered even after cancellation and failure', async () => {
+    class Boot {}
+    const mem = new MemoryRuntimeFs();
+    const pending: Array<{ resolve: (data: Uint8Array) => void; reject: (err: Error) => void }> = [];
+    Object.assign(mem, { readFile: () => new Promise<Uint8Array>((resolve, reject) => pending.push({ resolve, reject })) });
+    mem.writeFileSync('sdmc:/test/db', new Uint8Array([1]));
+    const vfs = new CaseInsensitiveVfsImpl(new RpgmAssetDecryptorImpl(), mem);
+    await vfs.buildIndex('sdmc:/test');
+    vi.stubGlobal('Scene_Boot', Boot);
+    vi.stubGlobal('SceneManager', { _scene: new Boot() });
+    vi.stubGlobal('fetch', globalThis.fetch);
+    vi.stubGlobal('XMLHttpRequest', globalThis.XMLHttpRequest);
+    try {
+      vfs.installNetworkInterceptors();
+      const seen: string[] = [];
+      const send = (id: string) => {
+        const x = new XMLHttpRequest(); x.open('GET', 'db');
+        x.onload = () => seen.push(id); x.onerror = () => seen.push('error'); x.send(); return x;
+      };
+      send('a'); send('b'); const c = send('c'); send('d');
+      expect(pending.length).toBe(2);
+      pending[1].resolve(new Uint8Array([2]));
+      await vi.waitFor(() => expect(pending.length).toBe(3));
+      expect(seen).toEqual([]);
+      c.abort(); pending[2].resolve(new Uint8Array([3]));
+      await vi.waitFor(() => expect(pending.length).toBe(4));
+      pending[3].resolve(new Uint8Array([4])); pending[0].reject(new Error('SD'));
+      await vi.waitFor(() => expect(seen).toEqual(['error', 'b', 'd']));
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('queues SD reads in pairs, cancels stale requests and preserves sync XHR', async () => {
+    const mem = new MemoryRuntimeFs();
+    const pending: Array<(b: Uint8Array) => void> = [];
+    const readFile = vi.fn(() => new Promise<Uint8Array>(done => pending.push(done)));
+    Object.assign(mem, { readFile });
+    mem.writeFileSync('sdmc:/test/地図.json', new Uint8Array([65]));
+    const vfs = new CaseInsensitiveVfsImpl(new RpgmAssetDecryptorImpl(), mem);
+    await vfs.buildIndex('sdmc:/test');
+    const g = globalThis as any;
+    const save = [g.fetch, g.XMLHttpRequest];
+    try {
+      vfs.installNetworkInterceptors();
+      const request = (async: boolean) => {
+        const x = new XMLHttpRequest(); x.open('GET', '地図.json', async); x.send(); return x;
+      };
+      const a = request(true), b = request(true), stale = request(true), c = request(true);
+      stale.abort();
+      expect(readFile).toHaveBeenCalledTimes(2);
+      expect(request(false).responseText).toBe('A');
+      a.open('GET', '地図.json', false); a.send();
+      pending[0](new Uint8Array([66])); pending[1](new Uint8Array([67]));
+      await vi.waitFor(() => expect(pending.length).toBe(3));
+      pending[2](new Uint8Array([68]));
+      await vi.waitFor(() => expect(c.responseText).toBe('D'));
+      expect([a.responseText, b.responseText, stale.status]).toEqual(['A', 'C', 0]);
+      readFile.mockRejectedValueOnce(new Error('SD'));
+      const failed = request(true);
+      await vi.waitFor(() => expect(failed.readyState).toBe(4));
+      expect(failed.status).toBe(0);
+    } finally { [g.fetch, g.XMLHttpRequest] = save; }
+  });
+
+  it('decodes concurrent local images once and forgets them after completion', async () => {
+    const mem = new MemoryRuntimeFs();
+    const readFile = vi.fn(async () => new Uint8Array([1]));
+    Object.assign(mem, { readFile });
+    mem.writeFileSync('sdmc:/test/pic.png', new Uint8Array([1]));
+    const vfs = new CaseInsensitiveVfsImpl(new RpgmAssetDecryptorImpl(), mem);
+    await vfs.buildIndex('sdmc:/test');
+    const images: any[] = [];
+    vi.stubGlobal('Image', class { width = 9; height = 4; constructor() { images.push(this); } });
+    const revoke = vi.spyOn(URL, 'revokeObjectURL');
+    try {
+      const dom = new DomShimControllerImpl(vfs);
+      dom.install(makeManifest());
+      const a = new Image(), b = new Image(), c = new Image();
+      a.src = b.src = c.src = 'pic.png';
+      a.src = '';
+      await vi.waitFor(() => expect(images.length).toBe(1));
+      images[0].onload();
+      await vi.waitFor(() => expect(b.complete && c.complete).toBe(true));
+      expect(a.width).toBe(0);
+      expect(b.width).toBe(9);
+      expect(readFile).toHaveBeenCalledTimes(1);
+      b.src = 'pic.png';
+      await vi.waitFor(() => expect(images.length).toBe(2));
+      images[1].onerror(new Error('failed'));
+      expect(revoke).toHaveBeenCalledTimes(2);
+    } finally { revoke.mockRestore(); vi.unstubAllGlobals(); }
+  });
+
+  it.each(['rmmv', 'rmmz'] as const)('handles plugin DOM lifecycle, media and XHR for %s', async engine => {
+    const manifest = makeManifest();
+    manifest.game.engine = engine;
+    const fs = new MemoryRuntimeFs();
+    fs.writeFileSync(`${manifest.game.contentRoot}/movies/动画.webm`, new Uint8Array([1, 2]));
+    const vfs = new CaseInsensitiveVfsImpl(new RpgmAssetDecryptorImpl(), fs);
+    await vfs.buildIndex(manifest.game.contentRoot);
+    const render = vi.fn(), drawImage = vi.fn(), destroy = vi.fn();
+    const renderer = { render };
+    class Media extends EventTarget {
+      src = ''; paused = true; readyState = 3; videoWidth = 320; videoHeight = 240;
+      async play() { this.paused = false; }
+      pause() { this.paused = true; }
+    }
+    const media = new Media();
+    vi.stubGlobal('Video', class { constructor() { return media; } });
+    vi.stubGlobal('Audio', Media);
+    vi.stubGlobal('Graphics', { width: 800, height: 600, _renderer: renderer });
+    vi.stubGlobal('OffscreenCanvas', class { getContext() { return { drawImage }; } });
+    vi.stubGlobal('PIXI', { Sprite: class {
+      texture = { baseTexture: { update: vi.fn() } }; destroy = destroy;
+    }, Texture: { from: vi.fn() } });
+    vi.stubGlobal('fetch', globalThis.fetch);
+    vi.stubGlobal('XMLHttpRequest', globalThis.XMLHttpRequest);
+    try {
+      vfs.installNetworkInterceptors();
+      new DomShimControllerImpl(vfs).install(manifest);
+      const parent = document.createElement('div'), child = document.createElement('div');
+      const fragment = document.createDocumentFragment();
+      fragment.appendChild(child);
+      document.body.appendChild(parent);
+      parent.appendChild(fragment);
+      expect(fragment.hasChildNodes()).toBe(false);
+      expect(document.contains(child)).toBe(true);
+      child.classList.add('menu', 'hud');
+      expect(document.getElementsByClassName('menu hud')[0]).toBe(child);
+      child.removeAttribute('class');
+      expect(child.hasAttribute('class')).toBe(false);
+      const changed = vi.fn();
+      document.addEventListener('fullscreenchange', changed, { once: true });
+      await child.requestFullscreen();
+      expect(document.fullscreenElement).toBe(child);
+      await document.exitFullscreen();
+      expect(changed).toHaveBeenCalledTimes(1);
+      child.remove();
+      expect(parent.contains(child)).toBe(false);
+      const movie = document.createElement('video');
+      movie.id = 'GameVideo';
+      // Graphics._onTouchEnd also runs on the first controller keydown.
+      await expect(movie.play()).resolves.toBeUndefined();
+      expect(movie.paused).toBe(true);
+      expect(renderer.render).toBe(render);
+      movie.src = 'Movies/missing.webm';
+      await expect(movie.play()).rejects.toThrow('Media source unavailable');
+      movie.src = 'Movies/动画.webm';
+      movie.onloadeddata = vi.fn();
+      movie.load();
+      expect(media.src).toContain('movies/%E5%8A%A8%E7%94%BB.webm');
+      media.dispatchEvent(new Event('canplay'));
+      media.dispatchEvent(new Event('canplaythrough'));
+      expect(movie.onloadeddata).toHaveBeenCalledTimes(1);
+      await movie.play();
+      renderer.render('scene');
+      expect(drawImage).toHaveBeenCalledWith(media, 0, 0, 800, 600);
+      media.dispatchEvent(new Event('ended'));
+      expect(renderer.render).toBe(render);
+      expect(destroy).toHaveBeenCalledOnce();
+      const audio = document.createElement('audio');
+      audio.src = 'blob:fixture';
+      await audio.play();
+      expect(audio.paused).toBe(false);
+      audio.pause();
+      expect(audio.paused).toBe(true);
+      const xhr = new XMLHttpRequest(), states: number[] = [];
+      xhr.onreadystatechange = () => states.push(xhr.readyState);
+      xhr.open('GET', 'movies/动画.webm');
+      const loaded = new Promise<void>((resolve, reject) => { xhr.onload = () => resolve(); xhr.onerror = reject; });
+      xhr.send();
+      await loaded;
+      expect(states).toEqual([1, 2, 3, 4]);
+      expect(xhr.getResponseHeader('Content-Length')).toBe('2');
+      xhr.open('GET', 'other');
+      expect(xhr.getAllResponseHeaders()).toBe('');
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('uses the same save permissions for Node callbacks and promises', async () => {
+    const shim = new NwjsSandboxShimImpl(new MemoryRuntimeFs());
+    const g = globalThis as any;
+    for (const key of ['nw', 'process', 'require']) vi.stubGlobal(key, g[key]);
+    try {
+      shim.install(makeManifest());
+      const fs = g.require('node:fs'), promises = g.require('fs/promises');
+      await promises.writeFile('save/测试.rmmzsave', 'data');
+      const result = await new Promise((resolve, reject) => fs.readFile('save/测试.rmmzsave', 'utf8',
+        (err: unknown, text: string) => err ? reject(err) : resolve(text)));
+      expect(result).toBe('data');
+      await promises.appendFile('save/测试.rmmzsave', '🌙');
+      expect(fs.readFileSync('save/测试.rmmzsave', 'utf8')).toBe('data🌙');
+      await expect(promises.appendFile('data/System.json', 'x')).rejects.toThrow(/EROFS/);
+      const fired = vi.fn();
+      g.process.once('test', fired);
+      g.process.emit('test', 42);
+      g.process.emit('test', 43);
+      expect(fired).toHaveBeenCalledTimes(1);
+      expect(fired).toHaveBeenCalledWith(42);
+      await expect(promises.writeFile('data/System.json', 'x')).rejects.toThrow(/EROFS/);
+      const exit = shim.onQuit = vi.fn();
+      g.nw.Window.get().close();
+      expect(exit).toHaveBeenCalledOnce();
+      g.nw.Clipboard.get().set('中文');
+      expect(g.nw.Clipboard.get().get()).toBe('中文');
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('clears session-only storage on relaunch without changing persistent values', async () => {
+    const storage = new IsolatedSaveStorageImpl(new MemoryRuntimeFs());
+    await storage.install(makeManifest());
+    sessionStorage.setItem('key', 'session');
+    localStorage.setItem('key', 'persistent');
+    expect(sessionStorage.getItem('key')).toBe('session');
+    await storage.install(makeManifest());
+    expect(sessionStorage.length).toBe(0);
+    expect(localStorage.getItem('key')).toBe('persistent');
+  });
+
+  it('exports save thumbnails from the same 2D surface and propagates encoding errors', async () => {
+    const encode = vi.fn((...args: any[]) => `data:${args[0]};base64,AA==`);
+    const blob = new Blob(['pixel']);
+    const convert = vi.fn(async () => blob);
+    vi.stubGlobal('OffscreenCanvas', class { toDataURL = encode; convertToBlob = convert; getContext() { return {}; } });
+    try {
+      new DomShimControllerImpl(new CaseInsensitiveVfsImpl(new RpgmAssetDecryptorImpl(), new MemoryRuntimeFs())).install(makeManifest());
+      const canvas = document.createElement('canvas');
+      canvas.getContext('2d');
+      canvas.width = 441.6;
+      expect(canvas.width).toBe(441);
+      await expect(new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.8))).resolves.toBe(blob);
+      expect(convert).toHaveBeenCalledWith({ type: 'image/jpeg', quality: 0.8 });
+      expect(canvas.toDataURL()).toBe('data:image/png;base64,AA==');
+      expect(canvas.toDataURL('IMAGE/JPEG', 0.7)).toBe('data:image/jpeg;base64,AA==');
+      expect(encode).toHaveBeenLastCalledWith('image/jpeg', 0.7);
+      encode.mockImplementationOnce(() => { throw new Error('encode'); });
+      expect(() => canvas.toDataURL()).toThrow('encode');
+      canvas.width = 0;
+      expect(canvas.toDataURL()).toBe('data:,');
+      expect(encode).toHaveBeenCalledTimes(3);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('keeps dialogue timing separate from a longer non-dialogue frame', () => {
+    vi.useFakeTimers();
+    const perf = new PerformanceControllerImpl(), log = vi.fn();
+    class Message { _textState = {}; update() { return 7; } }
+    const message = new Message();
+    const manager = { updateScene() { return message.update(); } };
+    try {
+      vi.stubGlobal('Switch', { memoryUsage: () => ({}) });
+      perf.observeScene(manager, { Window_Message: Message });
+      perf.installMemoryPressureGuard(4096, log);
+      perf.recordFrame(0);
+      expect(manager.updateScene()).toBe(7);
+      manager.updateScene();
+      perf.recordFrame(90);
+      perf.recordFrame(290);
+      vi.advanceTimersByTime(5000);
+      expect(log.mock.calls[0][0]).toMatch(/worstMs=200 .*dialogueMs=90 dialogue\[.*ticks=2 .*active=1/);
+    } finally { perf.restoreStockClocks(); vi.useRealTimers(); }
+  });
+
+  it('observes scene timing without changing plugin arguments, return values or errors', () => {
+    const manager = { x: 3, updateScene(n: number) { return this.x + n; }, changeScene() { throw new Error('stop'); } };
+    const perf = new PerformanceControllerImpl();
+    perf.observeScene(manager);
+    expect(manager.updateScene(4)).toBe(7);
+    expect(() => manager.changeScene()).toThrow('stop');
+  });
+
+  it('releases only shim-owned URLs on image success, failure, reuse and reset', async () => {
+    const mem = new MemoryRuntimeFs();
+    mem.writeFileSync('sdmc:/test/image.png', new Uint8Array([1]));
+    const vfs = new CaseInsensitiveVfsImpl(new RpgmAssetDecryptorImpl(), mem);
+    await vfs.buildIndex('sdmc:/test');
+    const images: any[] = [];
+    vi.stubGlobal('Image', class {
+      width = 4; height = 2;
+      constructor() { images.push(this); }
+    });
+    const release = vi.spyOn(URL, 'revokeObjectURL');
+    try {
+      new DomShimControllerImpl(vfs).install(makeManifest());
+      const image = new Image();
+      const loaded = vi.fn();
+      image.onload = loaded;
+      image.src = 'image.png';
+      const stale = images[0].onload;
+      image.src = 'image.png';
+      stale();
+      expect(loaded).not.toHaveBeenCalled();
+      images[1].onload();
+      expect(loaded).toHaveBeenCalledTimes(1);
+      expect(image.width).toBe(4);
+      image.src = 'image.png';
+      images[2].onerror(new Error('decode'));
+      image.src = 'image.png';
+      image.src = '';
+      expect((image as any).nativeImg).toBeNull();
+      image.src = 'blob:caller';
+      images[4].onload();
+      expect(release.mock.calls.map(c => c[0])).toEqual(images.slice(0, 4).map(i => i.src));
+    } finally { release.mockRestore(); vi.unstubAllGlobals(); }
+  });
+
+  it('hands off fresh reads but keeps shared and offset XHR buffers isolated', async () => {
+    const mem = new MemoryRuntimeFs();
+    mem.writeFileSync('sdmc:/test/b.bin', new Uint8Array([0]));
+    const vfs = new CaseInsensitiveVfsImpl(new RpgmAssetDecryptorImpl(), mem);
+    await vfs.buildIndex('sdmc:/test');
+    const g = globalThis as any;
+    const save = [g.fetch, g.XMLHttpRequest];
+    try {
+      vfs.installNetworkInterceptors();
+      const read = () => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('GET', 'b.bin', false);
+        xhr.responseType = 'arraybuffer'; xhr.send(); return xhr.response;
+      };
+      const bytes = new Uint8Array([1, 2, 3]);
+      (mem as RuntimeFs).readFileSync = () => bytes.buffer;
+      expect(read()).not.toBe(bytes.buffer);
+      Object.assign(mem, { freshReadBuffers: true });
+      expect(read()).toBe(bytes.buffer);
+      mem.readFileSync = () => bytes.subarray(1);
+      const view = new Uint8Array(read());
+      expect([...view]).toEqual([2, 3]);
+      view[0] = 42;
+      expect(bytes[1]).toBe(2);
+    } finally { [g.fetch, g.XMLHttpRequest] = save; }
+  });
+
+  it('samples frame gaps, trims only idle GPU textures under sustained pressure, and restores settings', () => {
+    vi.useFakeTimers();
+    const perf = new PerformanceControllerImpl();
+    const log = vi.fn(), clearTextureCache = vi.fn();
+    const gc = { maxIdle: 3600, run: vi.fn(() => { expect(gc.maxIdle).toBe(600); }) };
+    vi.stubGlobal('Switch', { memoryUsage: () => ({ nativeHeapUsed: 91, nativeHeapTotal: 100 }) });
+    vi.stubGlobal('Graphics', { _renderer: { textureGC: gc } });
+    vi.stubGlobal('PIXI', { utils: { clearTextureCache } });
+    try {
+      perf.installMemoryPressureGuard(4096, log);
+      perf.recordFrame(0);
+      perf.recordFrame(16);
+      perf.recordUpload(12, true);
+      perf.recordFrame(49);
+      perf.recordFrame(5060);
+      vi.advanceTimersByTime(5000);
+      expect(log.mock.calls[0][0]).toContain('frames=2 over25ms=1 worstMs=33');
+      expect(log.mock.calls[0][0]).toContain('avgMs=24.50 uploads=1 direct=1 uploadMs=12 slowWithUpload8ms=1 worstFrameUploadMs=12');
+      expect(gc.run).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(25000);
+      expect(gc.run).toHaveBeenCalledTimes(1);
+      expect(gc.maxIdle).toBe(3600);
+      expect(clearTextureCache).not.toHaveBeenCalled();
+      perf.restoreStockClocks();
+      vi.advanceTimersByTime(60000);
+      expect(gc.run).toHaveBeenCalledTimes(1);
+    } finally { perf.restoreStockClocks(); vi.useRealTimers(); vi.unstubAllGlobals(); }
+  });
+
+  it.each(['rmmv', 'rmmz'] as const)('uploads fresh canvas pixels without staging or dropping GL overloads for %s', engine => {
+    const g = globalThis as any;
+    const gl = { texImage2D: vi.fn(), texSubImage2D: vi.fn() };
+    const original = gl.texImage2D, sub = gl.texSubImage2D;
+    const data = new Uint8ClampedArray(12).subarray(4, 12);
+    const read = vi.fn(() => ({ data }));
+    vi.stubGlobal('screen', { getContext: () => gl });
+    vi.stubGlobal('OffscreenCanvas', class { getContext() { return { getImageData: read }; } });
+    try {
+      const dom = new DomShimControllerImpl(new CaseInsensitiveVfsImpl(new RpgmAssetDecryptorImpl(), new MemoryRuntimeFs()));
+      const manifest = makeManifest();
+      manifest.game.engine = engine;
+      dom.install(manifest);
+      g.document.createElement('canvas').getContext('webgl');
+      const source = g.document.createElement('canvas');
+      source.width = 2; source.height = 1;
+      gl.texImage2D(3553, 0, 6408, 6408, 5121, source);
+      expect(read).toHaveBeenCalledWith(0, 0, 2, 1);
+      expect(original.mock.calls[0].slice(0, 8)).toEqual([3553, 0, 6408, 2, 1, 0, 6408, 5121]);
+      expect(original.mock.calls[0][8].byteOffset).toBe(4);
+      data[0] = 77;
+      gl.texSubImage2D(3553, 0, 3, 4, 6408, 5121, source);
+      expect(sub.mock.calls[0][8][0]).toBe(77);
+      expect(sub.mock.calls[0].slice(0, 8)).toEqual([3553, 0, 3, 4, 2, 1, 6408, 5121]);
+      const raw = new Uint8Array(20);
+      gl.texImage2D(3553, 0, 6408, 2, 1, 0, 6408, 5121, raw, 4);
+      expect(original.mock.calls[1].slice(8)).toEqual([raw, 4]);
+      expect(read).toHaveBeenCalledTimes(2);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('keeps exact Unicode asset spellings and uses only unambiguous NFC aliases', async () => {
+    const mem = new MemoryRuntimeFs();
+    const root = 'sdmc:/games/冒険 한글🌙';
+    const file = 'img/Café 𠮷.png';
+    mem.writeFileSync(`${root}/${file}`, new Uint8Array([1]));
+    const vfs = new CaseInsensitiveVfsImpl(new RpgmAssetDecryptorImpl(), mem);
+    await vfs.buildIndex(root);
+    expect(vfs.resolveAssetPath('https://example.invalid/' + encodeURI(file.normalize('NFD')))).toBe(`${root}/${file}`);
+    mem.writeFileSync(`${root}/${file.normalize('NFD')}`, new Uint8Array([2]));
+    await vfs.buildIndex(root);
+    expect(vfs.size()).toBe(2);
+    expect(vfs.readAssetBytes(file)?.bytes[0]).toBe(1);
+    expect(vfs.readAssetBytes(file.normalize('NFD'))?.bytes[0]).toBe(2);
+    expect(vfs.resolveAssetPath(file.toUpperCase())).toBeNull();
+  });
+
   it('resolves mixed-case paths and encrypted fallbacks under contentRoot', async () => {
     const mem = new MemoryRuntimeFs();
     const manifest = makeManifest();
@@ -140,6 +608,43 @@ describe('CaseInsensitiveVfsImpl, IsolatedSaveStorageImpl & NwjsSandboxShimImpl'
     expect(plainRead?.bytes[0]).toBe(0x89);
     const encRead = vfs.readAssetBytes('img/pictures/Hero.rpgmvp');
     expect(new TextDecoder().decode(encRead?.bytes.slice(0, 5))).toBe('RPGMV');
+  });
+
+  it('indexes typed directories without per-file stats and falls back only for unknown entries', async () => {
+    const mem = new MemoryRuntimeFs();
+    const root = makeManifest().game.contentRoot;
+    const bytes = new TextEncoder().encode('asset');
+    for (const file of ['js/rmmz_core.js', 'img/标题 Title.PNG', 'audio/Theme.OGG', 'data/System.json']) {
+      mem.writeFileSync(`${root}/${file}`, bytes);
+    }
+    const stat = vi.spyOn(mem, 'statSync');
+    const vfs = new CaseInsensitiveVfsImpl(new RpgmAssetDecryptorImpl(), mem);
+    await vfs.buildIndex(root);
+    expect(vfs.statFallbacks).toBe(8);
+    const reference = vfs.resolveAssetPath('IMG/%E6%A0%87%E9%A2%98%20title.png?v=2');
+    expect(reference).toBe(`${root}/img/标题 Title.PNG`);
+    const typed = vi.fn((path: string) => (mem.readDirSync(path) ?? []).map((name) => ({
+      name, isFile: path !== root, isDirectory: path === root,
+    })));
+    Object.assign(mem, { readDirEntriesSync: typed });
+    stat.mockClear();
+    await vfs.buildIndex(root);
+    expect(typed).toHaveBeenCalledTimes(5);
+    expect(stat).not.toHaveBeenCalled();
+    expect(vfs.size()).toBe(4);
+    expect(vfs.resolveAssetPath('img/标题 title.png')).toBe(reference);
+    expect(vfs.readAssetBytes('./AUDIO/theme.ogg#1')?.bytes).toEqual(bytes);
+    expect(vfs.readAssetBytes('js/rmmz_core.js')?.bytes).toEqual(bytes);
+    typed.mockImplementationOnce(() => [
+      { name: '.', isDirectory: true, isFile: false }, { name: '..', isDirectory: true, isFile: false },
+      { name: 'data', isDirectory: false, isFile: false },
+    ]);
+    await vfs.buildIndex(root);
+    expect(stat).toHaveBeenCalledTimes(1);
+    expect(vfs.statFallbacks).toBe(1);
+    expect(vfs.size()).toBe(1);
+    expect(vfs.readAssetBytes('DATA/system.json')?.bytes).toEqual(bytes);
+    expect(vfs.resolveAssetPath('audio/theme.ogg')).toBeNull();
   });
 
   it('persists localStorage atomically in saves/<id>/localstorage.json', async () => {
@@ -175,6 +680,10 @@ describe('CaseInsensitiveVfsImpl, IsolatedSaveStorageImpl & NwjsSandboxShimImpl'
     const req = (globalThis as any).require as (id: string) => any;
     const fs = req('fs');
 
+    fs.writeFileSync('save/冒険🌙.dat', '中文 한글 𠮷');
+    expect(fs.readFileSync('save/冒険🌙.dat', 'UTF-8')).toBe('中文 한글 𠮷');
+    fs.writeFileSync('save/参数.ini', new Uint8Array([0x2d, 0x4e, 0x3c, 0xd8, 0x19, 0xdf]));
+    expect(fs.readFileSync('save/参数.ini', 'utf16le')).toBe('中🌙');
     // Reads initial save from contentRoot/save via CoW fallback
     expect(fs.existsSync('save/file1.rpgsave')).toBe(true);
     expect(fs.readFileSync('save/file1.rpgsave', 'utf8')).toBe('legacy-save');
@@ -197,6 +706,14 @@ describe('CaseInsensitiveVfsImpl, IsolatedSaveStorageImpl & NwjsSandboxShimImpl'
     expect(Array.isArray(g.nw.App.argv)).toBe(true);
     expect(g.nw.App.argv.length).toBe(0);
     expect(typeof g.nw.Window.get().showDevTools).toBe('function');
+    const gui = req('nw.gui');
+    expect(gui.process).toBe(g.process);
+    expect(gui.process.versions['nw-flavor']).toBe('normal');
+    const windowHandle = gui.Window.get();
+    windowHandle.closeDevTools();
+    windowHandle.closeDevTools();
+    expect(windowHandle.isDevToolsOpen()).toBe(false);
+    expect(() => req('child_process')).toThrow(/not available/);
     expect(typeof g.nw.Clipboard.get().get).toBe('function');
     const start = g.process.hrtime();
     const [seconds, nanoseconds] = g.process.hrtime(start);
@@ -333,6 +850,39 @@ describe('CaseInsensitiveVfsImpl, IsolatedSaveStorageImpl & NwjsSandboxShimImpl'
     }
   });
 
+  it('trims MV gauge gradient colors without masking invalid stops or replacing the gradient', () => {
+    class Gradient {
+      stops: [number, string][] = [];
+      addColorStop(offset: number, color: string) {
+        if (offset < 0 || offset > 1) throw new RangeError('offset');
+        if (!/^#[a-f0-9]{6}$/i.test(color)) throw new SyntaxError('color');
+        this.stops.push([offset, color]);
+      }
+    }
+    vi.stubGlobal('CanvasGradient', Gradient);
+    vi.stubGlobal('OffscreenCanvas', class {
+      getContext() { return { createLinearGradient: () => new Gradient() }; }
+    });
+    try {
+      const dom = new DomShimControllerImpl(new CaseInsensitiveVfsImpl(new RpgmAssetDecryptorImpl(), new MemoryRuntimeFs()));
+      dom.install(makeManifest());
+      const installed = Gradient.prototype.addColorStop;
+      dom.install(makeManifest());
+      expect(Gradient.prototype.addColorStop).toBe(installed);
+      const ctx = document.createElement('canvas').getContext('2d')!;
+      const gradient = ctx.createLinearGradient(0, 0, 80, 0);
+      gradient.addColorStop(0, '#66CCFF\t');
+      gradient.addColorStop(0.5, ' \n#123456\r');
+      gradient.addColorStop(1, '#FFFFFF');
+      expect(gradient).toBeInstanceOf(Gradient);
+      expect(gradient).toHaveProperty('stops', [[0, '#66CCFF'], [0.5, '#123456'], [1, '#FFFFFF']]);
+      expect(() => gradient.addColorStop(0, '#66 CCFF')).toThrow(SyntaxError);
+      expect(() => gradient.addColorStop(2, '#66CCFF\t')).toThrow(RangeError);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('presents Canvas2D at a centered scale while keeping the logical canvas size', () => {
     const manifest = makeManifest();
     manifest.coreOptions!.mvz!.renderer = 'canvas2d';
@@ -359,6 +909,91 @@ describe('CaseInsensitiveVfsImpl, IsolatedSaveStorageImpl & NwjsSandboxShimImpl'
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it('provides document nodes, inert documents and independent deep clones for MV DOM probes', () => {
+    const dom = new DomShimControllerImpl(new CaseInsensitiveVfsImpl(new RpgmAssetDecryptorImpl(), new MemoryRuntimeFs()));
+    dom.install(makeManifest());
+    const doc = (globalThis as any).document;
+    expect([doc.nodeType, doc.nodeName, doc.documentElement.nodeName]).toEqual([9, '#document', 'HTML']);
+    expect(doc.ownerDocument).toBeNull();
+    expect(doc.body.ownerDocument).toBe(doc);
+    expect(doc.defaultView).toBe(globalThis);
+    expect(doc.createComment('x').nodeType).toBe(8);
+    const fragment = doc.createDocumentFragment();
+    const div = fragment.appendChild(doc.createElement('div'));
+    const input = div.appendChild(doc.createElement('input'));
+    input.setAttribute('checked', 'checked');
+    const fn = vi.fn();
+    input.addEventListener('change', fn);
+    const copy = div.cloneNode(true).cloneNode(true);
+    expect(div.cloneNode().lastChild).toBeNull();
+    expect(copy.lastChild.checked).toBe(true);
+    expect(copy.lastChild.parentNode).toBe(copy);
+    expect(copy.lastChild.ownerDocument).toBe(doc);
+    copy.lastChild.setAttribute('id', 'new');
+    expect(input.id).toBe('');
+    copy.lastChild.dispatchEvent({ type: 'change' });
+    expect(fn).not.toHaveBeenCalled();
+    div.innerHTML = '<textarea>x</textarea>';
+    expect(div.cloneNode(true).lastChild.defaultValue).toBe('x');
+    const other = doc.implementation.createHTMLDocument('test');
+    expect(other.defaultView).toBeNull();
+    expect(other.body.ownerDocument).toBe(other);
+    other.body.innerHTML = '<form></form><form></form>';
+    expect(other.body.childNodes).toHaveLength(2);
+    expect(doc.body.childNodes).toHaveLength(0);
+    expect(other.createElement('canvas').ownerDocument).toBe(other);
+  });
+
+  it('converts 134119 UTF-16 units without overflowing the V8 stack', () => {
+    const original = Function.prototype.apply;
+    const dom = new DomShimControllerImpl(new CaseInsensitiveVfsImpl(new RpgmAssetDecryptorImpl(), new MemoryRuntimeFs()));
+    dom.install(makeManifest());
+    const units = new Uint16Array(134119).fill(0x4e2d);
+    units.set([0xd83d, 0xde00], 8191);
+    const expected = '中'.repeat(8191) + '😀' + '中'.repeat(units.length - 8193);
+    expect(String.fromCharCode.apply(null, units as any)).toBe(expected);
+    expect(String.fromCharCode.apply(null, [...units])).toBe(expected);
+    expect(String.fromCharCode.apply(null, [0, -1])).toBe('\0\uffff');
+    expect(Function.prototype.apply).toBe(original);
+  });
+
+  it('supports synchronous plugins, abort, reuse, blob and missing fonts', async () => {
+    const mem = new MemoryRuntimeFs();
+    const manifest = makeManifest();
+    mem.writeFileSync(`${manifest.game.contentRoot}/Data/Test.json`, new TextEncoder().encode('[42]'));
+    const vfs = new CaseInsensitiveVfsImpl(new RpgmAssetDecryptorImpl(), mem);
+    await vfs.buildIndex(manifest.game.contentRoot);
+    vi.stubGlobal('XMLHttpRequest', globalThis.XMLHttpRequest);
+    vi.stubGlobal('fetch', globalThis.fetch);
+    vi.stubGlobal('FontFace', undefined);
+    try {
+      vfs.installNetworkInterceptors();
+      const xhr = new XMLHttpRequest();
+      const events: string[] = [];
+      xhr.onload = e => { expect(e.target).toBe(xhr); events.push(e.type); };
+      xhr.onabort = e => events.push(e.type);
+      xhr.open('GET', 'data/test.json', false);
+      xhr.responseType = 'json';
+      xhr.send();
+      expect(xhr.response).toEqual([42]);
+      xhr.open('GET', 'data/test.json');
+      xhr.send();
+      xhr.abort();
+      xhr.open('GET', 'gone');
+      xhr.send();
+      xhr.open('GET', 'data/test.json');
+      xhr.responseType = 'blob';
+      xhr.send();
+      expect(xhr.response).toBeNull();
+      await Promise.resolve();
+      expect(await xhr.response.text()).toBe('[42]');
+      expect(events).toEqual(['load', 'abort', 'load']);
+      new DomShimControllerImpl(vfs).install(manifest);
+      const font = new FontFace('Missing', 'url(missing.ttf)');
+      expect((await font.load()).status).toBe('loaded');
+    } finally { vi.unstubAllGlobals(); }
   });
 
   it('delivers script errors with the element target and loads plugins before onload', async () => {
@@ -393,14 +1028,56 @@ describe('CaseInsensitiveVfsImpl, IsolatedSaveStorageImpl & NwjsSandboxShimImpl'
     `);
     const vfs = new CaseInsensitiveVfsImpl(new RpgmAssetDecryptorImpl(), mem);
     await vfs.buildIndex(root);
-    const dom = new DomShimControllerImpl(vfs);
+    const log: string[] = [];
+    const dom = new DomShimControllerImpl(vfs, undefined, line => log.push(line));
     dom.install(manifest);
     await dom.evaluateIndexHtmlScripts('index.html');
+    expect(log.filter(line => line.startsWith('[INFO]'))).toEqual([
+      '[INFO] evaluating dynamic script js/plugin.js remaining=2',
+      '[INFO] evaluating dynamic script js/nested.js remaining=1',
+      '[INFO] dispatching page load pendingScripts=0',
+      '[INFO] page load handlers returned',
+    ]);
     expect((globalThis as any).__loadedBeforeOnload).toBe(true);
     expect((globalThis as any).__wayGlobalSeen).toBe(true);
     expect((globalThis as any).__missingUrl).toBe('js/missing.js');
     expect((globalThis as any).__lastScriptSrc).toBe('js/main.js');
     expect((globalThis as any).document.fonts.check('10px "GameFont"')).toBe(true);
+  });
+
+  it('aborts startup after a timed out plugin without starting a partial game', async () => {
+    const mem = new MemoryRuntimeFs();
+    const manifest = makeManifest();
+    const root = manifest.game.contentRoot;
+    const put = (name: string, code: string) => mem.writeFileSync(`${root}/${name}`, new TextEncoder().encode(code));
+    put('index.html', '<script src="main.js"></script>');
+    put('main.js', `for (const src of ['stuck.js', 'later.js']) {
+      const s = document.createElement('script'); s.src = src; document.body.appendChild(s);
+    }`);
+    put('stuck.js', 'throw new Error("timer should interrupt first")');
+    put('later.js', 'globalThis.__partialBoot = true');
+    const onload = vi.fn();
+    const runStartupScript = vi.fn((fn: () => void) => {
+      if (document.currentScript?.getAttribute('src') === 'stuck.js' ||
+          (document.currentScript as HTMLScriptElement)?.src === 'stuck.js') return false;
+      fn();
+      return true;
+    });
+    vi.stubGlobal('Switch', { runStartupScript });
+    vi.stubGlobal('onload', onload);
+    try {
+      const vfs = new CaseInsensitiveVfsImpl(new RpgmAssetDecryptorImpl(), mem);
+      await vfs.buildIndex(root);
+      const dom = new DomShimControllerImpl(vfs);
+      dom.install(manifest);
+      await expect(dom.evaluateIndexHtmlScripts('index.html')).rejects.toThrow('timed out after 30s: stuck.js');
+      expect(runStartupScript).toHaveBeenCalledTimes(2);
+      expect(document.currentScript).toBeNull();
+      expect((globalThis as any).__partialBoot).toBeUndefined();
+      expect(onload).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('uses nx.js physical button indices for L+R+PLUS', () => {
@@ -411,16 +1088,22 @@ describe('CaseInsensitiveVfsImpl, IsolatedSaveStorageImpl & NwjsSandboxShimImpl'
     expect(isExitComboPressed(buttons, ['L', 'R', 'PLUS'])).toBe(false);
     buttons[9].pressed = true; // PLUS
     expect(isExitComboPressed(buttons, ['L', 'R', 'PLUS'])).toBe(true);
+    expect(isExitComboPressed(buttons, ['PLUS', 'PLUS'])).toBe(false);
+    expect(isExitComboPressed(buttons, ['L', 'PLUS'])).toBe(true);
+    expect(isExitComboPressed(buttons, ['L', 'UNKNOWN'])).toBe(false);
   });
 
   it.each([
     { combo: ['L', 'R', 'PLUS'], first: 4, second: 5, last: 9 },
     { combo: ['ZL', 'ZR', 'MINUS'], first: 6, second: 7, last: 8 },
+    { combo: ['ZL', 'ZR', 'MINUS', 'ZL'], first: 6, second: 7, last: 8 },
     { combo: ['PLUS', 'PLUS'], first: 4, second: 5, last: 9 },
+    { combo: ['PLUS', 'UNKNOWN'], first: 4, second: 5, last: 9 },
   ])('blocks native Plus exit and honors the configured chord ($combo)', ({ combo, first, second, last }) => {
     const manifest = makeManifest();
     manifest.runtime.enableTouch = false;
-    manifest.input.exitCombo = combo;
+    // Exercise the runtime boundary: old/edited JSON can violate the TS shape.
+    Object.assign(manifest.input, { exitCombo: combo });
     const bridge = new SwitchInputBridgeImpl();
     const onExitRequested = vi.fn();
     const windowEvents = new EventTarget();
@@ -434,6 +1117,8 @@ describe('CaseInsensitiveVfsImpl, IsolatedSaveStorageImpl & NwjsSandboxShimImpl'
     vi.stubGlobal('cancelAnimationFrame', (id: ReturnType<typeof setTimeout>) => clearTimeout(id));
 
     try {
+      bridge.blockNativePlusExit();
+      expect(windowEvents.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(false);
       bridge.install(manifest, onExitRequested);
       buttons[9].pressed = true;
       // nx.js dispatches beforeunload for a Plus press before it runs animation callbacks.
@@ -461,10 +1146,15 @@ describe('CaseInsensitiveVfsImpl, IsolatedSaveStorageImpl & NwjsSandboxShimImpl'
     }
   });
 
-  it.each([false, true])('routes physical buttons through one input path (swap=%s)', (swap) => {
+  it.each([
+    { label: 'defaults', swap: false, overrides: {}, remapped: false },
+    { label: 'swap A/B', swap: true, overrides: {}, remapped: false },
+    { label: 'invalid menu', swap: false, overrides: { menu: 'toString' }, remapped: false },
+    { label: 'remapped', swap: false, overrides: { menu: 'ZR', pageUp: 'ZL', pageDown: 'RSTICK', auxiliary: 'MINUS' }, remapped: true },
+  ])('routes physical buttons through one input path ($label)', ({ swap, overrides, remapped }) => {
     const manifest = makeManifest();
     manifest.runtime.enableTouch = false;
-    manifest.input.swapConfirmCancel = swap;
+    Object.assign(manifest.input, overrides, { swapConfirmCancel: swap });
     const bridge = new SwitchInputBridgeImpl();
     const buttons = Array.from({ length: 16 }, () => ({ pressed: false }));
     const pad = { connected: true, axes: [0, 0], buttons };
@@ -486,8 +1176,10 @@ describe('CaseInsensitiveVfsImpl, IsolatedSaveStorageImpl & NwjsSandboxShimImpl'
       const mappings = [
         [0, swap ? 'Enter' : 'Escape'], // Switch B
         [1, swap ? 'Escape' : 'Enter'], // Switch A
-        [3, 'Escape'], // Switch X opens the menu
-        [4, 'PageUp'], [5, 'PageDown'],
+        [remapped ? 7 : 3, 'Escape'], // ZR or default X opens the menu
+        [remapped ? 6 : 4, 'PageUp'],
+        [remapped ? 11 : 5, 'PageDown'],
+        [remapped ? 8 : 2, 'Shift'],
         [12, 'ArrowUp'], [13, 'ArrowDown'], [14, 'ArrowLeft'], [15, 'ArrowRight'],
       ] as const;
       for (const [index, key] of mappings) {
@@ -499,6 +1191,14 @@ describe('CaseInsensitiveVfsImpl, IsolatedSaveStorageImpl & NwjsSandboxShimImpl'
         expect(dispatchEvent.mock.calls.map(([event]) => [event.type, event.key])).toEqual([
           ['keydown', key], ['keyup', key],
         ]);
+      }
+      if (remapped) {
+        dispatchEvent.mockClear();
+        for (const index of [2, 3, 4, 5]) buttons[index].pressed = true;
+        vi.advanceTimersByTime(16);
+        for (const index of [2, 3, 4, 5]) buttons[index].pressed = false;
+        vi.advanceTimersByTime(16);
+        expect(dispatchEvent).not.toHaveBeenCalled();
       }
       const sampleGameFrame = vi.fn();
       const readInput = () => sampleGameFrame(dispatchEvent.mock.lastCall?.[0]);
@@ -514,6 +1214,71 @@ describe('CaseInsensitiveVfsImpl, IsolatedSaveStorageImpl & NwjsSandboxShimImpl'
       bridge.dispose();
       vi.unstubAllGlobals();
       vi.useRealTimers();
+    }
+  });
+
+  it.each(['rmmv', 'rmmz'] as const)('orders local fonts before the shared fallback for %s', async engine => {
+    const mem = new MemoryRuntimeFs();
+    const mf = makeManifest();
+    mf.game.engine = engine;
+    mf.coreOptions!.mvz!.pretendNwjs = false;
+    mf.assets.fallbackFontPath = 'sdmc:/switch/nx.rpg/fonts/shared.ttc';
+    mem.writeFileSync(DEFAULT_MANIFEST_PATH, new TextEncoder().encode(JSON.stringify(mf)));
+    mem.writeFileSync(`${mf.game.contentRoot}/index.html`, new TextEncoder().encode('<script src="js/main.js"></script>'));
+    mem.writeFileSync(`${mf.game.contentRoot}/js/main.js`, new TextEncoder().encode('// boot'));
+    for (const rel of ['Fonts/Z.ttf', 'Fonts/a.OTF', 'Fonts/readme.txt', 'data/other.ttf']) {
+      mem.writeFileSync(`${mf.game.contentRoot}/${rel}`, new Uint8Array([1]));
+    }
+    mem.writeFileSync(mf.assets.fallbackFontPath, new Uint8Array([2]));
+    const addGameFontFallback = vi.fn();
+    vi.stubGlobal('Switch', { addGameFontFallback });
+    vi.stubGlobal('onload', undefined);
+    vi.stubGlobal('fetch', globalThis.fetch);
+    vi.stubGlobal('XMLHttpRequest', globalThis.XMLHttpRequest);
+    vi.stubGlobal('requestAnimationFrame', () => 1);
+    vi.stubGlobal('cancelAnimationFrame', vi.fn());
+    vi.stubGlobal('localStorage', undefined);
+    try {
+      const app = new MvzBootstrapImpl(mem);
+      await app.boot();
+      expect(addGameFontFallback.mock.calls.map(c => c[0])).toEqual(['', 'a.OTF', 'Z.ttf', 'shared.ttc']);
+      expect(addGameFontFallback.mock.calls.every(c => c[2] === (engine === 'rmmz'))).toBe(true);
+      await app.shutdownAndReturn().catch(() => {});
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('keeps the original SceneManager failure when returning after a script error', async () => {
+    const fs = new MemoryRuntimeFs();
+    const manifest = makeManifest();
+    manifest.coreOptions!.mvz!.pretendNwjs = false;
+    const log: string[] = [];
+    Object.assign(fs, { appendFileSync: (path: string, bytes: Uint8Array) => {
+      if (path === manifest.logPath) log.push(new TextDecoder().decode(bytes));
+    } });
+    fs.writeFileSync(DEFAULT_MANIFEST_PATH, new TextEncoder().encode(JSON.stringify(manifest)));
+    fs.writeFileSync(`${manifest.game.contentRoot}/index.html`, new TextEncoder().encode('<script src="js/main.js"></script>'));
+    fs.writeFileSync(`${manifest.game.contentRoot}/js/main.js`, new TextEncoder().encode('// Test game entry'));
+    const handler = vi.fn();
+    vi.stubGlobal('SceneManager', { catchException: handler });
+    vi.stubGlobal('onload', undefined);
+    vi.stubGlobal('requestAnimationFrame', () => 1);
+    vi.stubGlobal('cancelAnimationFrame', vi.fn());
+    vi.stubGlobal('fetch', globalThis.fetch);
+    vi.stubGlobal('XMLHttpRequest', globalThis.XMLHttpRequest);
+    vi.stubGlobal('localStorage', undefined);
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const app = new MvzBootstrapImpl(fs);
+      await app.boot();
+      const error = new SyntaxError('invalid color [gauge]');
+      (globalThis as any).SceneManager.catchException(error);
+      expect(handler).toHaveBeenCalledWith(error);
+      await expect(app.shutdownAndReturn()).rejects.toThrow('nxjs-mvz exited');
+      expect(log.join('')).not.toContain('clean exit');
+      expect(log.at(-1)).toBe('[nx.rpg][FATAL][core=nxjs-mvz][game=mv-demo-123456][code=JS_ERR] SyntaxError: invalid color [gauge]\n');
+    } finally {
+      consoleError.mockRestore();
+      vi.unstubAllGlobals();
     }
   });
 

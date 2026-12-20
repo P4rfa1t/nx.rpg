@@ -1,8 +1,10 @@
+#include "launcher/services/game_assets.hpp"
 #include "launcher/services/environment_doctor.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -27,29 +29,7 @@ std::string to_lower_ascii(std::string_view sv) {
   return out;
 }
 
-bool dir_has_non_placeholder_files(const fs::path& dir) {
-  std::error_code ec;
-  if (!fs::is_directory(dir, ec)) return false;
-  for (fs::directory_iterator it(dir, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
-    std::string fname = it->path().filename().string();
-    if (fname == ".gitkeep" || fname == "." || fname == "..") continue;
-    return true;
-  }
-  return false;
-}
 
-bool has_font_file(const fs::path& fonts_dir) {
-  std::error_code ec;
-  if (!fs::is_directory(fonts_dir, ec)) return false;
-  for (fs::directory_iterator it(fonts_dir, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
-    if (!it->is_regular_file(ec)) continue;
-    std::string ext = to_lower_ascii(it->path().extension().string());
-    if (ext == ".ttf" || ext == ".ttc" || ext == ".otf") {
-      return true;
-    }
-  }
-  return false;
-}
 
 std::string extract_bracket_tag(std::string_view line, std::string_view key) {
   std::string needle = "[" + std::string(key) + "=";
@@ -83,7 +63,7 @@ std::vector<DiagnosticItem> EnvironmentDoctor::run_all_checks(
     items.push_back({DiagnosticItem::Severity::Warning,
                      "Memory Mode",
                      "Applet Mode (~440 MiB RAM, V8 JIT disabled)",
-                     "Hold R while launching any Switch title to enter Title Takeover (Full RAM)."});
+                     "Full-memory requirements are checked when starting a game."});
   } else {
     items.push_back({DiagnosticItem::Severity::Ok,
                      "Memory Mode",
@@ -105,11 +85,11 @@ std::vector<DiagnosticItem> EnvironmentDoctor::run_all_checks(
   for (const auto& c : kCores) {
     fs::path nro = sd_root / "cores" / c.filename;
     if (fs::is_regular_file(nro, ec)) {
-      items.push_back({DiagnosticItem::Severity::Ok, c.name, "Present: " + nro.generic_string(), ""});
+      items.push_back({DiagnosticItem::Severity::Ok, c.name, "Present: " + nxrpg::paths::utf8(nro), ""});
     } else {
       items.push_back({c.required_for_phase1 ? DiagnosticItem::Severity::Error : DiagnosticItem::Severity::Warning,
                        c.name,
-                       "Not found: " + nro.generic_string(),
+                       "Not found: " + nxrpg::paths::utf8(nro),
                        "Copy built " + std::string(c.filename) + " to sdmc:/switch/nx.rpg/cores/."});
     }
   }
@@ -120,7 +100,7 @@ std::vector<DiagnosticItem> EnvironmentDoctor::run_all_checks(
   };
   for (const char* rtp_name : kRtpDirs) {
     fs::path rtp_dir = sd_root / "rtp" / rtp_name;
-    if (dir_has_non_placeholder_files(rtp_dir)) {
+    if (!assets::find_rtp(rtp_dir).empty()) {
       items.push_back({DiagnosticItem::Severity::Ok,
                        std::string("RTP: ") + rtp_name,
                        "Shared assets available",
@@ -137,7 +117,7 @@ std::vector<DiagnosticItem> EnvironmentDoctor::run_all_checks(
   GlobalConfig gcfg = ConfigService::load_global(sd_root);
   fs::path configured_font(gcfg.fallback_font_path);
   bool font_ok = (!gcfg.fallback_font_path.empty() && fs::is_regular_file(configured_font, ec)) ||
-                 has_font_file(sd_root / "fonts");
+                 !assets::find_font(sd_root / "fonts").empty();
   if (font_ok) {
     items.push_back({DiagnosticItem::Severity::Ok,
                      "Font: CJK",
@@ -169,7 +149,7 @@ std::vector<DiagnosticItem> EnvironmentDoctor::run_all_checks(
       items.push_back({DiagnosticItem::Severity::Error,
                        "Game Log: " + game_id,
                        "Fatal error in last run [" + log.fatal_core + "/" + log.fatal_code + "]: " + log.fatal_message,
-                       "Inspect " + fs::path(log_path).generic_string() + " in the Diagnostics view."});
+                       "Inspect " + nxrpg::paths::utf8(log_path) + " in the Diagnostics view."});
     }
   }
   if (!game_logs.empty() && !any_fatal) {
@@ -185,14 +165,14 @@ std::vector<DiagnosticItem> EnvironmentDoctor::run_all_checks(
 std::size_t EnvironmentDoctor::count_orphaned_tmp_files(const fs::path& sd_root) {
   std::size_t count = 0;
   std::error_code ec;
-  for (const char* sub : {"config", "cache", "runtime", "saves", "logs"}) {
+  for (const char* sub : {"cache", "runtime"}) {
     fs::path dir = sd_root / sub;
     if (!fs::is_directory(dir, ec)) continue;
     for (fs::recursive_directory_iterator it(dir, ec);
          !ec && it != fs::recursive_directory_iterator();
          it.increment(ec)) {
       if (!it->is_regular_file(ec)) continue;
-      if (it->path().extension() == ".tmp") {
+      if (nxrpg::paths::utf8(it->path().filename()).ends_with(".json.tmp")) {
         ++count;
       }
     }
@@ -203,7 +183,7 @@ std::size_t EnvironmentDoctor::count_orphaned_tmp_files(const fs::path& sd_root)
 std::size_t EnvironmentDoctor::cleanup_orphaned_tmp_files(const fs::path& sd_root) {
   std::size_t removed = 0;
   std::error_code ec;
-  for (const char* sub : {"config", "cache", "runtime", "saves", "logs"}) {
+  for (const char* sub : {"cache", "runtime"}) {
     fs::path dir = sd_root / sub;
     if (!fs::is_directory(dir, ec)) continue;
     std::vector<fs::path> to_delete;
@@ -211,7 +191,7 @@ std::size_t EnvironmentDoctor::cleanup_orphaned_tmp_files(const fs::path& sd_roo
          !ec && it != fs::recursive_directory_iterator();
          it.increment(ec)) {
       if (!it->is_regular_file(ec)) continue;
-      if (it->path().extension() == ".tmp") {
+      if (nxrpg::paths::utf8(it->path().filename()).ends_with(".json.tmp")) {
         to_delete.push_back(it->path());
       }
     }
@@ -245,9 +225,9 @@ std::vector<std::pair<std::string, fs::path>> EnvironmentDoctor::list_game_logs(
   for (fs::directory_iterator it(game_logs_dir, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
     if (!it->is_regular_file(ec)) continue;
     fs::path p = it->path();
-    std::string ext = to_lower_ascii(p.extension().string());
+    std::string ext = to_lower_ascii(nxrpg::paths::utf8(p.extension()));
     if (ext != ".log") continue;
-    std::string stem = p.stem().string();
+    std::string stem = nxrpg::paths::utf8(p.stem());
     if (stem.empty()) continue;
     entries.push_back({std::move(stem), p, it->last_write_time(ec)});
   }
@@ -271,35 +251,39 @@ LastRunLogSummary EnvironmentDoctor::inspect_last_run_log(
   if (!ifs) return summary;
 
   summary.exists = true;
-  std::vector<std::string> lines;
+  std::deque<std::string> lines;
   std::string line;
   while (std::getline(ifs, line)) {
-    if (!line.empty() && line.back() == '\r') {
-      line.pop_back();
-    }
-    if (line.rfind("[nx.rpg][FATAL]", 0) == 0) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    std::erase(line, '\0');  // Older mkxp-z RTP warnings contain padded strings.
+    std::string_view record(line);
+    // Older MV/MZ logs put an ISO timestamp in front of every record.
+    if (record.size() >= 27 && record.front() == '[' && record[11] == 'T' &&
+        record.substr(24, 3) == "Z] ") record.remove_prefix(27);
+    if (record.starts_with("[INFO] nxjs-mvz session start game=") ||
+        record.starts_with("---- mkxp-z session start (game=") ||
+        record.starts_with("[nx.rpg] easyrpg session start game=")) {
+      summary = {};
+      summary.exists = true;
+      lines.clear();
+    } else if (record.starts_with("[nx.rpg][FATAL]") || record.starts_with("[FATAL][core=nxjs-mvz]")) {
       summary.has_fatal = true;
       summary.fatal_line = line;
-      summary.fatal_core = extract_bracket_tag(line, "core");
-      summary.fatal_game = extract_bracket_tag(line, "game");
-      summary.fatal_code = extract_bracket_tag(line, "code");
-      std::size_t last_bracket = line.rfind(']');
-      if (last_bracket != std::string::npos && last_bracket + 1 < line.size()) {
-        std::size_t msg_start = last_bracket + 1;
-        while (msg_start < line.size() && line[msg_start] == ' ') ++msg_start;
-        summary.fatal_message = line.substr(msg_start);
+      summary.fatal_core = extract_bracket_tag(record, "core");
+      summary.fatal_game = extract_bracket_tag(record, "game");
+      summary.fatal_code = extract_bracket_tag(record, "code");
+      const auto code = record.find("[code=");
+      const auto end = record.find(']', code);
+      summary.fatal_message.clear();
+      if (end != std::string_view::npos) {
+        const auto start = record.find_first_not_of(' ', end + 1);
+        if (start != std::string_view::npos) summary.fatal_message = record.substr(start);
       }
     }
     lines.push_back(std::move(line));
+    if (lines.size() > max_tail_lines) lines.pop_front();
   }
-
-  if (lines.size() > max_tail_lines) {
-    summary.tail_lines.assign(
-        lines.end() - static_cast<std::ptrdiff_t>(max_tail_lines),
-        lines.end());
-  } else {
-    summary.tail_lines = std::move(lines);
-  }
+  summary.tail_lines.assign(lines.begin(), lines.end());
 
   return summary;
 }

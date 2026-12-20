@@ -14,6 +14,13 @@
 
 ---
 
+## Launcher 依赖
+
+- Switch 启动器使用 LVGL 9.6.0（MIT）。NRO 的 RomFS 包含 `LICENSE.lvgl`。CJK 字形由 Switch 系统共享字体渲染。[LVGL 9.6.0](https://github.com/lvgl/lvgl/releases/tag/v9.6.0)
+- RAR、RAR5 与 7Z 导入使用 [libarchive 3.8.9](https://www.libarchive.org/)（BSD-2-Clause）、[XZ Utils 的 liblzma](https://tukaani.org/xz/) 及 [bzip2](https://sourceware.org/bzip2/)。启动器 RomFS 随附 libarchive 和 bzip2 的许可。
+- ZIP 导入链接 devkitPro `switch-zlib` 中的 zlib（Zlib 许可）及 contrib/minizip（Gilles Vollant，zlib/libpng 许可）。[zlib](https://zlib.net/) · [minizip](https://github.com/madler/zlib/tree/v1.3.1/contrib/minizip)
+- HOME 快捷方式的容器编码和转发加载器改自 nx.renpy（MIT），加载器也包含 nx-hbloader（ISC）衍生代码。[MIT 声明](launcher/src/forwarder/LICENSE.rpynx) · [ISC 声明](launcher/src/forwarder/LICENSE.nx-hbloader)。许可文件包含在启动器和快捷方式的 RomFS 内。
+
 ## 合规隔离原则
 
 1. **进程级边界**：`nx.rpg.nro`（前端）与三个核心 `.nro` 之间仅通过 SD 卡上的只读/读写数据文件（`launch.json`）及 `libnx` 的 `envSetNextLoad()` 命令行参数通信，构成独立程序之间的调用（Aggregate），不产生跨核心静态/动态链接。

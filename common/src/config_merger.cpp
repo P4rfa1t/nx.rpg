@@ -72,10 +72,6 @@ LaunchManifest ConfigMerger::build_launch_manifest(
   m.video.vsync = true;
   m.video.show_fps = false;
 
-  m.input.profile = "default";
-  m.input.swap_confirm_cancel = false;
-  m.input.exit_combo = {"L", "R", "PLUS"};
-
   // -------------------------------------------------------------------------
   // Layer 2: Global config (`config/global.json`)
   // -------------------------------------------------------------------------
@@ -123,17 +119,7 @@ LaunchManifest ConfigMerger::build_launch_manifest(
       if (const auto* b = inp->find("enableTouch"); b && b->as_bool()) {
         m.runtime.enable_touch = *b->as_bool();
       }
-      if (const auto* combo = inp->find("exitCombo"); combo && combo->as_array()) {
-        std::vector<std::string> btns;
-        for (const auto& item : *combo->as_array()) {
-          if (const auto* s = item.as_string()) {
-            btns.push_back(*s);
-          }
-        }
-        if (btns.size() >= 2) {
-          m.input.exit_combo = std::move(btns);
-        }
-      }
+      ControllerOverrides::read_from(*inp).apply_to(m.input);
     }
   }
 
@@ -210,6 +196,7 @@ LaunchManifest ConfigMerger::build_launch_manifest(
       if (const auto* b = inp->find("enableTouch"); b && b->as_bool()) {
         m.runtime.enable_touch = *b->as_bool();
       }
+      ControllerOverrides::read_from(*inp).apply_to(m.input);
     }
     if (const auto* er = pg.find("easyrpgOptions"); er && er->is_object()) {
       if (const auto* s = er->find("soundfontPath"); s && s->is_string()) {

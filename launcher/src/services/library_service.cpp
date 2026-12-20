@@ -8,6 +8,10 @@
 #include <unordered_map>
 
 #include "launcher/services/config_service.hpp"
+#ifdef __SWITCH__
+#include <switch.h>
+#endif
+
 #include "nxrpg/cover_extractor.hpp"
 #include "nxrpg/json.hpp"
 #include "nxrpg/paths.hpp"
@@ -19,7 +23,7 @@ namespace {
 namespace fs = std::filesystem;
 
 std::string normalize_path_str(const fs::path& p) {
-  std::string s = p.generic_string();
+  std::string s = nxrpg::paths::utf8(p);
   while (s.size() > 1 && s.back() == '/') {
     if (s.size() >= 2 && s[s.size() - 2] == ':') break;
     s.pop_back();
@@ -64,8 +68,8 @@ void incremental_walk(
   std::vector<fs::path> subdirs;
   for (fs::directory_iterator it(dir, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
     if (!it->is_directory(ec)) continue;
-    std::string fname = it->path().filename().string();
-    if (is_ignored_dir(fname)) continue;
+    std::string fname = nxrpg::paths::utf8(it->path().filename());
+    if (is_ignored_dir(fname) || EngineDetector::install_in_progress(it->path())) continue;
     subdirs.push_back(it->path());
   }
   std::sort(subdirs.begin(), subdirs.end());
@@ -85,7 +89,7 @@ void incremental_walk(
     // not via 1-level unwrap, so nested structures align with `max_depth` scan).
     if (auto det = EngineDetector::inspect_directory(sub, scan_opts)) {
       if (det->game_path == norm_sub) {
-        std::string rel = fs::relative(sub, games_root, ec).generic_string();
+        std::string rel = nxrpg::paths::utf8(fs::relative(sub, games_root, ec));
         if (!ec && !rel.empty()) {
           det->id = EngineDetector::compute_game_id(rel);
         }
@@ -267,17 +271,28 @@ std::vector<LibraryEntry> LibraryService::load_or_refresh_entries(bool force_ful
     }
   }
 
+  // Enumerate existing overrides once instead of probing every game on the SD card.
+  std::unordered_map<std::string, LibraryEntry*> by_id;
+  for (auto& entry : fresh) by_id.emplace(entry.game.id, &entry);
+  const auto configs = sd_root_ / "config/games";
+  for (fs::directory_iterator it(configs, ec), end; !ec && it != end; it.increment(ec)) {
+    if (it->path().extension() != ".json") continue;
+    const auto id = nxrpg::paths::utf8(it->path().stem());
+    if (auto row = by_id.find(id); row != by_id.end())
+      row->second->display_title = ConfigService::load_per_game(sd_root_, id).display_title;
+  }
+
   // Sort according to global config preference
   if (cfg.library.sort_order == "title") {
     std::sort(fresh.begin(), fresh.end(), [](const LibraryEntry& a, const LibraryEntry& b) {
-      return a.game.title < b.game.title;
+      return a.title() < b.title();
     });
   } else if (cfg.library.sort_order == "engine") {
     std::sort(fresh.begin(), fresh.end(), [](const LibraryEntry& a, const LibraryEntry& b) {
       if (a.game.engine != b.game.engine) {
         return static_cast<int>(a.game.engine) < static_cast<int>(b.game.engine);
       }
-      return a.game.title < b.game.title;
+      return a.title() < b.title();
     });
   } else {
     // "recent": favorites / most recently played first, then title
@@ -286,7 +301,7 @@ std::vector<LibraryEntry> LibraryService::load_or_refresh_entries(bool force_ful
         return a.last_played_at > b.last_played_at;
       }
       if (a.favorite != b.favorite) return a.favorite > b.favorite;
-      return a.game.title < b.game.title;
+      return a.title() < b.title();
     });
   }
 
@@ -322,18 +337,49 @@ bool LibraryService::record_play_session(
   return save_entries(entries);
 }
 
-bool LibraryService::toggle_favorite(std::string_view game_id) {
+bool LibraryService::toggle_favorite(std::string_view game_id, bool* favorite) {
   auto entries = load_cached_entries();
-  bool found = false;
-  for (auto& e : entries) {
-    if (e.game.id == game_id) {
-      e.favorite = !e.favorite;
-      found = true;
-      break;
-    }
+  const auto item = std::ranges::find_if(entries, [game_id](const LibraryEntry& entry) {
+    return entry.game.id == game_id;
+  });
+  if (item == entries.end()) return false;
+  item->favorite = !item->favorite;
+  if (!save_entries(entries)) return false;
+  if (favorite) *favorite = item->favorite;
+  return true;
+}
+
+bool LibraryService::delete_game(const DetectedGame& game, fs::file_time_type confirmed_mtime) const {
+  const auto games = sd_root_ / "games";
+  if (game.game_path.empty() || game.game_path.find('\0') != std::string::npos) return false;
+  const auto target = paths::from_utf8(game.game_path);
+  const auto rel = target.lexically_relative(games);
+  if (rel.empty() || rel.is_absolute() || !rel.has_filename() ||
+      EngineDetector::compute_game_id(paths::utf8(rel)) != game.id) return false;
+
+  std::error_code ec;
+  auto current = games;
+  if (!fs::is_directory(fs::symlink_status(current, ec)) || ec) return false;
+  for (const auto& component : rel) {
+    const auto name = paths::utf8(component);
+    if (is_ignored_dir(name) || name.find_first_of(":\\\r\n") != std::string::npos) return false;
+    current /= component;
+    if (!fs::is_directory(fs::symlink_status(current, ec)) || ec || EngineDetector::install_in_progress(current))
+      return false;
   }
-  if (!found) return false;
-  return save_entries(entries);
+  // Re-identify the outer game folder, not a wrapper, www/, or a stale cache record.
+  const auto detected = EngineDetector::inspect_directory(current);
+  if (!detected || detected->game_path != game.game_path || detected->content_root != game.content_root ||
+      detected->engine != game.engine || fs::last_write_time(current, ec) != confirmed_mtime || ec) return false;
+#ifdef __SWITCH__
+  FsFileSystem* device = nullptr;
+  char translated[FS_MAX_PATH];
+  if (fsdevTranslatePath(current.c_str(), &device, translated) != 0 || !device) return false;
+  return R_SUCCEEDED(fsFsDeleteDirectoryRecursively(device, translated));
+#else
+  // remove_all unlinks symbolic links inside the game without following them.
+  return fs::remove_all(current, ec) > 0 && !ec;
+#endif
 }
 
 fs::path LibraryService::ensure_cover_thumbnail(const DetectedGame& game) {
@@ -343,7 +389,7 @@ fs::path LibraryService::ensure_cover_thumbnail(const DetectedGame& game) {
     return extracted;
   }
   if (!game.content_root.empty()) {
-    fs::path cr(game.content_root);
+    const auto cr = paths::from_utf8(game.content_root);
     for (const char* sub : {"img/titles1", "Graphics/Titles", "Graphics/Title", "Title"}) {
       if (auto dir = paths::resolve_case_insensitive(cr, sub)) {
         for (fs::directory_iterator it(*dir, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {

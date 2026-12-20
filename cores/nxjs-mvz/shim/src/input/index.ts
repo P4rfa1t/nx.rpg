@@ -1,4 +1,4 @@
-import type { LaunchManifest } from '../types';
+import type { ControllerButton, LaunchManifest } from '../types';
 
 /**
  * Bridges Switch Joy-Con / Pro Controller (`navigator.getGamepads()`), Handheld
@@ -12,7 +12,7 @@ export interface SwitchInputBridge {
 }
 
 // nx.js exposes standard Web Gamepad indices, independent of Switch HID bit order.
-const BUTTON_NAME_TO_GAMEPAD_INDEX: Readonly<Record<string, number>> = {
+const BUTTON_NAME_TO_GAMEPAD_INDEX: Readonly<Record<ControllerButton, number>> = {
   B: 0,
   A: 1,
   Y: 2,
@@ -25,39 +25,64 @@ const BUTTON_NAME_TO_GAMEPAD_INDEX: Readonly<Record<string, number>> = {
   PLUS: 9,
   LSTICK: 10,
   RSTICK: 11,
-  UP: 12,
-  DOWN: 13,
-  LEFT: 14,
-  RIGHT: 15,
 };
+const DEFAULT_EXIT_COMBO = ['L', 'R', 'PLUS'] as const;
+
+function isControllerButton(button: unknown): button is ControllerButton {
+  return typeof button === 'string' && Object.hasOwn(BUTTON_NAME_TO_GAMEPAD_INDEX, button);
+}
+
+function readBinding(button: unknown, fallback: ControllerButton): ControllerButton {
+  return isControllerButton(button) ? button : fallback;
+}
+
+function readExitCombo(value: unknown): readonly ControllerButton[] {
+  if (Array.isArray(value) && value.every(isControllerButton)) {
+    const buttons = [...new Set(value)];
+    if (buttons.length >= 2) return buttons;
+  }
+  return DEFAULT_EXIT_COMBO;
+}
 
 export function isExitComboPressed(
   pressedButtons: ReadonlyArray<{ pressed?: boolean } | undefined>,
   exitCombo: readonly string[],
 ): boolean {
-  if (exitCombo.length < 2) return false;
+  const first = exitCombo[0];
+  let distinct = false;
   for (const name of exitCombo) {
-    const idx = BUTTON_NAME_TO_GAMEPAD_INDEX[name];
-    if (idx === undefined || !pressedButtons[idx]?.pressed) {
+    if (!isControllerButton(name) || !pressedButtons[BUTTON_NAME_TO_GAMEPAD_INDEX[name]]?.pressed) {
       return false;
     }
+    if (name !== first) distinct = true;
   }
-  return true;
+  return distinct;
 }
 
 export class SwitchInputBridgeImpl implements SwitchInputBridge {
+  onFrame?: (time: number) => void;
   private frameId: number | null = null;
   private readonly preventRuntimeExit = (event: Event) => event.preventDefault();
 
+  blockNativePlusExit(): void {
+    // nx.js dispatches beforeunload on Plus before running animation callbacks.
+    globalThis.addEventListener?.('beforeunload', this.preventRuntimeExit);
+  }
+
   install(manifest: LaunchManifest, onExitRequested: () => void): void {
     const g = globalThis as any;
-    // nx.js dispatches beforeunload on + before running this frame's callbacks.
-    g.addEventListener?.('beforeunload', this.preventRuntimeExit);
+    this.blockNativePlusExit();
     const swapAB = manifest.input.swapConfirmCancel;
     const confirmButton = swapAB ? 'B' : 'A';
     const cancelButton = swapAB ? 'A' : 'B';
-    const configuredCombo = [...new Set(manifest.input.exitCombo)];
-    const exitCombo = configuredCombo.length >= 2 ? configuredCombo : ['L', 'R', 'PLUS'];
+    const menuButton = readBinding(manifest.input.menu, 'X');
+    const pageUpButton = readBinding(manifest.input.pageUp, 'L');
+    const pageDownButton = readBinding(manifest.input.pageDown, 'R');
+    const auxiliaryButton = readBinding(manifest.input.auxiliary, 'Y');
+    const exitCombo = readExitCombo(manifest.input.exitCombo);
+    // An explicit action on ZL replaces its legacy secondary Control binding.
+    const hasControlShortcut = ![menuButton, pageUpButton, pageDownButton, auxiliaryButton].includes('ZL');
+    let menuWasHeld = false;
 
     // The bridge emits keyboard events for gameplay. Polling the same raw pad
     // inside RPG Maker would apply a second, sometimes contradictory mapping.
@@ -104,55 +129,62 @@ export class SwitchInputBridgeImpl implements SwitchInputBridge {
       });
     }
 
-    const pollFrame = () => {
+    // Allocate helpers once per installation, not once per animation frame.
+    let buttons: Gamepad['buttons'] | undefined;
+    const pressed = (index: number) => Boolean(buttons?.[index]?.pressed);
+    const btn = (name: ControllerButton) => pressed(BUTTON_NAME_TO_GAMEPAD_INDEX[name]);
+    const pollFrame = (time: number) => {
       if (this.frameId === null) return;
+      this.onFrame?.(time);
       // install() runs before game startup. Keep input ahead of game updates
       // by queuing the next poll before dispatching this frame's key events.
       this.frameId = g.requestAnimationFrame(pollFrame);
-      const pads = typeof g.navigator?.getGamepads === 'function' ? g.navigator.getGamepads() : [];
-      const pad = pads?.find((candidate: Gamepad | null) => candidate?.connected);
-
-      if (pad && isExitComboPressed(pad.buttons, exitCombo)) {
+      const pads = g.navigator?.getGamepads?.();
+      let pad: Gamepad | undefined;
+      for (let i = 0; pads && i < pads.length; i++) {
+        if (pads[i]?.connected) { pad = pads[i]; break; }
+      }
+      buttons = pad?.buttons;
+      if (buttons && isExitComboPressed(buttons, exitCombo)) {
         this.dispose();
         onExitRequested();
         return;
       }
 
-      const btn = (name: string) => Boolean(pad?.buttons[BUTTON_NAME_TO_GAMEPAD_INDEX[name]]?.pressed);
-      const axX = pad?.axes?.[0] ?? 0;
-      const axY = pad?.axes?.[1] ?? 0;
+      const axes = pad?.axes;
+      const axX = axes?.[0] ?? 0;
+      const axY = axes?.[1] ?? 0;
 
-      syncKey(btn('LEFT') || axX < -0.45, 'ArrowLeft', 37);
-      syncKey(btn('UP') || axY < -0.45, 'ArrowUp', 38);
-      syncKey(btn('RIGHT') || axX > 0.45, 'ArrowRight', 39);
-      syncKey(btn('DOWN') || axY > 0.45, 'ArrowDown', 40);
+      syncKey(pressed(14) || axX < -0.45, 'ArrowLeft', 37);
+      syncKey(pressed(12) || axY < -0.45, 'ArrowUp', 38);
+      syncKey(pressed(15) || axX > 0.45, 'ArrowRight', 39);
+      syncKey(pressed(13) || axY > 0.45, 'ArrowDown', 40);
 
       const editWin = g.SceneManager?._scene?._editWindow;
       const useSwkbd = manifest.runtime.enableSoftwareKeyboard &&
         typeof editWin?.name === 'function' && typeof editWin.maxLength === 'function';
+      const menuHeld = btn(menuButton);
       syncKey(btn(confirmButton), 'Enter', 13);
-      syncKey(btn(cancelButton) || (btn('X') && !useSwkbd), 'Escape', 27);
-      syncKey(btn('Y'), 'Shift', 16);
-      syncKey(btn('L'), 'PageUp', 33);
-      syncKey(btn('R'), 'PageDown', 34);
-      syncKey(btn('ZL'), 'Control', 17);
+      // Stock MV/MZ treats Escape as both menu and cancel. Merge the sources
+      // so releasing one button doesn't cancel the other button's held state.
+      syncKey(btn(cancelButton) || (menuHeld && !useSwkbd), 'Escape', 27);
+      syncKey(btn(auxiliaryButton), 'Shift', 16);
+      syncKey(btn(pageUpButton), 'PageUp', 33);
+      syncKey(btn(pageDownButton), 'PageDown', 34);
+      syncKey(hasControlShortcut && btn('ZL'), 'Control', 17);
 
-      if (btn('X') && !prevKeys.has('__SWKBD_X__')) {
-        prevKeys.add('__SWKBD_X__');
-        if (useSwkbd) {
-          const initial = String(editWin.name() ?? '');
-          const maxLen = Number(editWin.maxLength() ?? 12);
-          void this.openSoftwareKeyboard(initial, maxLen).then((entered) => {
-            if (entered !== null && entered.length > 0 && typeof editWin._name !== 'undefined') {
-              editWin._name = entered.slice(0, maxLen);
-              editWin._index = editWin._name.length;
-              editWin.refresh?.();
-            }
-          });
-        }
-      } else if (!btn('X')) {
-        prevKeys.delete('__SWKBD_X__');
+      if (menuHeld && !menuWasHeld && useSwkbd) {
+        const initial = String(editWin.name() ?? '');
+        const maxLen = Number(editWin.maxLength() ?? 12);
+        void this.openSoftwareKeyboard(initial, maxLen).then((entered) => {
+          if (entered !== null && entered.length > 0 && typeof editWin._name !== 'undefined') {
+            editWin._name = entered.slice(0, maxLen);
+            editWin._index = editWin._name.length;
+            editWin.refresh?.();
+          }
+        });
       }
+      menuWasHeld = menuHeld;
     };
     this.frameId = g.requestAnimationFrame(pollFrame);
   }

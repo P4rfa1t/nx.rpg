@@ -56,12 +56,12 @@ void DiagnosticsTab::refresh() {
 
   // Orphaned .tmp cleanup — plain label row (left column only)
   auto* cleanup_btn = new brls::BooleanCell();
-  std::size_t orphaned = EnvironmentDoctor::count_orphaned_tmp_files(ctx_.sd_root);
+  std::size_t orphaned = EnvironmentDoctor::count_orphaned_tmp_files(ctx_.sd_path());
   cleanup_btn->init(
       i18n_->translate("actions.cleanup_tmp", "Clean .tmp & Refresh"),
       false,
       [this](bool) {
-        std::size_t n = EnvironmentDoctor::cleanup_orphaned_tmp_files(ctx_.sd_root);
+        std::size_t n = EnvironmentDoctor::cleanup_orphaned_tmp_files(ctx_.sd_path());
         NXLOG_INFO("diag", "cleanup removed %zu orphaned .tmp file(s)", n);
         brls::Application::notify(
             i18n_->translate("diagnostics.tmp_cleaned", "Cleaned ") +
@@ -73,7 +73,7 @@ void DiagnosticsTab::refresh() {
   list_box_->addView(cleanup_btn);
 
   // Single-column checklist: everything renders in the LEFT text only.
-  auto items = EnvironmentDoctor::run_all_checks(ctx_.memory_mode, ctx_.sd_root);
+  auto items = EnvironmentDoctor::run_all_checks(ctx_.memory_mode, ctx_.sd_path());
   for (const auto& item : items) {
     auto* lbl = new brls::Label();
     std::string line = severity_prefix(item.severity);
@@ -91,7 +91,7 @@ void DiagnosticsTab::refresh() {
 
   // ---- Per-game run logs (logs/games/<game_id>.log, newest first) ----
   auto game_logs = EnvironmentDoctor::list_game_logs(
-      std::filesystem::path(ctx_.sd_root) / "logs/games");
+      ctx_.sd_path() / "logs/games");
   for (const auto& [game_id, log_path] : game_logs) {
     auto game_log_sum = EnvironmentDoctor::inspect_last_run_log(log_path, 20);
     auto* game_header = new brls::Header();
@@ -111,7 +111,7 @@ void DiagnosticsTab::refresh() {
 
   // ---- Launcher log tail ----
   auto launcher_log_sum = EnvironmentDoctor::inspect_last_run_log(
-      std::filesystem::path(ctx_.sd_root) / "logs/launcher.log", 30);
+      ctx_.sd_path() / "logs/launcher.log", 30);
   if (launcher_log_sum.exists) {
     auto* launcher_log_header = new brls::Header();
     launcher_log_header->setTitle(i18n_->translate("diagnostics.launcher_log", "Launcher Log"));

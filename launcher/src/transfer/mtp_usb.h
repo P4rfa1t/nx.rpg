@@ -4,7 +4,8 @@
 #include "ftpd.h"
 
 bool rsl_mtp_start(const char *root, char *error, size_t error_size);
-void rsl_mtp_stop(void);
+typedef struct { uint64_t received, sent, recv_ns, send_ns; char last_error[128]; } rsl_mtp_stats;
+rsl_mtp_stats rsl_mtp_stop(void);
 void rsl_mtp_get(rsl_ftpd_status *status);
 
 #endif

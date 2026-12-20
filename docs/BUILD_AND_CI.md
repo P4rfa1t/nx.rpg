@@ -8,7 +8,7 @@
 
 | 构建目标 | 输出文件 | 构建系统 | 关键依赖要求 |
 | :--- | :--- | :--- | :--- |
-| **Launcher** | `nx.rpg.nro` | CMake + Ninja (`Switch.cmake`) | `devkitA64`, `libnx`, `Borealis` (`switch-glfw`/`deko3d`/`glad`), `nlohmann_json` |
+| **Launcher** | `nx.rpg.nro` | CMake + Ninja | `devkitA64`、`libnx`、`LVGL 9.6.0`、`switch-zlib`（含 minizip）、libarchive 3.8.9、liblzma、bzip2、Python 3.10+（嵌入 HOME 转发器） |
 | **Core: EasyRPG** | `cores/easyrpg.nro` | CMake + Ninja (`switch-release`) | `devkitA64`, `libnx`, `liblcf >= 0.8.1`, `switch-mesa` (EGL/`glad`), `freetype`, `harfbuzz`, `pixman`, `mpg123`, `ogg`/`vorbis`, `wildmidi`/`fluidsynth` |
 | **Core: nxjs-mvz** | `cores/nxjs-mvz.nro` | GNU Make + Node 22 + `pnpm` | `devkitA64`, `libnx`, **`switch-v8 >= 15.0.243-9`**（修复全内存 JIT W^X GC 崩溃）, `skia`, `ffmpeg`, `NXJS_FAT=1` |
 | **Core: mkxp-z** | `cores/mkxp-z.nro` | Meson `>= 1.4.0` + Ninja (`switch-aarch64.ini`) | `devkitA64`, `libnx`, Host `ruby 3.1` + 交叉静态 `libruby-static.a`, `switch-sdl2`, `sdl2_image`, `sdl2_ttf`, `openal-soft`, `physfs`, `pixman`, `uchardet`, `xxhash` |
@@ -28,6 +28,8 @@ third_party/upstreams.lock.json
         └── 2. bash scripts/apply-patches.sh [all|easyrpg|nxjs-mvz|mkxp-z]
                按 cores/<core>/patches/SERIES 顺序执行 git am / git apply --check
 ```
+
+`bash scripts/build-launcher-switch.sh` 在 `devkitpro/devkita64:latest` 中构建，使用镜像内的 zlib、minizip、liblzma 和 bzip2。为兼容新版 RAR5，Switch 版与宿主测试都编译指定版本的 libarchive。构建时仅在构建副本中修正 RAR4 和 RAR5 的 STORE 文件末尾 CRC 检查，原始源码保持不变。CMake 下载并核对 LVGL 9.6.0 和 libarchive 3.8.9 的 SHA-256。离线构建可传入 `-DFETCHCONTENT_SOURCE_DIR_NXRPG_LVGL=<LVGL 源码目录>` 和 `-DFETCHCONTENT_SOURCE_DIR_NXRPG_ARCHIVE=<libarchive 源码目录>`。构建目录为 `build/switch-launcher-lvgl/`，脚本将产物复制到 `sdcard/switch/nx.rpg/nx.rpg.nro`。HOME 转发器使用 `elf2nso` 和 `npdmtool` 生成 ExeFS，并与项目图标和许可一起嵌入同一个 NRO；构建或解压不会安装 HOME 图标。
 
 ### 升级上游核心基线的标准步骤
 
@@ -49,6 +51,7 @@ Switch `hbmenu` 与 Horizon OS 对 `.nro` 包装元数据有严格格式要求�
    - `cores/nxjs-mvz.nro`：`016e787270670001`（且强制 `userAccountSaveDataSize = 0`）
    - `cores/easyrpg.nro`：`016e787270670002`
    - `cores/mkxp-z.nro`：`016e787270670003`
+   - 可选 HOME 菜单快捷方式：`056e787270670000`，单独的应用记录。
 
 ---
 
@@ -57,7 +60,7 @@ Switch `hbmenu` 与 Horizon OS 对 `.nro` 包装元数据有严格格式要求�
 - **Stage A — 仓库契约与宿主机测试（每次 Push / PR 必跑，秒级完成）**：
   - 工作流：[.github/workflows/validate.yml](../.github/workflows/validate.yml)
   - 执行 `python3 scripts/validate-repo.py`（全量 JSON Schema 结构与枚举校验、锁文件 SHA 校验、补丁队列引用校验）与 `bash -n scripts/*.sh`。
-  - Phase 1 起追加宿主机 CMake `ctest`（跑 7 代引擎识别器与配置合并器单元测试）。
+  - 宿主机 CMake `ctest` 覆盖引擎识别、配置合并和 ZIP、RAR、7Z 安装。CI 用 `-DNXRPG_TEST_LVGL_HOME=ON` 启用 LVGL framebuffer 与手柄焦点、触屏和安装交互测试。Debian/Ubuntu 上安装 `liblzma-dev`、`libbz2-dev`、`libminizip-dev` 与 `zlib1g-dev` 后再配置测试。
 - **Stage B — 按目标拆分的增量编译工作流（每次 Push / PR 按路径过滤触发）**：
   - 四个独立工作流各自只编译自己的 NRO 并上传 Artifact，互不阻塞、互不浪费算力：
     | 工作流 | 触发路径 | 产物 |
@@ -71,3 +74,11 @@ Switch `hbmenu` 与 Horizon OS 对 `.nro` 包装元数据有严格格式要求�
   1. `nx.rpg-vX.Y.Z.zip` 包含 `switch/nx.rpg/nx.rpg.nro` 和同目录下的 `cores/`。将 `switch` 解压到 SD 卡根目录即可安装。`scripts/package-release.py` 在打包时校验四个 NRO 的头部与 ZIP 完整性。
   2. `nx.rpg-vX.Y.Z-gpl-sources.tar.gz` 包含对应发布提交、锁定版本的三个上游核心、补丁队列、构建脚本和 Ruby 3.1.3 源码包。
   3. 版本标签的构建将上述两个附件发布到 GitHub Releases。
+
+### 压缩包导入真机计时口径
+
+ZIP、RAR、7Z 的安装日志在 `logs/launcher.log`。`scanMs` 为预检时间，`unpackMs` 包括建目录、解码和等待写盘，`totalMs` 还包括识别游戏、整理外包装和清理原包。`dirs` 统计预检收集的不同目录路径，`writes` 统计非空数据块。每次停止内置 MTP 时，`received`、`sent` 分别记录成功收发的字节数，`recvMs`、`sendMs` 统计对应文件传输的累计用时，不含两次操作之间的等待。DBI 传输不计入。MV/MZ 的 `logs/games/<id>.log` 另有资源索引计时 `indexMs`、文件数 `files` 和类型回退查询次数 `statFallbacks`。
+
+在同一台 Switch、同一张 SD 卡、同一种传输方式下，用同一款小文件多的 MV/MZ 游戏分别测散文件与 ZIP。记录 SD 文件系统、游戏总字节数、文件数、ZIP 大小、传输方式（MTP 时记录 Windows 版本与 USB 速度）。两次都从开始上传计时，直到游戏在「游戏库」可见。散文件上传后切页并按需重新扫描。ZIP 上传后在「压缩包安装」选中待安装的包并确认，再选择「在游戏库中查看」。另记录 ZIP 上传完成、开始解压和安装完成的时间点，把 ZIP 上传、解压与端到端总时间分开。两次安装用不同目录名，避免重名冲突或修改原有游戏与存档。
+
+主机验证不能替代上述实测：FAT32 镜像写入 `4,294,967,295` 字节成功、再多一字节未写入；MTP 主机回放确认 `4,294,967,283` 字节可编码为最大长度的数据容器，再多一字节的下载返回拒绝。后者只验证协议边界，不代表 Windows WPD、USB 或 Switch 能完成该大小的整文件传输。

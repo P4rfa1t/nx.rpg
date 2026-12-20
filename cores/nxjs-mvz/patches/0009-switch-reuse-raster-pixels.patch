@@ -1,0 +1,33 @@
+--- a/source/canvas.cc
++++ b/source/canvas.cc
+@@ -275,9 +275,16 @@
+ 	if (!canvas->surface_dirty)
+ 		return;
+ 
++	// A width/height assignment is a full reset even at the same size.
++	// Rewrap the existing pixels in a fresh SkCanvas to drop clips, layers
++	// and transforms. Never reuse screen buffers or changed geometry.
++	const bool reuse = canvas->data && canvas->surface && canvas->width &&
++	                   canvas->height &&
++	                   canvas->width == (uint32_t)canvas->surface->width() &&
++	                   canvas->height == (uint32_t)canvas->surface->height();
+ 	context->ctx = nullptr;
+ 	canvas->surface.reset();
+-	if (canvas->data) {
++	if (canvas->data && !reuse) {
+ 		free(canvas->data);
+ 		canvas->data = nullptr;
+ 	}
+@@ -296,7 +303,11 @@
+ 
+ 	{
+ 		size_t buf_size = (size_t)canvas->width * canvas->height * 4;
+-		uint8_t *buffer = (uint8_t *)calloc(1, buf_size);
++		uint8_t *buffer = canvas->data;
++		if (reuse)
++			memset(buffer, 0, buf_size);
++		else
++			buffer = (uint8_t *)calloc(1, buf_size);
+ 		if (!buffer) {
+ 			nx_throw(iso, "out of memory");
+ 			return;

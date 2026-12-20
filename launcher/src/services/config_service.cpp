@@ -1,7 +1,6 @@
 #include "launcher/services/config_service.hpp"
 
 #include <fstream>
-#include <iterator>
 #include <system_error>
 
 #include "nxrpg/json.hpp"
@@ -13,12 +12,22 @@ namespace {
 
 namespace fs = std::filesystem;
 
-std::optional<JsonValue> read_json_object(const fs::path& p) {
+std::optional<JsonValue> read_json_object(const fs::path& path) {
   std::error_code ec;
-  if (!fs::is_regular_file(p, ec)) return std::nullopt;
-  std::ifstream ifs(p, std::ios::binary);
-  if (!ifs) return std::nullopt;
-  std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+  const auto state = fs::symlink_status(path, ec);
+  if (state.type() == fs::file_type::not_found && (!ec || ec == std::errc::no_such_file_or_directory)) {
+    return JsonValue::make_object();
+  }
+  if (ec || (!fs::is_regular_file(state) && !(fs::is_symlink(state) && fs::is_regular_file(path, ec)))) {
+    return std::nullopt;
+  }
+  std::ifstream input(path, std::ios::binary);
+  if (!input) return std::nullopt;
+  std::string content;
+  char buffer[4096];
+  while (input.read(buffer, sizeof(buffer))) content.append(buffer, sizeof(buffer));
+  if (!input.eof() || input.bad()) return std::nullopt;
+  content.append(buffer, static_cast<std::size_t>(input.gcount()));
   auto parsed = JsonValue::parse(content);
   if (!parsed || !parsed->is_object()) return std::nullopt;
   return parsed;
@@ -27,10 +36,14 @@ std::optional<JsonValue> read_json_object(const fs::path& p) {
 }  // namespace
 
 GlobalConfig ConfigService::load_global(const fs::path& sd_root) {
+  return try_load_global(sd_root).value_or(GlobalConfig{});
+}
+
+std::optional<GlobalConfig> ConfigService::try_load_global(const fs::path& sd_root) {
+  const auto root = read_json_object(sd_root / "config/global.json");
+  if (!root) return std::nullopt;
   GlobalConfig cfg;
-  auto root_opt = read_json_object(sd_root / "config/global.json");
-  if (!root_opt) return cfg;
-  const JsonValue& g = *root_opt;
+  const auto& g = *root;
 
   if (const auto* v = g.find("uiLanguage"); v && v->as_string()) {
     const std::string& lang = *v->as_string();
@@ -47,7 +60,7 @@ GlobalConfig ConfigService::load_global(const fs::path& sd_root) {
     cfg.fallback_font_path = *v->as_string();
   }
   if (const auto* v = g.find("warnOnAppletMode"); v && v->as_bool()) {
-    cfg.warn_on_applet_mode = *v->as_bool();
+    cfg.legacy_warn_on_applet_mode = *v->as_bool();
   }
 
   if (const auto* perf = g.find("performance"); perf && perf->is_object()) {
@@ -85,15 +98,7 @@ GlobalConfig ConfigService::load_global(const fs::path& sd_root) {
     if (const auto* b = inp->find("enableTouch"); b && b->as_bool()) {
       cfg.input.enable_touch = *b->as_bool();
     }
-    if (const auto* arr = inp->find("exitCombo"); arr && arr->as_array()) {
-      std::vector<std::string> combo;
-      for (const auto& item : *arr->as_array()) {
-        if (const auto* s = item.as_string()) combo.push_back(*s);
-      }
-      if (combo.size() >= 2) {
-        cfg.input.exit_combo = std::move(combo);
-      }
-    }
+    ControllerOverrides::read_from(*inp).apply_to(cfg.input);
   }
 
   if (const auto* lib = g.find("library"); lib && lib->is_object()) {
@@ -118,12 +123,16 @@ GlobalConfig ConfigService::load_global(const fs::path& sd_root) {
 }
 
 bool ConfigService::save_global(const fs::path& sd_root, const GlobalConfig& cfg) {
+  const auto path = sd_root / "config/global.json";
+  if (!read_json_object(path)) return false;
   JsonValue root = JsonValue::make_object();
   root.set("schemaVersion", static_cast<std::int64_t>(1));
   root.set("uiLanguage", cfg.ui_language);
   root.set("defaultEncoding", to_string(cfg.default_encoding));
   root.set("fallbackFontPath", cfg.fallback_font_path);
-  root.set("warnOnAppletMode", cfg.warn_on_applet_mode);
+  if (cfg.legacy_warn_on_applet_mode.has_value()) {
+    root.set("warnOnAppletMode", *cfg.legacy_warn_on_applet_mode);
+  }
 
   JsonValue perf = JsonValue::make_object();
   perf.set("defaultCpuProfile", to_string(cfg.performance.default_cpu_profile));
@@ -140,15 +149,7 @@ bool ConfigService::save_global(const fs::path& sd_root, const GlobalConfig& cfg
   inp.set("profile", cfg.input.profile);
   inp.set("swapConfirmCancel", cfg.input.swap_confirm_cancel);
   inp.set("enableTouch", cfg.input.enable_touch);
-  JsonValue combo = JsonValue::make_array();
-  if (cfg.input.exit_combo.size() >= 2) {
-    for (const auto& b : cfg.input.exit_combo) combo.push_back(b);
-  } else {
-    combo.push_back("L");
-    combo.push_back("R");
-    combo.push_back("PLUS");
-  }
-  inp.set("exitCombo", std::move(combo));
+  cfg.input.write_to(inp);
   root.set("input", std::move(inp));
 
   JsonValue lib = JsonValue::make_object();
@@ -157,15 +158,19 @@ bool ConfigService::save_global(const fs::path& sd_root, const GlobalConfig& cfg
   lib.set("lastSelectedGameId", cfg.library.last_selected_game_id);
   root.set("library", std::move(lib));
 
-  return paths::write_file_atomic(sd_root / "config/global.json", root.dump(true));
+  return paths::write_file_atomic(path, root.dump(true));
 }
 
 PerGameConfig ConfigService::load_per_game(const fs::path& sd_root, std::string_view game_id) {
+  return try_load_per_game(sd_root, game_id).value_or(PerGameConfig{});
+}
+
+std::optional<PerGameConfig> ConfigService::try_load_per_game(const fs::path& sd_root, std::string_view game_id) {
+  if (game_id.empty()) return std::nullopt;
+  const auto root = read_json_object(sd_root / "config/games" / (std::string(game_id) + ".json"));
+  if (!root) return std::nullopt;
   PerGameConfig cfg;
-  if (game_id.empty()) return cfg;
-  auto root_opt = read_json_object(sd_root / "config/games" / (std::string(game_id) + ".json"));
-  if (!root_opt) return cfg;
-  const JsonValue& pg = *root_opt;
+  const auto& pg = *root;
 
   if (const auto* v = pg.find("displayTitle"); v && v->as_string()) cfg.display_title = *v->as_string();
   if (const auto* v = pg.find("engineOverride"); v && v->as_string()) cfg.engine_override = *v->as_string();
@@ -195,6 +200,7 @@ PerGameConfig ConfigService::load_per_game(const fs::path& sd_root, std::string_
     if (const auto* p = inp->find("profile"); p && p->as_string()) cfg.input_profile = *p->as_string();
     if (const auto* b = inp->find("swapConfirmCancel"); b && b->as_bool()) cfg.swap_confirm_cancel = *b->as_bool();
     if (const auto* b = inp->find("enableTouch"); b && b->as_bool()) cfg.enable_touch = *b->as_bool();
+    cfg.controller = ControllerOverrides::read_from(*inp);
   }
 
   if (const auto* er = pg.find("easyrpgOptions"); er && er->is_object()) {
@@ -230,6 +236,8 @@ bool ConfigService::save_per_game(
     std::string_view game_id,
     const PerGameConfig& cfg) {
   if (game_id.empty()) return false;
+  const auto path = sd_root / "config/games" / (std::string(game_id) + ".json");
+  if (!read_json_object(path)) return false;
   JsonValue root = JsonValue::make_object();
   root.set("schemaVersion", static_cast<std::int64_t>(1));
   if (!cfg.display_title.empty()) root.set("displayTitle", cfg.display_title);
@@ -252,13 +260,12 @@ bool ConfigService::save_per_game(
     root.set("video", std::move(vid));
   }
 
-  if (cfg.input_profile || cfg.swap_confirm_cancel || cfg.enable_touch) {
-    JsonValue inp = JsonValue::make_object();
-    if (cfg.input_profile) inp.set("profile", *cfg.input_profile);
-    if (cfg.swap_confirm_cancel) inp.set("swapConfirmCancel", *cfg.swap_confirm_cancel);
-    if (cfg.enable_touch) inp.set("enableTouch", *cfg.enable_touch);
-    root.set("input", std::move(inp));
-  }
+  JsonValue inp = JsonValue::make_object();
+  if (cfg.input_profile) inp.set("profile", *cfg.input_profile);
+  if (cfg.swap_confirm_cancel) inp.set("swapConfirmCancel", *cfg.swap_confirm_cancel);
+  if (cfg.enable_touch) inp.set("enableTouch", *cfg.enable_touch);
+  cfg.controller.write_to(inp);
+  if (!inp.as_object()->empty()) root.set("input", std::move(inp));
 
   JsonValue er = JsonValue::make_object();
   if (!cfg.easyrpg_soundfont_path.empty()) er.set("soundfontPath", cfg.easyrpg_soundfont_path);
@@ -279,15 +286,14 @@ bool ConfigService::save_per_game(
   mkxp.set("subImageFix", cfg.mkxp_sub_image_fix);
   root.set("mkxpOptions", std::move(mkxp));
 
-  return paths::write_file_atomic(
-      sd_root / "config/games" / (std::string(game_id) + ".json"),
-      root.dump(true));
+  return paths::write_file_atomic(path, root.dump(true));
 }
 
 bool ConfigService::update_last_selected_game(const fs::path& sd_root, std::string_view game_id) {
-  GlobalConfig cfg = load_global(sd_root);
-  cfg.library.last_selected_game_id = std::string(game_id);
-  return save_global(sd_root, cfg);
+  auto cfg = try_load_global(sd_root);
+  if (!cfg) return false;
+  cfg->library.last_selected_game_id = std::string(game_id);
+  return save_global(sd_root, *cfg);
 }
 
 }  // namespace nxrpg::launcher

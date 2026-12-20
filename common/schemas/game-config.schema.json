@@ -67,6 +67,7 @@
     },
     "input": {
       "type": "object",
+      "description": "Omit individual fields to inherit the global settings.",
       "properties": {
         "profile": {
           "type": "string"
@@ -76,6 +77,16 @@
         },
         "enableTouch": {
           "type": "boolean"
+        },
+        "menu": { "$ref": "#/$defs/controllerButton" },
+        "pageUp": { "$ref": "#/$defs/controllerButton" },
+        "pageDown": { "$ref": "#/$defs/controllerButton" },
+        "auxiliary": { "$ref": "#/$defs/controllerButton" },
+        "exitCombo": {
+          "type": "array",
+          "minItems": 2,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/controllerButton" }
         }
       },
       "additionalProperties": false
@@ -139,5 +150,11 @@
       "additionalProperties": false
     }
   },
-  "additionalProperties": false
+  "additionalProperties": false,
+  "$defs": {
+    "controllerButton": {
+      "type": "string",
+      "enum": ["A", "B", "X", "Y", "L", "R", "ZL", "ZR", "PLUS", "MINUS", "LSTICK", "RSTICK"]
+    }
+  }
 }

@@ -2,3 +2,9 @@
 0001-applet-bind-env-set-next-load.patch
 0002-switch-log-to-nxrpg-logs-dir.patch
 0003-switch-frame-presentation.patch
+0004-switch-cjk-glyph-fallback.patch
+0005-switch-typed-directory-entries.patch
+0006-switch-bound-startup-scripts.patch
+0007-switch-glyph-fallback.patch
+0008-switch-render-upload-and-frame-cost.patch
+0009-switch-reuse-raster-pixels.patch

@@ -34,6 +34,10 @@ struct ScanOptions {
 /// Precedence rules are specified in docs/ENGINE_DETECTION.md.
 class EngineDetector {
  public:
+  // Direct installs reserve the final folder; do not enumerate unfinished trees.
+  static constexpr const char* install_marker = ".nxrpg-incomplete";
+  [[nodiscard]] static bool install_in_progress(const std::filesystem::path& directory);
+
   /// Inspects a single candidate game folder (allowing 1-level wrapper unwrap).
   [[nodiscard]] static std::optional<DetectedGame> inspect_directory(
       const std::filesystem::path& candidate_dir,

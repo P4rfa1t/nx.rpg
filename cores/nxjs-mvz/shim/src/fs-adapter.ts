@@ -11,13 +11,17 @@ export interface FsDirEntry {
 }
 
 export interface RuntimeFs {
+  readonly freshReadBuffers?: boolean;
+  readFile?(path: string): Promise<ArrayBuffer | Uint8Array | null>;
   readFileSync(path: string): ArrayBuffer | Uint8Array | null;
   writeFileSync(path: string, data: ArrayBuffer | Uint8Array): void;
+  appendFileSync?(path: string, data: Uint8Array): void;
   renameSync(fromPath: string, toPath: string): void;
   removeSync(path: string): void;
   mkdirSync(path: string, mode?: number): number;
   statSync(path: string): FsStat | null;
   readDirSync(path: string): string[] | null;
+  readDirEntriesSync?(path: string): FsDirEntry[] | null;
 }
 
 const S_IFDIR = 0o040000;
@@ -30,7 +34,10 @@ export function getDefaultRuntimeFs(): RuntimeFs {
   const sw = (globalThis as any).Switch;
   if (sw && typeof sw.readFileSync === 'function') {
     return {
+      freshReadBuffers: true,
+      readFile: typeof sw.readFile === 'function' ? (path) => sw.readFile(path) : undefined,
       readFileSync: (p) => sw.readFileSync(p),
+      appendFileSync: typeof sw.appendFileSync === 'function' ? (p, data) => sw.appendFileSync(p, data) : undefined,
       writeFileSync: (p, d) => {
         const buf =
           d instanceof ArrayBuffer
@@ -43,6 +50,7 @@ export function getDefaultRuntimeFs(): RuntimeFs {
       mkdirSync: (p, m = 0o777) => sw.mkdirSync(p, m),
       statSync: (p) => sw.statSync(p),
       readDirSync: (p) => sw.readDirSync(p),
+      readDirEntriesSync: typeof sw.readDirEntriesSync === 'function' ? (p) => sw.readDirEntriesSync(p) : undefined,
     };
   }
   throw new Error('No RuntimeFs available outside Switch runtime unless injected.');

@@ -8,24 +8,24 @@
 
 1. **一站式即拷即玩**：用户只需将任意世代的 RPG Maker 游戏目录放入 `sdmc:/switch/nx.rpg/games/`，前端即可自动识别引擎版本并调度对应核心运行。
 2. **锁定基线 + 补丁队列低侵入集成**：通过 [third_party/upstreams.lock.json](../third_party/upstreams.lock.json) 精确锁定三大成熟开源核心的 Commit SHA，所有 Switch 专属改动收敛在 `cores/<core>/patches/` 与独立垫片层中。
-3. **Switch 原生交互体验**：统一前端确定采用 **C++20 + Borealis** 构建，全面支持 Joy-Con / Pro 手柄、掌机触屏（含双指取消）、系统软键盘（`swkbd` 角色起名）、CPU 按需超频（`clkrst`）与 CJK 中日韩字体回退。
+3. 启动器使用 **C++20、LVGL 和 libnx framebuffer** 渲染游戏库、搜索、导入、游戏详情与设置。各游戏核心负责游戏内的手柄、触屏、软键盘、CPU 档位及字体回退。
 4. **严格内存、存档与许可证隔离**：采用独立可执行 `.nro` 链式跳转架构，游戏本体目录只读、存档独立原子落盘。
 
 ---
 
-## 2. 总体拓扑：Borealis 前端 + 三核心 NRO 链式加载
+## 2. LVGL 启动器与三个独立核心
 
 Switch Homebrew 环境（Atmosphère `hbmenu` / `nro` loader）提供 `libnx` 标准接口 `envSetNextLoad(const char* path, const char* argv)`，允许当前 `.nro` 在退出后由 loader 立即加载下一个 `.nro`，且完全释放前一个进程的堆内存与 GPU 上下文。
 
 ### 运行时控制流
 
 ```text
-[用户从 Title Takeover 启动 nx.rpg.nro (C++20 + Borealis)]
+[从全内存 Homebrew Menu 或可选 HOME 快捷方式启动 nx.rpg.nro]
         │
         ▼
 ┌────────────────────────────────────────────────────────┐
 │  Launcher (nx.rpg.nro)                                 │
-│  1. 检测 Application 全内存模式 vs Applet 低内存模式   │
+│  1. 检测启动模式；Applet 仅显示引导并退出              │
 │  2. 读取 cache/library.json 并按目录 mtime 增量扫描    │
 │  3. 合并默认 -> global.json -> config/games/<id>.json  │
 │  4. 原子写入 runtime/launch.json                       │
@@ -41,7 +41,7 @@ Switch Homebrew 环境（Atmosphère `hbmenu` / `nro` loader）提供 `libnx` �
 └──────────────────────────┬─────────────────────────────┘
                            │ envSetNextLoad(".../nx.rpg.nro", "... --from-core")
                            ▼
-             [0.5s 内返回 Borealis 前端并恢复原卡片焦点]
+             [返回 LVGL 游戏库并聚焦上次游玩的游戏]
 ```
 
 > **重要细节（`nx.js` 参数特殊性）**：`TooTallNate/nx.js` 会将 `Switch.argv[1]` 解析为入口 JS 脚本覆盖路径（而非普通参数标志）。因此 `Chainloader` 在跳转 `easyrpg.nro` 与 `mkxp-z.nro` 时传入 `--nxrpg-manifest <path>`，而在跳转自包含打包（`--fat`）的 `nxjs-mvz.nro` 时**不传 `argv[1]`**，由内置的 `romfs:/main.js` 直接读取固定路径 `sdmc:/switch/nx.rpg/runtime/launch.json`。
@@ -55,7 +55,7 @@ Switch Homebrew 环境（Atmosphère `hbmenu` / `nro` loader）提供 `libnx` �
 | 运行模式 | 可用物理内存 | V8 JIT / WebAssembly 状态 | 各核心运行策略 |
 | :--- | :--- | :--- | :--- |
 | **Application Mode**<br>（按住 `R` 启动任意游戏 / NSP Forwarder） | **~3.2 GiB – 3.5 GiB** | **允许 W^X JIT**（`switch-v8 >= 15.0.243-9` 下对象堆上限 `512 MiB`，`ArrayBuffer` 走数 GiB `newlib` 堆；**MZ 的 `effekseer.wasm` 正常编译执行**） | **全部三大核心满血推荐模式** |
-| **Applet Mode**<br>（从系统相册进入 `hbmenu`） | **~440 MiB** | **强制 `jitless` 无 JIT 模式**（V8 对象堆上限约 `89 MiB`，WebAssembly 受限） | `easyrpg` 可正常运行；启动 `nxjs-mvz` 或 `mkxp-z` 前前端弹出强告警拦截框（允许知情继续或返回重进） |
+| **Applet Mode**<br>（从系统相册进入 `hbmenu`） | **~440 MiB** | 不启动游戏核心 | 仅提供引导、确认创建 HOME 快捷方式和退出，不打开游戏库、导入或设置 |
 
 ### 3.2 按需 CPU 频率档位（`clkrst` / `pcv`）
 
@@ -87,7 +87,7 @@ Switch Homebrew 环境（Atmosphère `hbmenu` / `nro` loader）提供 `libnx` �
 
 ```text
 sdmc:/switch/nx.rpg/
-├── nx.rpg.nro                  # 主前端 Launcher (C++20 + Borealis)
+├── nx.rpg.nro                  # C++20 + LVGL 启动器
 ├── cores/
 │   ├── easyrpg.nro             # RM 2000 / 2003 核心
 │   ├── nxjs-mvz.nro            # RM MV / MZ 核心 (--fat 自包含打包)
@@ -98,7 +98,8 @@ sdmc:/switch/nx.rpg/
 ├── fonts/                      # 全局 CJK 回退字体（如 NotoSansCJK-Regular.ttc）
 ├── cache/
 │   ├── library.json            # 基于目录 mtime 的增量扫描元数据缓存
-│   └── covers/                 # 预缩放的游戏封面缩略图缓存 (<game_id>.jpg)
+│   ├── zip-installs/           # 压缩包安装记录 (<game_id>.json)
+│   └── covers/                 # 桌面预览生成的游戏封面缩略图缓存
 ├── config/
 │   ├── global.json             # 全局配置（见 global-config.schema.json）
 │   └── games/                  # 单游戏覆写配置（<game_id>.json，见 game-config.schema.json）

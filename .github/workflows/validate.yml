@@ -27,6 +27,17 @@ jobs:
 
       - name: Build and run host C++20 unit tests
         run: |
-          cmake -S tests -B build/host-tests
+          sudo apt-get update -qq
+          sudo apt-get install -y liblzma-dev libbz2-dev libminizip-dev zlib1g-dev
+          cmake -S tests -B build/host-tests -DNXRPG_TEST_LVGL_HOME=ON
           cmake --build build/host-tests --parallel
           ctest --test-dir build/host-tests --output-on-failure
+
+      - name: Check MTP deletion, ZIP naming, and data container limit
+        env:
+          NXRPG_ZIP_PROBE: ${{ github.workspace }}/build/host-tests/test_zip_install
+        run: |
+          python3 -I tests/test_transfer.py \
+            TransferTests.test_mtp_delete_selected_directory_tree \
+            TransferTests.test_mtp_zip_display_name_preserves_filename \
+            TransferTests.test_mtp_data_container_size_limit

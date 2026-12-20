@@ -1,3 +1,4 @@
+#define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include "mtp_core.h"
 
@@ -12,24 +13,25 @@
 #include <sys/statvfs.h>
 #include <unistd.h>
 
+#ifdef __SWITCH__
+#include <malloc.h>
+#include <switch.h>
+#endif
+
 #define STORAGE_ID 0x00010001u
 #define ROOT_HANDLE UINT32_MAX
 #define CHUNK (2 * 1024 * 1024)
 #define WRITE_SLOTS 4
 #define OBJECT_LIMIT 200000
+#define PATH_BUCKETS 65536u
 #define PATH_LIMIT 1024
 #define FILE_FORMAT 0x3000
 #define FOLDER_FORMAT 0x3001
 
 struct object {
     char *path;
-    uint32_t parent;
+    uint32_t parent, next;
     bool directory;
-};
-
-struct write_slot {
-    unsigned char data[CHUNK];
-    size_t size;
 };
 
 struct MtpCore {
@@ -39,6 +41,7 @@ struct MtpCore {
     void *context;
     char *root;
     struct object *objects;
+    uint32_t buckets[PATH_BUCKETS];
     size_t used, capacity;
     uint32_t session, transaction;
     uint16_t operation;
@@ -46,10 +49,14 @@ struct MtpCore {
     uint32_t size;
     uint32_t temp_seq;
     bool failed;
-    unsigned char data[CHUNK];
-    struct write_slot ring[WRITE_SLOTS];
+    // Keep the SD buffers page-aligned, including after the first ring slot.
+    _Alignas(4096) unsigned char data[CHUNK];
+    unsigned char ring[WRITE_SLOTS][CHUNK];
+    size_t sizes[WRITE_SLOTS];
     size_t w_head, w_tail, w_count;
-    int w_fd;
+    int w_fd, w_errno;
+    uint32_t written;
+    char error[128];
     bool w_busy, w_error, w_stop, w_started;
     pthread_t writer;
     pthread_mutex_t w_lock;
@@ -111,7 +118,7 @@ static uint32_t utf8_next(const unsigned char **text)
         if ((**text & 0xc0) != 0x80) return 0xfffd;
         code = code << 6 | (*(*text)++ & 63);
     }
-    if (code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) return 0xfffd;
+    if ((extra == 2 && code < 0x800) || (extra == 3 && code < 0x10000) || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) return 0xfffd;
     return code;
 }
 
@@ -120,8 +127,9 @@ static void string(struct packet *p, const char *text)
     const unsigned char *it = (const unsigned char *)text;
     uint16_t chars[255];
     unsigned char size = 0;
-    while (*it && size < 253) {
+    while (*it) {
         uint32_t code = utf8_next(&it);
+        if (size + (code > 0xffff ? 2 : 1) > 254) { p->failed = true; return; }
         if (code > 0xffff) {
             code -= 0x10000;
             chars[size++] = 0xd800 | (code >> 10);
@@ -156,7 +164,9 @@ static bool decode_name(const unsigned char *data, size_t size, char *out)
         } else if (cp >= 0xdc00 && cp <= 0xdfff) {
             return false;
         }
-        if (n > 251) return false;
+        // MTP limits UTF-16 units, not UTF-8 bytes. Bound the encoded component separately.
+        size_t width = cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+        if (n + width >= PATH_LIMIT) return false;
         if (cp <= 127) out[n++] = (char)cp;
         else if (cp <= 0x7ff) {
             out[n++] = (char)(0xc0 | (cp >> 6));
@@ -272,11 +282,35 @@ static bool joined(char *out, const char *parent, const char *name)
     return parent && snprintf(out, PATH_LIMIT, "%s/%s", parent, name) < PATH_LIMIT;
 }
 
+/* Chains contain handles, not pointers into the reallocatable object array. */
+static unsigned path_bucket(const char *path)
+{
+    uint32_t hash = 2166136261u;
+    while (*path) hash = (hash ^ (unsigned char)*path++) * 16777619u;
+    return hash % PATH_BUCKETS;
+}
+
+static void unindex_object(MtpCore *c, uint32_t id)
+{
+    struct object *entry = &c->objects[id - 1];
+    uint32_t *link = &c->buckets[path_bucket(entry->path)];
+    while (*link && *link != id) link = &c->objects[*link - 1].next;
+    if (*link) *link = entry->next;
+}
+
+static void index_object(MtpCore *c, uint32_t id)
+{
+    struct object *entry = &c->objects[id - 1];
+    unsigned bucket = path_bucket(entry->path);
+    entry->next = c->buckets[bucket];
+    c->buckets[bucket] = id;
+}
+
 static uint32_t remember(MtpCore *c, const char *path, uint32_t parent, bool dir)
 {
-    for (size_t i = 0; i < c->used; ++i) {
-        if (c->objects[i].path && strcmp(c->objects[i].path, path) == 0)
-            return (uint32_t)i + 1;
+    unsigned bucket = path_bucket(path);
+    for (uint32_t id = c->buckets[bucket]; id; id = c->objects[id - 1].next) {
+        if (!strcmp(c->objects[id - 1].path, path)) return id;
     }
     if (c->used == OBJECT_LIMIT) return 0;
     if (c->used == c->capacity) {
@@ -288,7 +322,8 @@ static uint32_t remember(MtpCore *c, const char *path, uint32_t parent, bool dir
     }
     char *copy = strdup(path);
     if (!copy) return 0;
-    c->objects[c->used++] = (struct object){ copy, parent, dir };
+    c->objects[c->used++] = (struct object){ copy, parent, c->buckets[bucket], dir };
+    c->buckets[bucket] = (uint32_t)c->used;
     return (uint32_t)c->used;
 }
 
@@ -306,15 +341,90 @@ static void forget_tree(MtpCore *c, const char *path)
     for (size_t i = 0; i < c->used; ++i) {
         char *entry = c->objects[i].path;
         if (entry && strncmp(prefix, entry, len) == 0 && (entry[len] == 0 || entry[len] == '/')) {
+            unindex_object(c, (uint32_t)i + 1);
             free(entry);
             c->objects[i].path = NULL;
         }
     }
 }
 
+#ifndef __SWITCH__
+/* Descriptor-relative walks keep the POSIX backend confined even if a
+ * directory is replaced with a symlink after MTP cached its handle. */
+static bool remove_at(int parent, const char *name, bool directory, unsigned depth)
+{
+    if (!directory) return unlinkat(parent, name, 0) == 0;
+    if (depth >= 64) return false;
+    int fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (fd < 0) return false;
+    DIR *dir = fdopendir(fd);
+    if (!dir) {
+        close(fd);
+        return false;
+    }
+    bool ok = true;
+    while (ok) {
+        errno = 0;
+        struct dirent *child = readdir(dir);
+        if (!child) {
+            ok = errno == 0;
+            break;
+        }
+        if (!strcmp(child->d_name, ".") || !strcmp(child->d_name, "..")) continue;
+        struct stat st;
+        if (fstatat(fd, child->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            ok = errno == ENOENT;
+        } else {
+            ok = remove_at(fd, child->d_name, S_ISDIR(st.st_mode), depth + 1);
+        }
+    }
+    if (closedir(dir) != 0) return false;
+    return ok && unlinkat(parent, name, AT_REMOVEDIR) == 0;
+}
+#endif
+
+static bool delete_object(const MtpCore *c, const char *path, bool directory)
+{
+    size_t root_len = strlen(c->root);
+    if (strncmp(path, c->root, root_len) || path[root_len] != '/' || !path[root_len + 1]) return false;
+#ifdef __SWITCH__
+    if (!directory) return unlink(path) == 0;
+    // Horizon's SD filesystem has no symlinks. Let FS delete the selected
+    // directory tree without one directory handle per nesting level.
+    FsFileSystem *fs = NULL;
+    char translated[FS_MAX_PATH];
+    if (fsdevTranslatePath(path, &fs, translated) != 0 || !fs) return false;
+    return R_SUCCEEDED(fsFsDeleteDirectoryRecursively(fs, translated));
+#else
+    char relative[PATH_LIMIT];
+    int n = snprintf(relative, sizeof relative, "%s", path + root_len + 1);
+    if (n < 0 || (size_t)n >= sizeof relative) return false;
+    int parent = open(c->root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (parent < 0) return false;
+    bool ok = false;
+    char *rest;
+    for (char *part = strtok_r(relative, "/", &rest); part; ) {
+        if (!strcmp(part, ".") || !strcmp(part, "..")) break;
+        char *next = strtok_r(NULL, "/", &rest);
+        if (!next) {
+            ok = remove_at(parent, part, directory, 0);
+            break;
+        }
+        int child = openat(parent, part, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+        if (child < 0) break;
+        close(parent);
+        parent = child;
+        part = next;
+    }
+    close(parent);
+    return ok;
+#endif
+}
+
 static void reset(MtpCore *c)
 {
     for (size_t i = 0; i < c->used; ++i) free(c->objects[i].path);
+    memset(c->buckets, 0, sizeof c->buckets);
     c->used = 0;
     c->session = c->pending = 0;
 }
@@ -332,9 +442,20 @@ static bool scan(MtpCore *c, uint32_t parent, bool recurse, unsigned depth,
         const char *name = entry->d_name;
         if (!strcmp(name, ".") || !strcmp(name, "..") || !strncmp(name, ".nxrpg-mtp-", sizeof ".nxrpg-mtp-" - 1)) continue;
         char path[PATH_LIMIT];
-        struct stat st;
-        if (!joined(path, base, name) || !exists(path, &st)) continue;
-        bool directory = S_ISDIR(st.st_mode);
+        if (!joined(path, base, name)) continue;
+        bool directory;
+#if defined(DT_DIR) && defined(DT_REG) && defined(DT_UNKNOWN)
+        if (entry->d_type == DT_DIR || entry->d_type == DT_REG) {
+            directory = entry->d_type == DT_DIR;
+        } else if (entry->d_type != DT_UNKNOWN) {
+            continue;
+        } else
+#endif
+        {
+            struct stat st;
+            if (!exists(path, &st)) continue;
+            directory = S_ISDIR(st.st_mode);
+        }
         uint32_t id = remember(c, path, parent, directory);
         if (!id) {
             ok = false;
@@ -426,24 +547,28 @@ static uint16_t object_info(MtpCore *c, struct packet *p, struct object *entry, 
 static uint16_t download(MtpCore *c, const char *path, uint64_t size)
 {
     if (size > UINT32_MAX - 12u) return 0x200a;
-    FILE *file = fopen(path, "rb");
-    if (!file) return 0x2002;
-    setvbuf(file, NULL, _IOFBF, CHUNK);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0x2002;
     uint64_t left = size;
     if (c->progress) c->progress(c->context, path, 0, size, false, true, false);
     if (header(c, 2, c->operation, (uint32_t)size)) {
         while (left) {
             size_t count = left > sizeof c->data ? sizeof c->data : (size_t)left;
-            if (fread(c->data, 1, count, file) != count) {
-                c->failed = true;
-                break;
+            // Read into the transfer buffer without a second stdio buffer.
+            size_t filled = 0;
+            while (filled < count) {
+                ssize_t n = read(fd, c->data + filled, count - filled);
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) { c->failed = true; break; }
+                filled += (size_t)n;
             }
+            if (c->failed) break;
             if (!send_bytes(c, c->data, count)) break;
             left -= count;
             if (c->progress) c->progress(c->context, path, size - left, size, false, true, false);
         }
     }
-    fclose(file);
+    close(fd);
     if (c->progress) c->progress(c->context, path, size - left, size, true, !c->failed && left == 0, false);
     return 0x2001;
 }
@@ -451,7 +576,7 @@ static uint16_t download(MtpCore *c, const char *path, uint64_t size)
 static uint16_t prepare_upload(MtpCore *c, uint32_t parent, uint32_t *params, size_t *n)
 {
     uint32_t size;
-    char name[256], path[PATH_LIMIT];
+    char name[PATH_LIMIT], path[PATH_LIMIT];
     c->pending = 0;
     if (!receive_data(c, &size) || size < 55 || !decode_name(c->data + 52, size - 52, name)) return 0x201d;
     if (parent == 0) parent = ROOT_HANDLE;
@@ -474,7 +599,7 @@ static uint16_t prepare_upload(MtpCore *c, uint32_t parent, uint32_t *params, si
     return 0x2001;
 }
 
-static bool write_all(int fd, const unsigned char *buf, size_t n)
+static bool write_all(int fd, const unsigned char *buf, size_t n, uint32_t *written)
 {
     while (n) {
         ssize_t w = write(fd, buf, n);
@@ -482,7 +607,8 @@ static bool write_all(int fd, const unsigned char *buf, size_t n)
             if (errno == EINTR) continue;
             return false;
         }
-        if (w == 0) return false;
+        if (w == 0) { errno = EIO; return false; }
+        *written += (uint32_t)w;
         buf += (size_t)w;
         n -= (size_t)w;
     }
@@ -499,20 +625,22 @@ static void *writer_main(void *arg)
         if (c->w_stop && !c->w_count)
             break;
         size_t slot = c->w_tail;
-        size_t n = c->ring[slot].size;
+        size_t n = c->sizes[slot];
         int fd = c->w_fd;
         bool err = c->w_error;
         c->w_busy = true;
         pthread_mutex_unlock(&c->w_lock);
 
-        bool ok = !err && fd >= 0 && write_all(fd, c->ring[slot].data, n);
+        bool ok = !err && fd >= 0 && write_all(fd, c->ring[slot], n, &c->written);
+        int saved = errno;
 
         pthread_mutex_lock(&c->w_lock);
-        if (!ok) c->w_error = true;
+        if (!ok && !err) { c->w_error = true; c->w_errno = saved; }
         c->w_tail = (slot + 1) % WRITE_SLOTS;
         --c->w_count;
         c->w_busy = false;
-        pthread_cond_broadcast(&c->w_cond);
+        // The producer only waits on full or while draining at file end.
+        if (!c->w_count || c->w_count == WRITE_SLOTS - 1) pthread_cond_signal(&c->w_cond);
     }
     pthread_mutex_unlock(&c->w_lock);
     return NULL;
@@ -536,60 +664,94 @@ static uint16_t upload(MtpCore *c)
     uint32_t left;
     struct object *entry = object(c, c->pending);
     c->pending = 0;
-    if (!receive_header(c, &left)) return 0x2002;
+    if (!receive_header(c, &left)) {
+        snprintf(c->error, sizeof c->error, "USB header");
+        return 0x2002;
+    }
     uint32_t total = left;
+    c->written = 0;
+    const char *failure = !entry ? "metadata" : total != c->size ? "size" : NULL;
     char temporary[PATH_LIMIT];
     int fd = (entry && total == c->size) ? open_temp(c, parent_of(c, entry->parent), temporary) : -1;
     bool ok = fd >= 0;
+    int saved = 0;
+    if (!ok && !failure) { failure = "create"; saved = errno; }
     if (ok && c->progress) c->progress(c->context, entry->path, 0, total, false, true, true);
 
-    pthread_mutex_lock(&c->w_lock);
-    c->w_fd = fd;
-    c->w_error = !ok;
-    pthread_mutex_unlock(&c->w_lock);
-
-    while (left) {
-        size_t count = left > CHUNK ? CHUNK : left;
+    // No second chunk to receive in parallel: skip the writer handoff.
+    if (total <= CHUNK) {
+        if (total && !receive(c, c->data, total)) {
+            ok = false;
+        } else {
+            left = 0;
+            if (ok && !write_all(fd, c->data, total, &c->written)) {
+                failure = "write"; saved = errno; ok = false;
+            }
+        }
+    } else {
+#ifdef __SWITCH__
+        // Reserve the validated payload once. On failure drain the container,
+        // unlink the private file and keep the next transaction in sync.
+        if (ok && ftruncate(fd, (off_t)total) != 0 && errno != ENOSYS && errno != ENOTSUP) {
+            failure = "reserve"; saved = errno; ok = false;
+        }
+#endif
         pthread_mutex_lock(&c->w_lock);
-        while (c->w_count == WRITE_SLOTS)
-            pthread_cond_wait(&c->w_cond, &c->w_lock);
-        size_t slot = c->w_head;
-        bool err = c->w_error;
+        c->w_fd = fd;
+        c->w_errno = 0;
+        c->w_error = !ok;
         pthread_mutex_unlock(&c->w_lock);
 
-        unsigned char *dst = err ? c->data : c->ring[slot].data;
-        if (!receive(c, dst, count)) {
-            ok = false;
-            break;
-        }
-        if (!err) {
+        while (left) {
+            size_t count = left > CHUNK ? CHUNK : left;
             pthread_mutex_lock(&c->w_lock);
-            c->ring[slot].size = count;
-            c->w_head = (slot + 1) % WRITE_SLOTS;
-            ++c->w_count;
-            pthread_cond_signal(&c->w_cond);
+            while (c->w_count == WRITE_SLOTS)
+                pthread_cond_wait(&c->w_cond, &c->w_lock);
+            size_t slot = c->w_head;
+            bool err = c->w_error;
             pthread_mutex_unlock(&c->w_lock);
+
+            unsigned char *dst = err ? c->data : c->ring[slot];
+            if (!receive(c, dst, count)) {
+                ok = false;
+                break;
+            }
+            if (!err) {
+                pthread_mutex_lock(&c->w_lock);
+                c->sizes[slot] = count;
+                c->w_head = (slot + 1) % WRITE_SLOTS;
+                if (++c->w_count == 1) pthread_cond_signal(&c->w_cond);
+                pthread_mutex_unlock(&c->w_lock);
+            }
+            left -= (uint32_t)count;
+            if (ok && !err && left && c->progress) c->progress(c->context, entry->path, total - left, total, false, true, true);
         }
-        left -= (uint32_t)count;
-        if (ok && c->progress) c->progress(c->context, entry->path, total - left, total, false, true, true);
+
+        pthread_mutex_lock(&c->w_lock);
+        while (c->w_count || c->w_busy)
+            pthread_cond_wait(&c->w_cond, &c->w_lock);
+        if (c->w_error && !failure) {
+            failure = "write"; saved = c->w_errno; ok = false;
+        }
+        c->w_fd = -1;
+        pthread_mutex_unlock(&c->w_lock);
     }
 
-    pthread_mutex_lock(&c->w_lock);
-    while (c->w_count || c->w_busy)
-        pthread_cond_wait(&c->w_cond, &c->w_lock);
-    if (c->w_error) ok = false;
-    c->w_fd = -1;
-    pthread_mutex_unlock(&c->w_lock);
-
+    if (!ok && !failure) failure = "USB read";
+    if (ok && c->written != total) { failure = "short write"; ok = false; }
     if (fd >= 0) {
-        if (ok && fsync(fd) != 0) ok = false;
-        if (close(fd) != 0) ok = false;
+        if (ok && fsync(fd) != 0) { failure = "sync"; saved = errno; ok = false; }
+        if (close(fd) != 0 && ok) { failure = "close"; saved = errno; ok = false; }
     }
-    if (ok && rename(temporary, entry->path) != 0) ok = false;
-    if (!ok && fd >= 0) unlink(temporary);
+    if (ok && rename(temporary, entry->path) != 0) { failure = "rename"; saved = errno; ok = false; }
+    if (!ok) {
+        snprintf(c->error, sizeof c->error, "%s errno=%d written=%u rx=%u total=%u meta=%u",
+                 failure, saved, (unsigned)c->written, (unsigned)(total-left), (unsigned)total, (unsigned)c->size);
+        if (fd >= 0) unlink(temporary);
+    }
     if (c->progress) c->progress(c->context, entry ? entry->path : "", total - left, total, true, ok, true);
     if (!ok && entry) forget_tree(c, entry->path);
-    return ok ? 0x2001 : 0x2007;
+    return ok ? 0x2001 : saved == ENOSPC ? 0x200c : 0x2007;
 }
 
 static uint16_t move_object(MtpCore *c, uint32_t id, struct object *entry, uint32_t parent, const char *name)
@@ -608,7 +770,9 @@ static uint16_t move_object(MtpCore *c, uint32_t id, struct object *entry, uint3
         return 0x2002;
     }
     char *old = entry->path;
+    unindex_object(c, id);
     entry->path = next;
+    index_object(c, id);
     entry->parent = parent;
     for (size_t i = 0; i < c->used; ++i) {
         struct object *child = &c->objects[i];
@@ -616,8 +780,10 @@ static uint16_t move_object(MtpCore *c, uint32_t id, struct object *entry, uint3
         size_t total = strlen(target) + strlen(child->path + len) + 1;
         char *updated = malloc(total);
         if (updated) snprintf(updated, total, "%s%s", target, child->path + len);
+        unindex_object(c, (uint32_t)i + 1);
         free(child->path);
         child->path = updated;
+        if (updated) index_object(c, (uint32_t)i + 1);
     }
     free(old);
     return 0x2001;
@@ -636,7 +802,10 @@ static uint16_t handle(MtpCore *c, uint32_t *args, uint32_t *response, size_t *c
     if (!c->session) return 0x2003;
     struct object *entry = object(c, args[0]);
     struct stat st;
-    bool present = entry && exists(entry->path, &st);
+    // Storage IDs and property codes can numerically coincide with handles.
+    bool needs_object = c->operation == 0x1008 || c->operation == 0x1009 || c->operation == 0x100b ||
+                        c->operation == 0x1019 || (c->operation >= 0x9803 && c->operation <= 0x9805);
+    bool present = needs_object && entry && exists(entry->path, &st);
     uint16_t prop = (uint16_t)args[1];
     switch (c->operation) {
     case 0x1003: reset(c); return 0x2001;
@@ -672,8 +841,7 @@ static uint16_t handle(MtpCore *c, uint32_t *args, uint32_t *response, size_t *c
     case 0x1009: return present && !entry->directory ? download(c, entry->path, (uint64_t)st.st_size) : 0x2009;
     case 0x100b: {
         if (!present) return 0x2009;
-        int rc = entry->directory ? rmdir(entry->path) : unlink(entry->path);
-        if (rc != 0) return 0x200f;
+        if (!delete_object(c, entry->path, S_ISDIR(st.st_mode))) return 0x200f;
         forget_tree(c, entry->path);
         return 0x2001;
     }
@@ -705,10 +873,13 @@ static uint16_t handle(MtpCore *c, uint32_t *args, uint32_t *response, size_t *c
         break;
     case 0x9804: {
         uint32_t length;
-        char name[256];
+        char name[PATH_LIMIT];
         if (!receive_data(c, &length)) return 0x2002;
         if (!present) return 0x2009;
-        if (prop != 0xdc07 && prop != 0xdc44) return 0xa801;
+        // Windows WPD can set Name to a display label without the extension.
+        // Only ObjectFileName changes the actual name on disk.
+        if (prop == 0xdc44) return 0x2001;
+        if (prop != 0xdc07) return 0xa801;
         if (!decode_name(c->data, length, name)) return 0x201d;
         return move_object(c, args[0], entry, entry->parent, name);
     }
@@ -732,8 +903,15 @@ static uint16_t handle(MtpCore *c, uint32_t *args, uint32_t *response, size_t *c
 
 MtpCore *mtp_core_new(const char *root, MtpRead read, MtpWrite write, MtpProgress progress, void *context)
 {
-    MtpCore *c = calloc(1, sizeof *c);
+#ifdef __SWITCH__
+    MtpCore *c = memalign(_Alignof(MtpCore), sizeof *c);
     if (!c) return NULL;
+#else
+    void *memory = NULL;
+    if (posix_memalign(&memory, _Alignof(MtpCore), sizeof(MtpCore)) != 0) return NULL;
+    MtpCore *c = memory;
+#endif
+    memset(c, 0, sizeof *c);
     c->root = strdup(root);
     if (!c->root) {
         free(c);
@@ -758,8 +936,11 @@ MtpCore *mtp_core_new(const char *root, MtpRead read, MtpWrite write, MtpProgres
     return c;
 }
 
+const char *mtp_core_error(const MtpCore *c) { return c->error; }
+
 bool mtp_core_step(MtpCore *c)
 {
+    c->error[0] = 0;
     unsigned char bytes[20];
     if (!receive(c, bytes, 12)) return false;
     uint32_t length = get32(bytes);
@@ -771,6 +952,8 @@ bool mtp_core_step(MtpCore *c)
     for (size_t i = 0; i < (length - 12) / 4; ++i) args[i] = get32(bytes + i * 4);
     size_t count = 0;
     uint16_t code = handle(c, args, result, &count);
+    if (c->operation == 0x100c && code != 0x2001)
+        snprintf(c->error, sizeof c->error, "metadata MTP=0x%04x", (unsigned)code);
     return !c->failed && reply(c, code, result, count);
 }
 

@@ -1,0 +1,88 @@
+--- a/src/config.h
++++ b/src/config.h
+@@ -123,6 +123,7 @@
+         bool active = false;
+         std::string gameId;
+         std::string savePath;
++        std::string fallbackFont;
+         std::string returnTo;
+         std::string logPath;
+         std::string cpuProfile = "system_default";
+--- a/src/config.cpp
++++ b/src/config.cpp
+@@ -261,6 +261,7 @@
+             }
+             if (mo["assets"].is_object()) {
+                 auto &ao = mo["assets"].as_object();
++                GUARD(nxrpg.fallbackFont = ao["fallbackFontPath"].as_string();)
+                 if (ao["rtpPath"].is_string() && !ao["rtpPath"].as_string().empty()) {
+                     opts["RTP"] = json::array({ao["rtpPath"]});
+                 }
+--- a/src/display/font.cpp
++++ b/src/display/font.cpp
+@@ -127,6 +127,7 @@
+     /* Internal default font family that is used anytime an
+      * empty/invalid family is requested */
+     std::string defaultFamily;
++    std::string fallbackFont;
+ 
+ 	float fontScale;
+ 	bool fontKerning;
+@@ -152,6 +153,7 @@
+ 		p->subs.insert(from, to);
+ 	}
+ 	
++	p->fallbackFont = conf.nxrpg.fallbackFont;
+ 	p->fontScale = conf.fontScale;
+ 	if (p->fontScale < 0.1f)
+ 	{
+@@ -567,8 +569,10 @@
+ 
+ 	if (family.empty())
+ 	{
+-		/* Built-in font */
+-		ops = openBundledFont();
++		/* Preserve registered game fonts. Try the configured SD fallback
++		 * only when the requested family is absent. */
++		ops = p->fallbackFont.empty() ? nullptr : SDL_RWFromFile(p->fallbackFont.c_str(), "rb");
++		if (!ops) ops = openBundledFont();
+ 	}
+ 	else
+ 	{
+@@ -588,6 +592,10 @@
+ 
+ 	/* Try to compute the size the same way Windows does. */
+ 	font = TTF_OpenFontRW(ops, 1, 0);
++	if (!font && family.empty() && !p->fallbackFont.empty()) {
++		p->fallbackFont.clear();
++		font = TTF_OpenFontRW(openBundledFont(), 1, 0);
++	}
+ 
+ 	if (font)
+ 	{
+--- a/binding/binding-mri.cpp
++++ b/binding/binding-mri.cpp
+@@ -959,8 +959,22 @@
+ 
+ static void runRMXPScripts(BacktraceData &btData) {
+     const Config &conf = shState->rtData().config;
+-    const std::string &scriptPack = conf.game.scripts;
++    std::string scriptPack = conf.game.scripts;
+ #ifdef __SWITCH__
++    // Probe the mounted game, including encrypted archives, after path cache setup.
++    // Preserve a usable custom Scripts= entry and never rewrite the game's INI.
++    auto &vfs = shState->fileSystem();
++    if (conf.nxrpg.active && !scriptPack.empty()) {
++        scriptPack = std::string(vfs.desensitize(scriptPack.c_str()));
++    }
++    if (conf.nxrpg.active && (scriptPack.empty() || !vfs.exists(scriptPack.c_str()))) {
++        const char *standard = conf.rgssVersion == 3 ? "Data/Scripts.rvdata2" :
++                               conf.rgssVersion == 2 ? "Data/Scripts.rvdata" : "Data/Scripts.rxdata";
++        if (vfs.exists(vfs.desensitize(standard))) {
++            scriptPack = vfs.desensitize(standard);
++            nxrpg_boot2("[boot] using standard script path: %s", standard);
++        }
++    }
+     nxrpg_boot2("[boot] runRMXPScripts: scriptPack=%s", scriptPack.c_str());
+ #endif
+     

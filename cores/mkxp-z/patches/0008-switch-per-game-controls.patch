@@ -1,0 +1,244 @@
+--- a/src/config.cpp
++++ b/src/config.cpp
+@@ -283,6 +283,10 @@
+             if (mo["input"].is_object()) {
+                 auto &io = mo["input"].as_object();
+                 GUARD(nxrpg.swapConfirmCancel = io["swapConfirmCancel"].as_boolean();)
++                GUARD(nxrpg.menuButton = io["menu"].as_string();)
++                GUARD(nxrpg.pageUpButton = io["pageUp"].as_string();)
++                GUARD(nxrpg.pageDownButton = io["pageDown"].as_string();)
++                GUARD(nxrpg.auxiliaryButton = io["auxiliary"].as_string();)
+                 if (io["exitCombo"].is_array()) {
+                     nxrpg.exitCombo.clear();
+                     fillStringVec(io["exitCombo"], nxrpg.exitCombo);
+--- a/src/config.h
++++ b/src/config.h
+@@ -127,6 +127,10 @@
+         std::string logPath;
+         std::string cpuProfile = "system_default";
+         bool swapConfirmCancel = false;
++        std::string menuButton = "X";
++        std::string pageUpButton = "L";
++        std::string pageDownButton = "R";
++        std::string auxiliaryButton = "Y";
+         bool enableSoftwareKeyboard = true;
+         std::vector<std::string> exitCombo = {"L", "R", "PLUS"};
+     } nxrpg;
+--- a/src/eventthread.cpp
++++ b/src/eventthread.cpp
+@@ -21,6 +21,10 @@
+ 
+ #include "eventthread.h"
+ 
++#ifdef __SWITCH__
++#include "input/nxrpg_controls.h"
++#endif
++
+ #include <SDL_events.h>
+ #include <SDL_messagebox.h>
+ #include <SDL_timer.h>
+@@ -185,6 +189,31 @@
+     bool windowFocused = true;
+     
+     bool terminate = false;
++#ifdef __SWITCH__
++    std::vector<SourceDesc> exitSources;
++    if (rtData.config.nxrpg.active) {
++        for (const auto &name : rtData.config.nxrpg.exitCombo) {
++            const auto source = NxRpgControls::button(name);
++            if (source.type == Invalid) {
++                exitSources.clear();
++                break;
++            }
++            if (std::find(exitSources.begin(), exitSources.end(), source) == exitSources.end())
++                exitSources.push_back(source);
++        }
++        if (exitSources.size() < 2)
++            exitSources = {NxRpgControls::button("L"), NxRpgControls::button("R"), NxRpgControls::button("PLUS")};
++    }
++    const auto checkExitCombo = [&]() {
++        if (!exitSources.empty() && std::all_of(exitSources.begin(), exitSources.end(), [&](const SourceDesc &source) {
++                if (source.type == CAxis) return controllerState.axes[source.d.ca.axis] > JAXIS_THRESHOLD;
++                return controllerState.buttons[source.d.cb];
++            })) {
++            rtData.rqTerm.set();
++            terminate = true;
++        }
++    };
++#endif
+     
+     SDL_GameControllerAddMappingsFromRW(
+         SDL_RWFromConstMem(mkxp_assets_gamecontrollerdb_txt, mkxp_assets_gamecontrollerdb_txt_len),
+@@ -429,37 +458,7 @@
+             case SDL_CONTROLLERBUTTONDOWN:
+                 controllerState.buttons[event.cbutton.button] = true;
+ #ifdef __SWITCH__
+-                if (rtData.config.nxrpg.active) {
+-                    auto mapBtn = [](const std::string &name) -> int {
+-                        if (name == "A") return SDL_CONTROLLER_BUTTON_B;
+-                        if (name == "B") return SDL_CONTROLLER_BUTTON_A;
+-                        if (name == "X") return SDL_CONTROLLER_BUTTON_Y;
+-                        if (name == "Y") return SDL_CONTROLLER_BUTTON_X;
+-                        if (name == "L") return SDL_CONTROLLER_BUTTON_LEFTSHOULDER;
+-                        if (name == "R") return SDL_CONTROLLER_BUTTON_RIGHTSHOULDER;
+-                        if (name == "PLUS") return SDL_CONTROLLER_BUTTON_START;
+-                        if (name == "MINUS") return SDL_CONTROLLER_BUTTON_BACK;
+-                        if (name == "LSTICK") return SDL_CONTROLLER_BUTTON_LEFTSTICK;
+-                        if (name == "RSTICK") return SDL_CONTROLLER_BUTTON_RIGHTSTICK;
+-                        return -1;
+-                    };
+-                    const auto &combo = rtData.config.nxrpg.exitCombo;
+-                    bool allPressed = combo.size() >= 2 &&
+-                        std::any_of(combo.begin() + 1, combo.end(), [&](const std::string &name) {
+-                            return name != combo.front();
+-                        });
+-                    for (const auto &bname : rtData.config.nxrpg.exitCombo) {
+-                        int idx = mapBtn(bname);
+-                        if (idx < 0 || !controllerState.buttons[idx]) {
+-                            allPressed = false;
+-                            break;
+-                        }
+-                    }
+-                    if (allPressed) {
+-                        rtData.rqTerm.set();
+-                        terminate = true;
+-                    }
+-                }
++                checkExitCombo();
+ #endif
+                 break;
+                 
+@@ -469,6 +468,11 @@
+                 
+             case SDL_CONTROLLERAXISMOTION:
+                 controllerState.axes[event.caxis.axis] = event.caxis.value;
++#ifdef __SWITCH__
++                if (event.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT ||
++                    event.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT)
++                    checkExitCombo();
++#endif
+                 break;
+                 
+             case SDL_CONTROLLERDEVICEADDED:
+--- a/src/input/keybindings.cpp
++++ b/src/input/keybindings.cpp
+@@ -20,6 +20,12 @@
+ */
+ 
+ #include "keybindings.h"
++
++#ifdef __SWITCH__
++#include "nxrpg_controls.h"
++#include <algorithm>
++#include <array>
++#endif
+ 
+ #include "config.h"
+ #include "util.h"
+@@ -135,6 +141,40 @@
+ 	d.push_back(desc);
+ }
+ 
++#ifdef __SWITCH__
++static void applyNxRpgBindings(BDescVec &bindings, const Config &conf)
++{
++	if (!conf.nxrpg.active) return;
++	auto make = [](const std::string &name, const char *fallback, Input::ButtonCode target) {
++		auto src = NxRpgControls::button(name);
++		if (src.type == Invalid) src = NxRpgControls::button(fallback);
++		return BindingDesc{src, target};
++	};
++	const auto &pad = conf.nxrpg;
++	const std::array<BindingDesc, 6> active = {{
++		make(pad.swapConfirmCancel ? "B" : "A", "A", Input::C),
++		make(pad.swapConfirmCancel ? "A" : "B", "B", Input::B),
++		make(pad.menuButton, "X", Input::B),
++		make(pad.pageUpButton, "L", Input::L),
++		make(pad.pageDownButton, "R", Input::R),
++		make(pad.auxiliaryButton, "Y", Input::A),
++	}};
++	// Launcher bindings take precedence over saved controller bindings for
++	// these actions. Keep keyboard, movement, and unrelated custom bindings.
++	bindings.erase(std::remove_if(bindings.begin(), bindings.end(), [&](const BindingDesc &old) {
++		if (old.src.type != CButton && old.src.type != CAxis) return false;
++		return std::any_of(active.begin(), active.end(), [&](const BindingDesc &now) {
++			return old.target == now.target || old.src == now.src;
++		});
++	}), bindings.end());
++	for (const auto &binding : active) {
++		if (std::none_of(bindings.begin(), bindings.end(), [&](const BindingDesc &existing) {
++			return existing.target == binding.target && existing.src == binding.src;
++		})) bindings.push_back(binding);
++	}
++}
++#endif
++
+ BDescVec genDefaultBindings(const Config &conf)
+ {
+ 	BDescVec d;
+@@ -170,6 +210,9 @@
+ 	addAxisBinding(d, SDL_CONTROLLER_AXIS_LEFTY, Negative, Input::Up   );
+ 	addAxisBinding(d, SDL_CONTROLLER_AXIS_LEFTY, Positive, Input::Down );
+ 
++#ifdef __SWITCH__
++	applyNxRpgBindings(d, conf);
++#endif
+ 	return d;
+ }
+ 
+@@ -319,8 +362,12 @@
+ {
+ 	BDescVec d;
+ 
+-	if (readBindings(d, conf.customDataPath, conf.rgssVersion))
++	if (readBindings(d, conf.customDataPath, conf.rgssVersion)) {
++#ifdef __SWITCH__
++		applyNxRpgBindings(d, conf);
++#endif
+ 		return d;
++	}
+ 
+ 	return genDefaultBindings(conf);
+ }
+diff --git a/src/input/nxrpg_controls.h b/src/input/nxrpg_controls.h
+new file mode 100644
+--- /dev/null
++++ b/src/input/nxrpg_controls.h
+@@ -0,0 +1,37 @@
++#pragma once
++
++#include "keybindings.h"
++#include <string>
++
++namespace NxRpgControls {
++
++// SDL's standard gamepad layout labels physical Nintendo A/B and X/Y
++// the other way around. Trigger inputs are axes on Switch SDL2.
++inline SourceDesc button(const std::string &name) {
++    if (name == "ZL" || name == "ZR") {
++        SourceDesc src{};
++        src.type = CAxis;
++        src.d.ca.axis = name == "ZL" ? SDL_CONTROLLER_AXIS_TRIGGERLEFT : SDL_CONTROLLER_AXIS_TRIGGERRIGHT;
++        src.d.ca.dir = Positive;
++        return src;
++    }
++    SDL_GameControllerButton value = SDL_CONTROLLER_BUTTON_INVALID;
++    if (name == "A") value = SDL_CONTROLLER_BUTTON_B;
++    else if (name == "B") value = SDL_CONTROLLER_BUTTON_A;
++    else if (name == "X") value = SDL_CONTROLLER_BUTTON_Y;
++    else if (name == "Y") value = SDL_CONTROLLER_BUTTON_X;
++    else if (name == "L") value = SDL_CONTROLLER_BUTTON_LEFTSHOULDER;
++    else if (name == "R") value = SDL_CONTROLLER_BUTTON_RIGHTSHOULDER;
++    else if (name == "PLUS") value = SDL_CONTROLLER_BUTTON_START;
++    else if (name == "MINUS") value = SDL_CONTROLLER_BUTTON_BACK;
++    else if (name == "LSTICK") value = SDL_CONTROLLER_BUTTON_LEFTSTICK;
++    else if (name == "RSTICK") value = SDL_CONTROLLER_BUTTON_RIGHTSTICK;
++    SourceDesc src{};
++    if (value != SDL_CONTROLLER_BUTTON_INVALID) {
++        src.type = CButton;
++        src.d.cb = value;
++    }
++    return src;
++}
++
++} // namespace NxRpgControls

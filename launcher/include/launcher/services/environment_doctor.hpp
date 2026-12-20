@@ -41,10 +41,10 @@ class EnvironmentDoctor {
       MemoryExecutionMode memory_mode,
       const std::filesystem::path& sd_root);
 
-  /// Counts (without deleting) orphaned `*.tmp` files in config/cache/runtime/saves.
+  /// Counts (without deleting) orphaned `*.json.tmp` files in cache/runtime.
   static std::size_t count_orphaned_tmp_files(const std::filesystem::path& sd_root);
 
-  /// Removes orphaned `*.tmp` files left by crashed writes in config/cache/runtime/saves.
+  /// Removes orphaned `*.json.tmp` files left by crashed writes in cache/runtime.
   static std::size_t cleanup_orphaned_tmp_files(const std::filesystem::path& sd_root);
 
   /// Parses a core run log for `[nx.rpg][FATAL]` diagnostics and last N lines.

@@ -1,6 +1,8 @@
 #include "nxrpg/engine_detector.hpp"
 #include "nxrpg/encoding.hpp"
 #include "test_common.hpp"
+#include "nxrpg/paths.hpp"
+#include "nxrpg/json.hpp"
 
 #include <regex>
 
@@ -41,6 +43,43 @@ std::string make_minimal_ldb(bool is_2003, bool use_system_id_chunk = false) {
 int main() {
   nxrpg::test::TempDir root("engine_detector");
   const auto games_dir = root.path() / "games";
+
+  {
+    test::TempDir multilingual("unicode_engines");
+    const std::string label = "冒険 한글 Café Русский 𠮷🌙";
+    const auto utf16 = [](std::u16string_view text, bool le) {
+      std::string bytes = le ? "\xff\xfe" : "\xfe\xff";
+      for (char16_t c : text) {
+        bytes.push_back(static_cast<char>(le ? c : c >> 8));
+        bytes.push_back(static_cast<char>(le ? c >> 8 : c));
+      }
+      return bytes;
+    };
+    NXRPG_CHECK(!JsonValue::parse(std::string("\xff\xfe\x00\xd8", 4)));
+    for (auto kind : {EngineKind::Rm2k, EngineKind::Rm2k3, EngineKind::Rmxp, EngineKind::Rmvx,
+                      EngineKind::Rmvxa, EngineKind::Rmmv, EngineKind::Rmmz}) {
+      const auto leaf = label + std::to_string(static_cast<int>(kind));
+      const auto d = multilingual.path() / paths::from_utf8(leaf);
+      if (kind == EngineKind::Rm2k || kind == EngineKind::Rm2k3) {
+        test::write_bytes(d / "RPG_RT.ldb", make_minimal_ldb(kind == EngineKind::Rm2k3));
+        test::write_bytes(d / "RPG_RT.lmt", "\x0a" "LcfMapTree");
+        test::write_bytes(d / "RPG_RT.ini", "[RPG_RT]\nGameTitle=" + label + "\n");
+      } else if (kind == EngineKind::Rmmv || kind == EngineKind::Rmmz) {
+        test::write_bytes(d / "index.html", "html");
+        test::write_bytes(d / (kind == EngineKind::Rmmv ? "js/rpg_core.js" : "js/rmmz_core.js"), "js");
+        test::write_bytes(d / "data/System.json", utf16(uR"({"gameTitle":"冒険 한글 Café Русский 𠮷🌙"})", kind == EngineKind::Rmmv));
+      } else {
+        test::write_bytes(d / "Game.ini", utf16(u"[Game]\nTitle=冒険 한글 Café Русский 𠮷🌙\n", kind == EngineKind::Rmxp));
+        test::write_bytes(d / (kind == EngineKind::Rmxp ? "Data/Scripts.rxdata" :
+                              kind == EngineKind::Rmvx ? "Data/Scripts.rvdata" : "Data/Scripts.rvdata2"), "data");
+      }
+      const auto game = EngineDetector::inspect_directory(d);
+      NXRPG_CHECK(game && game->engine == kind && game->title == label);
+      NXRPG_CHECK(game && game->game_path == paths::utf8(d) && game->id == EngineDetector::compute_game_id(leaf));
+      NXRPG_CHECK(paths::write_file_atomic(d / paths::from_utf8("保存🌙.json"), "{}"));
+      NXRPG_CHECK(paths::resolve_case_insensitive(d, "保存🌙.JSON").has_value());
+    }
+  }
 
   // 1. 01_rmmz_basic
   {
@@ -184,8 +223,18 @@ int main() {
       NXRPG_CHECK(det->engine == EngineKind::Rm2k);
       NXRPG_CHECK(det->core == CoreKind::EasyRpg);
       NXRPG_CHECK(det->title == "RM2K Sample");
+      NXRPG_CHECK(det->detected_encoding == TextEncoding::Auto);
       NXRPG_CHECK(!det->needs_rtp);
     }
+  }
+
+  {
+    const auto d = games_dir / "07_rm2k_ldb";
+    nxrpg::test::write_bytes(d / "Battle2/test.png", "sprite");
+    const auto game = EngineDetector::inspect_directory(d);
+    NXRPG_CHECK(game && game->engine == EngineKind::Rm2k3 && game->detected_encoding == TextEncoding::Auto);
+    std::filesystem::remove(d / "Battle2/test.png");
+    std::filesystem::remove(d / "Battle2");
   }
 
   // 8. 1-level nested wrapper unwrap (games/WrappedGame/WrappedGame/RPG_RT.ldb)

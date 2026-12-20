@@ -3,7 +3,6 @@
   "uiLanguage": "zh-CN",
   "defaultEncoding": "auto",
   "fallbackFontPath": "sdmc:/switch/nx.rpg/fonts/NotoSansCJK-Regular.ttc",
-  "warnOnAppletMode": true,
   "performance": {
     "defaultCpuProfile": "system_default"
   },
@@ -17,6 +16,10 @@
     "profile": "default",
     "swapConfirmCancel": false,
     "enableTouch": true,
+    "menu": "X",
+    "pageUp": "L",
+    "pageDown": "R",
+    "auxiliary": "Y",
     "exitCombo": ["L", "R", "PLUS"]
   },
   "library": {

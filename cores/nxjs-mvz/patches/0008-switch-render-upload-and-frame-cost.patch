@@ -1,0 +1,106 @@
+--- a/source/webgl.cc
++++ b/source/webgl.cc
+@@ -402,6 +402,28 @@
+ 	                                      st->unpack_row_length);
+ 	if (needed == 0 || avail < needed)
+ 		return src; // caller validates; don't crash here
++	// A tightly packed Pixi RGBA upload needs only one pass. Retain up to
++	// 4 MiB of scratch on the render thread, never the source or GL texture.
++	if (st->unpack_premultiply && format == GL_RGBA && type == GL_UNSIGNED_BYTE &&
++	    bpp == 4 && stride == width * 4 && needed <= 4u * 1024u * 1024u) {
++		static std::vector<uint8_t> scratch;
++		if (scratch.size() < needed) {
++			std::vector<uint8_t> larger(needed);
++			scratch.swap(larger);
++		}
++		for (size_t y = 0; y < height; ++y) {
++			const auto *in = src + y * stride;
++			auto *out = scratch.data() + (st->unpack_flip_y ? height - 1 - y : y) * stride;
++			for (size_t x = 0; x < stride; x += 4) {
++				const uint32_t a = in[x + 3];
++				out[x] = (in[x] * a + 127) / 255;
++				out[x + 1] = (in[x + 1] * a + 127) / 255;
++				out[x + 2] = (in[x + 2] * a + 127) / 255;
++				out[x + 3] = a;
++			}
++		}
++		return scratch.data();
++	}
+ 	tmp.resize(stride * height);
+ 	for (size_t y = 0; y < height; y++) {
+ 		const uint8_t *in = src + y * stride;
+--- a/source/memory.cc
++++ b/source/memory.cc
+@@ -1,5 +1,6 @@
+ #include "types.h"
+ #include <malloc.h>
++#include <chrono>
+ 
+ using namespace v8;
+ 
+@@ -11,6 +12,19 @@
+ extern "C" char *fake_heap_end;
+ 
+ namespace {
++using Clock = std::chrono::steady_clock;
++Clock::time_point gc_start;
++size_t gc_count = 0, gc_total_us = 0, gc_max_us = 0;
++void gc_begin(Isolate *, GCType, GCCallbackFlags) {
++	gc_start = Clock::now();
++}
++void gc_end(Isolate *, GCType, GCCallbackFlags) {
++	const size_t us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - gc_start).count();
++	++gc_count;
++	gc_total_us += us;
++	if (us > gc_max_us) gc_max_us = us;
++}
++
+ 
+ // Re-expressed via V8's HeapStatistics (replaces QuickJS JS_ComputeMemoryUsage).
+ void nx_memory_usage(const FunctionCallbackInfo<Value> &info) {
+@@ -25,6 +39,9 @@
+ 		         Number::New(iso, static_cast<double>(v)))
+ 		    .Check();
+ 	};
++	set("gcCount", gc_count);
++	set("gcTotalUs", gc_total_us);
++	set("gcMaxUs", gc_max_us);
+ 	set("totalHeapSize", stats.total_heap_size());
+ 	set("totalHeapSizeExecutable", stats.total_heap_size_executable());
+ 	set("totalPhysicalSize", stats.total_physical_size());
+@@ -54,5 +71,7 @@
+ } // namespace
+ 
+ void nx_init_memory(Isolate *iso, Local<Object> init_obj) {
++	iso->AddGCPrologueCallback(gc_begin);
++	iso->AddGCEpilogueCallback(gc_end);
+ 	NX_SET_FUNC(init_obj, "memoryUsage", nx_memory_usage);
+ }
+--- a/packages/runtime/src/raf.ts
++++ b/packages/runtime/src/raf.ts
+@@ -6,14 +6,21 @@
+ 	(time: DOMHighResTimeStamp): void;
+ }
+ 
+-const cbs: { id: number; fn: FrameRequestCallback }[] = [];
++let cbs: { id: number; fn: FrameRequestCallback }[] = [];
++let spare: typeof cbs = [];
+ let rafIndex = 0;
+ 
+ export function callRafCallbacks() {
+ 	const now = performance.now();
+-	const c = cbs.slice();
+-	cbs.length = 0;
+-	for (const cb of c) cb.fn(now);
++	// Swap queues so requests made during a frame run on the next one.
++	const current = cbs;
++	cbs = spare;
++	spare = current;
++	try {
++		for (let i = 0; i < current.length; i++) current[i].fn(now);
++	} finally {
++		current.length = 0;
++	}
+ }
+ 
+ /**

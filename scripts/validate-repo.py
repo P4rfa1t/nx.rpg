@@ -56,6 +56,8 @@ def validate_against_schema(instance: object, schema: dict, root_schema: dict, p
         min_items = schema.get("minItems")
         if min_items is not None and len(instance) < min_items:
             fail(f"{path}: array length {len(instance)} < minItems {min_items}")
+        if schema.get("uniqueItems") and any(item in instance[:idx] for idx, item in enumerate(instance)):
+            fail(f"{path}: array items must be unique")
         if "items" in schema:
             for idx, item in enumerate(instance):
                 validate_against_schema(item, schema["items"], root_schema, f"{path}[{idx}]")
@@ -91,6 +93,7 @@ def main() -> None:
         "common/schemas/*.json",
         "third_party/upstreams.lock.json",
         "launcher/npdm.json",
+        "launcher/src/forwarder/loader/npdm.json",
         "launcher/resources/i18n/*.json",
         "cores/nxjs-mvz/package.json",
         "cores/nxjs-mvz/tsconfig.json",

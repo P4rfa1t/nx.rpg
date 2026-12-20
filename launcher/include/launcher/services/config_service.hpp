@@ -2,9 +2,10 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
-#include <vector>
 
+#include "nxrpg/controller_bindings.hpp"
 #include "nxrpg/types.hpp"
 
 namespace nxrpg::launcher {
@@ -15,7 +16,7 @@ struct GlobalConfig {
   std::string ui_language = "zh-CN";
   TextEncoding default_encoding = TextEncoding::Auto;
   std::string fallback_font_path = "sdmc:/switch/nx.rpg/fonts/NotoSansCJK-Regular.ttc";
-  bool warn_on_applet_mode = true;
+  std::optional<bool> legacy_warn_on_applet_mode;  // Preserved on save, never used as a setting.
 
   struct {
     CpuProfile default_cpu_profile = CpuProfile::SystemDefault;
@@ -28,11 +29,10 @@ struct GlobalConfig {
     bool show_fps = false;
   } video;
 
-  struct {
+  struct : ControllerBindings {
     std::string profile = "default";
     bool swap_confirm_cancel = false;
     bool enable_touch = true;
-    std::vector<std::string> exit_combo = {"L", "R", "PLUS"};
   } input;
 
   struct {
@@ -62,6 +62,7 @@ struct PerGameConfig {
   std::optional<std::string> input_profile;
   std::optional<bool> swap_confirm_cancel;
   std::optional<bool> enable_touch;
+  ControllerOverrides controller;
 
   // Core-specific options
   std::string easyrpg_soundfont_path;
@@ -82,9 +83,14 @@ struct PerGameConfig {
 class ConfigService {
  public:
   [[nodiscard]] static GlobalConfig load_global(const std::filesystem::path& sd_root);
+  // Missing files use defaults. Existing files must be readable JSON objects to edit.
+  [[nodiscard]] static std::optional<GlobalConfig> try_load_global(const std::filesystem::path& sd_root);
   [[nodiscard]] static bool save_global(const std::filesystem::path& sd_root, const GlobalConfig& cfg);
 
   [[nodiscard]] static PerGameConfig load_per_game(
+      const std::filesystem::path& sd_root,
+      std::string_view game_id);
+  [[nodiscard]] static std::optional<PerGameConfig> try_load_per_game(
       const std::filesystem::path& sd_root,
       std::string_view game_id);
   [[nodiscard]] static bool save_per_game(

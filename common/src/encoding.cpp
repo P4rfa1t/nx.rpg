@@ -5,6 +5,7 @@
 #include <cstdint>
 
 #include "encoding_tables.hpp"
+#include "unicode_lookup.hpp"
 
 namespace nxrpg::encoding {
 
@@ -233,6 +234,71 @@ bool is_valid_utf8(std::string_view bytes) noexcept {
     i += len;
   }
   return true;
+}
+
+std::string filename_key(std::string_view name) {
+  if (!is_valid_utf8(name)) return std::string(name);
+  auto find = [](const auto& table, char32_t cp) {
+    const auto it = std::lower_bound(std::begin(table), std::end(table), cp,
+        [](const auto& row, char32_t value) { return row.cp < value; });
+    return it != std::end(table) && it->cp == cp ? it : nullptr;
+  };
+  auto order = [&](char32_t cp) -> unsigned {
+    const auto* entry = cp < 0x300 ? nullptr : find(lookup::classes, cp);
+    return entry ? entry->order : 0;
+  };
+  std::u32string folded;
+  auto add = [&](char32_t cp) {
+    const auto rank = order(cp);
+    auto pos = folded.end();
+    if (rank) while (pos != folded.begin() && order(*(pos - 1)) > rank) --pos;
+    folded.insert(pos, cp);
+  };
+  for (std::size_t i = 0; i < name.size();) {
+    char32_t cp = static_cast<unsigned char>(name[i++]);
+    if (cp < 128) {
+      add(cp >= 'A' && cp <= 'Z' ? cp + 32 : cp);
+      continue;
+    }
+    unsigned extra = cp < 0xe0 ? 1 : cp < 0xf0 ? 2 : 3;
+    cp &= 0x7f >> (extra + 1);
+    while (extra--) cp = (cp << 6) | (name[i++] & 63);
+    if (cp >= 0xac00 && cp <= 0xd7a3) {
+      const auto syllable = cp - 0xac00;
+      add(0x1100 + syllable / 588);
+      add(0x1161 + (syllable % 588) / 28);
+      if (syllable % 28) add(0x11a7 + syllable % 28);
+    } else if (const auto* mapping = find(lookup::mappings, cp)) {
+      for (unsigned j = 0; j < mapping->count; ++j) add(lookup::units[mapping->offset + j]);
+    } else add(cp);
+  }
+  std::string key;
+  for (const auto cp : folded) append_utf8(key, cp);
+  return key;
+}
+
+std::string decode_bom_text(std::string_view bytes) {
+  const bool little = bytes.starts_with("\xff\xfe");
+  if (!little && !bytes.starts_with("\xfe\xff")) return std::string(strip_utf8_bom(bytes));
+  const auto unit = [&](std::size_t i) -> std::uint32_t {
+    const auto a = static_cast<unsigned char>(bytes[i]);
+    const auto b = static_cast<unsigned char>(bytes[i + 1]);
+    return little ? a | (b << 8) : (a << 8) | b;
+  };
+  std::string out;
+  for (std::size_t i = 2; i < bytes.size(); i += 2) {
+    if (i + 1 == bytes.size()) return {};
+    auto cp = unit(i);
+    if (cp >= 0xd800 && cp <= 0xdbff) {
+      if (i + 3 >= bytes.size()) return {};
+      const auto low = unit(i + 2);
+      if (low < 0xdc00 || low > 0xdfff) return {};
+      cp = 0x10000 + ((cp - 0xd800) << 10) + low - 0xdc00;
+      i += 2;
+    } else if (cp >= 0xdc00 && cp <= 0xdfff) return {};
+    append_utf8(out, cp);
+  }
+  return out;
 }
 
 TextEncoding detect_encoding(std::string_view bytes, TextEncoding hint) noexcept {

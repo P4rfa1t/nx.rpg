@@ -1,0 +1,274 @@
+--- a/src/display/bitmap.cpp
++++ b/src/display/bitmap.cpp
+@@ -3141,6 +3141,70 @@
+     }
+ }
+ 
++namespace {
++struct GlyphSpan {
++    TTF_Font *face;
++    std::string text;
++    int width = 0;
++};
++
++// One layout for SDL_ttf sizing, clipping, fill and outline. Keep contiguous
++// primary text intact (including kerning) instead of drawing character by character.
++struct TextLayout {
++    std::vector<GlyphSpan> spans;
++    int width = 0, height = 0, ascent = 0;
++    TextLayout(TTF_Font *font, const char *text) {
++        const auto *at = reinterpret_cast<const unsigned char *>(text);
++        while (*at) {
++            auto *start = at;
++            uint32_t cp = *at++;
++            if (cp >= 0xc0) {
++                int rest = cp < 0xe0 ? 1 : cp < 0xf0 ? 2 : 3;
++                cp &= 0x7f >> (rest + 1);
++                while (rest-- && (*at & 0xc0) == 0x80) cp = (cp << 6) | (*at++ & 63);
++            }
++            auto *face = shState->fontState().resolveGlyph(font, cp);
++            if (spans.empty() || spans.back().face != face) spans.push_back({face, "", 0});
++            spans.back().text.append(reinterpret_cast<const char *>(start), at - start);
++        }
++        int descent = 0;
++        for (auto &span : spans) {
++            int h = 0;
++            TTF_SizeUTF8(span.face, span.text.c_str(), &span.width, &h);
++            const int top = TTF_FontAscent(span.face);
++            ascent = std::max(ascent, top);
++            descent = std::max(descent, h - top);
++            width += span.width;
++        }
++        height = ascent + descent;
++    }
++    SDL_Surface *render(SDL_Color color, bool solid) const {
++        auto draw = [&](const GlyphSpan &span) {
++            return solid ? TTF_RenderUTF8_Solid(span.face, span.text.c_str(), color)
++                         : TTF_RenderUTF8_Blended(span.face, span.text.c_str(), color);
++        };
++        if (spans.size() == 1) return draw(spans.front());
++        SDL_Surface *dst = SDL_CreateRGBSurfaceWithFormat(0, width, height, 32, SDL_PIXELFORMAT_ABGR8888);
++        if (!dst) return nullptr;
++        SDL_FillRect(dst, nullptr, 0);
++        int x = 0;
++        for (auto &span : spans) {
++            auto *src = draw(span);
++            SDL_Rect rect{x, ascent - TTF_FontAscent(span.face), 0, 0};
++            if (src) SDL_SetSurfaceBlendMode(src, SDL_BLENDMODE_NONE);
++            if (!src || SDL_BlitSurface(src, nullptr, dst, &rect) < 0) {
++                SDL_FreeSurface(src);
++                SDL_FreeSurface(dst);
++                return nullptr;
++            }
++            SDL_FreeSurface(src);
++            x += span.width;
++        }
++        return dst;
++    }
++};
++} // namespace
++
+ void Bitmap::drawText(const IntRect &rect, const char *str, int align)
+ {
+     guardDisposed();
+@@ -3273,39 +3337,34 @@
+     // Trim the text to only fill double the rect width
+     int charLimit = 0;
+     float squeezeLimit = 0.5f;
+-    if (TTF_MeasureUTF8(sdlFont, str, std::min(width() - rect.x, rect.w) / squeezeLimit, nullptr, &charLimit) == 0)
+-    {
+-        if (charLimit != fixed.size())
+-        {
+-            /* TTF_MeasureUTF8 returns the charLimit in codepoints, not bytes,
+-             * so we have to calculate where that limit is ourselves.
+-             * Grabbing a few codepoints past the limit in case the next
+-             * character is a multi codepoint character.*/
+-            charLimit += 4;
+-            for(std::string::iterator it=fixed.begin(); it!=fixed.end() && *it != '\0'; ++it)
+-            {
+-                /* The first byte of a multibyte character starts with the first
+-                 * two bits set to 11, with subsequent bytes starting with 10.
+-                 * Single byte characters start with 0.*/
+-                if ((*it & 0xC0) != 0x80)
+-                {
+-                    if (charLimit-- == 0)
+-                    {
+-                        *it = '\0';
+-                        break;
+-                    }
++    const int limit = std::min(width() - rect.x, rect.w) / squeezeLimit;
++    if (limit <= 0) return;
++    TextLayout layout(sdlFont, str);
++    if (layout.width > limit) {
++        std::string clipped;
++        int remaining = limit;
++        for (auto &span : layout.spans) {
++            if (span.width <= remaining) {
++                clipped += span.text;
++                remaining -= span.width;
++                continue;
++            }
++            if (TTF_MeasureUTF8(span.face, span.text.c_str(), remaining, nullptr, &charLimit) == 0) {
++                charLimit += 4;
++                for (unsigned char ch : span.text) {
++                    if ((ch & 0xc0) != 0x80 && charLimit-- == 0) break;
++                    clipped += static_cast<char>(ch);
+                 }
+             }
+-        }
+-    }
+-    
+-    SDL_Surface *txtSurf;
+-    
+-    if (p->font->isSolid())
+-        txtSurf = TTF_RenderUTF8_Solid(sdlFont, str, c);
+-    else
+-        txtSurf = TTF_RenderUTF8_Blended(sdlFont, str, c);
+-    
++            break;
++        }
++        if (clipped.empty()) return;
++        fixed = std::move(clipped);
++        str = fixed.c_str();
++        layout = TextLayout(sdlFont, str);
++    }
++    SDL_Surface *txtSurf = layout.render(c, p->font->isSolid());
++
+     if (!txtSurf)
+         throw Exception(Exception::SDLError, "Error creating text: %s",
+                         SDL_GetError());
+@@ -3365,11 +3424,7 @@
+             SDL_FreeSurface(txtSurf);
+             throw e;
+         }
+-        if (p->font->isSolid())
+-            outline = TTF_RenderUTF8_Solid(sdlOutline, str, co);
+-        else
+-            outline = TTF_RenderUTF8_Blended(sdlOutline, str, co);
+-        
++        outline = TextLayout(sdlOutline, str).render(co, p->font->isSolid());
+         if (!outline) {
+             SDL_FreeSurface(txtSurf);
+             throw Exception(Exception::SDLError, "Error creating text outline: %s",
+@@ -3477,7 +3532,9 @@
+     std::string fixed = fixupString(str) + " ";
+     
+     int w, h;
+-    TTF_SizeUTF8(sdlFont, fixed.c_str(), &w, &h);
++    TextLayout layout(sdlFont, fixed.c_str());
++    w = layout.width;
++    h = layout.height;
+     
+     int ws;
+     TTF_SizeUTF8(sdlFont, " ", &ws, 0);
+@@ -3490,7 +3547,7 @@
+     /* For cursive characters, returning the advance
+      * as width yields better results */
+     if (p->font->getItalic() && *endPtr == '\0')
+-        TTF_GlyphMetrics(sdlFont, ucs2, 0, 0, 0, 0, &w);
++        TTF_GlyphMetrics(layout.spans.front().face, ucs2, 0, 0, 0, 0, &w);
+ 
+     if (shState->config().fontHeightReporting == 0) {
+         if(!w) {
+--- a/src/display/font.cpp
++++ b/src/display/font.cpp
+@@ -20,6 +20,10 @@
+ */
+ 
+ #include "font.h"
++#include "glyph_support.hpp"
++#include "glyph_ttf.hpp"
++#include <map>
++#include <tuple>
+ 
+ #include "sharedstate.h"
+ #include "filesystem.h"
+@@ -128,6 +132,9 @@
+      * empty/invalid family is requested */
+     std::string defaultFamily;
+     std::string fallbackFont;
++    std::map<std::tuple<int,int,int>, TTF_Font *> fallbackPool;
++    int generation = 0;
++    std::string logPath;
+ 
+ 	float fontScale;
+ 	bool fontKerning;
+@@ -154,6 +161,8 @@
+ 	}
+ 	
+ 	p->fallbackFont = conf.nxrpg.fallbackFont;
++    p->generation = conf.rgssVersion;
++    p->logPath = conf.nxrpg.logPath;
+ 	p->fontScale = conf.fontScale;
+ 	if (p->fontScale < 0.1f)
+ 	{
+@@ -165,6 +174,7 @@
+ 
+ SharedFontState::~SharedFontState()
+ {
++    for (auto &entry : p->fallbackPool) if (entry.second) TTF_CloseFont(entry.second);
+ 	BoostHash<FontPPEMKey, std::array<TTF_Font*, 2>>::const_iterator iter;
+ 	for (iter = p->ppem_to_font.cbegin(); iter != p->ppem_to_font.cend(); ++iter)
+ 	{
+@@ -684,6 +694,51 @@
+ 	return TTF_OpenFontRW(ops, 1, size);
+ }
+ 
++TTF_Font *SharedFontState::resolveGlyph(TTF_Font *primary, uint32_t cp) {
++    auto usable = [cp](TTF_Font *font) {
++        if (!TTF_GlyphIsProvided32(font, cp)) return false;
++        if (!nxglyph::symbol(cp)) return true;
++        int x0, x1, y0, y1;
++        return TTF_GlyphMetrics32(font, cp, &x0, &x1, &y0, &y1, nullptr) == 0 && x0 < x1 && y0 < y1;
++    };
++    if (cp < 32 || usable(primary)) return primary;
++    const int outline = TTF_GetFontOutline(primary);
++    const int size = std::max(1, TTF_FontHeight(primary) - 2 * outline);
++    // Cache separately for fill and outline; never change the primary face.
++    for (int kind = 0; kind < 3; ++kind) {
++        if (kind == 0 && p->fallbackFont.empty()) continue;
++        auto entry = p->fallbackPool.emplace(std::make_tuple(kind, size, outline), nullptr);
++        TTF_Font *&face = entry.first->second;
++        if (entry.second) {
++            if (kind == 0) face = TTF_OpenFont(p->fallbackFont.c_str(), size);
++            if (kind == 1) face = openBundled(size);
++            if (kind == 2) {
++                auto *rw = SDL_RWFromConstMem(nxglyph::ttf, sizeof(nxglyph::ttf));
++                if (rw) face = TTF_OpenFontRW(rw, 1, size);
++            }
++            if (face) {
++                const int height = TTF_FontHeight(face);
++                if (height > size) TTF_SetFontSize(face, std::max(1, size * size / height));
++                TTF_SetFontOutline(face, outline);
++                TTF_SetFontKerning(face, 0);
++            }
++        }
++        if (face && usable(face)) {
++            TTF_SetFontStyle(face, TTF_GetFontStyle(primary));
++            return face;
++        }
++    }
++    static nxglyph::MissLog misses;
++    if (misses.first(cp)) {
++        const auto *family = TTF_FontFaceFamilyName(primary);
++        std::string tried = family ? family : "RGSS primary";
++        if (!p->fallbackFont.empty()) tried += "," + p->fallbackFont;
++        nxglyph::MissLog::write(cp, p->generation == 3 ? "rmvxa" : p->generation == 2 ? "rmvx" : "rmxp",
++                               tried + ",bundled CJK,nx.rpg Symbols", p->logPath.c_str());
++    }
++    return primary;
++}
++
+ void SharedFontState::setDefaultFontFamily(const std::string &family) {
+     p->defaultFamily = family;
+ }
+--- a/src/display/font.h
++++ b/src/display/font.h
+@@ -51,6 +51,7 @@
+ 	                   int size, float hiresMult, int outline_size = 0);
+ 
+ 	bool fontPresent(std::string family) const;
++    MKXPZ_TTF_FONT *resolveGlyph(MKXPZ_TTF_FONT *primary, uint32_t cp);
+ 
+ 	static MKXPZ_TTF_FONT *openBundled(int size);
+     void setDefaultFontFamily(const std::string &family);

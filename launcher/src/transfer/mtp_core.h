@@ -14,6 +14,8 @@ typedef void (*MtpProgress)(void *context, const char *path,
 
 MtpCore *mtp_core_new(const char *root, MtpRead read, MtpWrite write,
                       MtpProgress progress, void *context);
+/* Failure of the most recent step, valid until the next command. */
+const char *mtp_core_error(const MtpCore *core);
 bool mtp_core_step(MtpCore *core);
 void mtp_core_free(MtpCore *core);
 

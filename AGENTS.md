@@ -6,9 +6,9 @@ Repository guidance for AI coding agents and human contributors working on **nx.
 
 ## 1. Project Overview & Current Phase
 
-- **Current Phase**: `Phase 0 Complete` (architecture specs, 5 JSON Schemas, upstream SHA lockfile, C++20/Borealis/TS/Ruby skeletons, and contract validator). Ready to begin `Phase 1` implementation.
+- **Current Status**: `v0.2.0` release baseline. See `docs/HANDOFF_LVGL_HOME.md` for the current launcher implementation and device verification checklist.
 - **Target Platform**: Nintendo Switch (`Horizon OS` / `libnx` / `devkitA64`, `aarch64-none-elf`).
-- **Unified Frontend (`nx.rpg.nro`)**: **C++20 + Borealis** (`launcher/`), TitleID `016e787270670000`, backed by incremental `cache/library.json` metadata caching.
+- **Unified Frontend (`nx.rpg.nro`)**: **C++20 + LVGL 9.6.0** with a libnx framebuffer (`launcher/`), TitleID `016e787270670000`. Requires full-memory mode on Switch; the optional HOME shortcut has its own TitleID `056e787270670000`. The library uses incremental metadata caching in `cache/library.json`. `NXRPG_DESKTOP_PREVIEW` enables the Borealis desktop target.
 - **Three Pinned Upstream Cores** (locked in `third_party/upstreams.lock.json`, checkouts gitignored):
   1. **EasyRPG Player** (`EasyRPG/Player` @ `a99ca834...`, C++ / CMake `switch-release` / EGL+`glad` + `libnx` `audout` / GPL-3.0) → RM 2000 (`rm2k`) & RM 2003 (`rm2k3`) → `cores/easyrpg.nro`
   2. **nx.js** (`TooTallNate/nx.js` @ `462203af...`, `switch-v8 >= 15.0.243-9` + Skia GPU + GLES3 WebGL2 + FFmpeg `audren` + WASM / MIT) → RM MV (`rmmv`) & RM MZ (`rmmz`) → `cores/nxjs-mvz.nro`
@@ -18,7 +18,7 @@ Read the engineering specs before implementing features:
 - `docs/ARCHITECTURE.md` — Multi-NRO chainloading, Applet vs Application V8/WASM memory regimes, `clkrst` CPU profiles, SD layout
 - `docs/ENGINE_DETECTION.md` — 7-engine detection precedence, `www/` unwrapping, renamed `execName` stem inference, encoding & RTP detection
 - `docs/LAUNCH_PROTOCOL.md` — 3-layer Config Merger, per-core `argv` rules, `launch.json` contract & return flow
-- `docs/INPUT_AND_UI_SPEC.md` — 7-engine button matrix, two-finger touch cancel, `swkbd` software keyboard, Borealis UI flows
+- `docs/INPUT_AND_UI_SPEC.md` — 7-engine button matrix, two-finger touch cancel, `swkbd` software keyboard, and LVGL launcher flows
 - `docs/FILESYSTEM_AND_SAVES.md` — FAT32 vs exFAT atomic writes, case-insensitive VFS, 7-engine decryption, Copy-on-Write save isolation
 - `docs/BUILD_AND_CI.md` — Docker `devkitpro/devkita64` matrix, NRO/NACP/256×256 baseline JPEG icon rules, GPL source bundling
 - `docs/ROADMAP.md` & `docs/cores/{easyrpg,nxjs-mvz,mkxp-z}-plan.md`
@@ -53,7 +53,7 @@ Read the engineering specs before implementing features:
 ```text
 nx.rpg/
 ├── common/                  # CMakeLists.txt, schemas/*.schema.json, include/nxrpg/*.hpp
-├── launcher/                # C++20 + Borealis frontend (CMakeLists.txt, npdm.json, include/, resources/)
+├── launcher/                # C++20 + LVGL Switch frontend and shared services
 ├── cores/
 │   ├── easyrpg/             # cmake/ flags & patches/SERIES
 │   ├── nxjs-mvz/            # package.json (--fat), tsconfig.json, shim/src/**, patches/SERIES

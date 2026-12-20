@@ -39,8 +39,12 @@ BootContext LauncherApp::parse_boot_context(int argc, const char* const* argv) {
     std::string_view arg(argv[i]);
     if (arg == "--from-core") {
       ctx.returned_from_core = true;
+    } else if (arg == "--core-load-failed") {
+      ctx.failed_core_load = true;
+#if !defined(__SWITCH__) && !defined(NINTENDO_SWITCH)
     } else if (arg == "--simulate-applet") {
       ctx.memory_mode = MemoryExecutionMode::AppletRestrictedRam;
+#endif
     } else if (arg == "--sd-root" && i + 1 < argc && argv[i + 1]) {
       ctx.sd_root = argv[++i];
     } else if (arg.rfind("--sd-root=", 0) == 0 && arg.size() > 10) {
@@ -53,7 +57,9 @@ BootContext LauncherApp::parse_boot_context(int argc, const char* const* argv) {
 
 bool LauncherApp::finalize_active_session(
     const std::filesystem::path& sd_root,
-    std::uint64_t now_epoch) {
+    std::uint64_t now_epoch,
+    std::string* returned_game_id) {
+  if (returned_game_id) returned_game_id->clear();
   namespace fs = std::filesystem;
   std::error_code ec;
   const fs::path session_file = sd_root / "runtime/active_session.json";
@@ -71,7 +77,10 @@ bool LauncherApp::finalize_active_session(
   if (!parsed || !parsed->is_object()) return false;
   const auto* gid = parsed->find("gameId") ? parsed->find("gameId")->as_string() : nullptr;
   auto started = parsed->find("startedAt") ? parsed->find("startedAt")->as_int64() : std::nullopt;
-  if (!gid || gid->empty() || !started || *started <= 0) return false;
+  if (!gid || gid->empty() || gid->find_first_of("/\\:") != std::string::npos ||
+      gid->find('\0') != std::string::npos || *gid == "." || *gid == "..") return false;
+  if (returned_game_id) *returned_game_id = *gid;
+  if (!started || *started <= 0) return false;
 
   if (now_epoch == 0) {
     auto secs = std::chrono::duration_cast<std::chrono::seconds>(

@@ -1,0 +1,110 @@
+diff --git a/src/platform/switch/ui.cpp b/src/platform/switch/ui.cpp
+--- a/src/platform/switch/ui.cpp
++++ b/src/platform/switch/ui.cpp
+@@ -17,6 +17,7 @@
+ 
+ // Headers
+ #include "ui.h"
++#include "nxrpg_touch.h"
+ #include "color.h"
+ #include "graphics.h"
+ #include "keys.h"
+@@ -405,7 +406,10 @@
+ 		return false;
+ 	}
+ 
+-	// skip, when out of focus
++	// A suspended app must not retain a pressed touch button.
++	keys[Input::Keys::MOUSE_LEFT] = false;
++	keys[Input::Keys::MOUSE_RIGHT] = false;
++	mouse_focus = false;
+ 	if(appletGetFocusState() != AppletFocusState_InFocus) {
+ 		return true;
+ 	}
+@@ -462,22 +466,31 @@
+ 	analog_input.trigger_left = (unmapped & HidNpadButton_ZL) ? Input::AnalogInput::kMaxValue : 0.f;
+ 	analog_input.trigger_right = (unmapped & HidNpadButton_ZR) ? Input::AnalogInput::kMaxValue : 0.f;
+ 
+-	// do not handle touch when not displaying buttons or no touch happened
+-	if (!nxrpg_bridge::enable_touch || is_docked || vcfg.touch_ui.IsLocked() || !vcfg.touch_ui.Get() || !hidGetTouchScreenStates(&touch, 1))
++	if (!nxrpg_bridge::enable_touch || is_docked || !hidGetTouchScreenStates(&touch, 1))
+ 		return true;
+ 
++	const bool overlay = !vcfg.touch_ui.IsLocked() && vcfg.touch_ui.Get();
++	int game_touches = 0;
+ 	for (int32_t i = 0; i < touch.count; ++i) {
+-		if (touch.touches[i].x < 160) {
+-			// shouldn't happen
+-			if (touch.touches[i].y < 720) {
+-				keys[touch_left[touch.touches[i].y / (720 / 8)]] = true;
+-			}
+-		} else if (touch.touches[i].x >= 1280 - 160) {
+-			if (touch.touches[i].y < 720) {
+-				keys[touch_right[touch.touches[i].y / (720 / 8)]] = true;
++		const auto& finger = touch.touches[i];
++		if (overlay && finger.y < 720 && finger.x < 160) {
++			keys[touch_left[finger.y / 90]] = true;
++		} else if (overlay && finger.y < 720 && finger.x >= 1120 && finger.x < 1280) {
++			keys[touch_right[finger.y / 90]] = true;
++		} else {
++			int x, y;
++			if (nxrpg_touch::Map(finger.x, finger.y, vcfg.stretch.Get(),
++				main_surface->GetWidth(), main_surface->GetHeight(), x, y)) {
++				if (game_touches++ == 0) {
++					mouse_pos.x = x;
++					mouse_pos.y = y;
++				}
+ 			}
+ 		}
+ 	}
++	mouse_focus = game_touches > 0;
++	keys[Input::Keys::MOUSE_LEFT] = game_touches == 1;
++	keys[Input::Keys::MOUSE_RIGHT] = game_touches >= 2;
+ 
+ 	return true;
+ }
+diff --git a/src/platform/switch/input_buttons.cpp b/src/platform/switch/input_buttons.cpp
+--- a/src/platform/switch/input_buttons.cpp
++++ b/src/platform/switch/input_buttons.cpp
+@@ -42,6 +42,8 @@
+ 		{FAST_FORWARD_A, Keys::JOY_RTRIGGER_FULL},
+ 		{DEBUG_MENU, Keys::JOY_LTRIGGER_FULL},
+ #endif
++		{MOUSE_LEFT, Keys::MOUSE_LEFT},
++		{MOUSE_RIGHT, Keys::MOUSE_RIGHT},
+ 		// Touchscreen
+ 		{N0, Keys::N0},
+ 		{N1, Keys::N1},
+diff --git a/src/platform/switch/nxrpg_touch.h b/src/platform/switch/nxrpg_touch.h
+new file mode 100644
+--- /dev/null
++++ b/src/platform/switch/nxrpg_touch.h
+@@ -0,0 +1,17 @@
++#ifndef NXRPG_SWITCH_TOUCH_H
++#define NXRPG_SWITCH_TOUCH_H
++
++namespace nxrpg_touch {
++// Switch touch coordinates are in the 1280x720 framebuffer. The 4:3
++// game image occupies the middle 960 pixels unless stretch is enabled.
++inline bool Map(int x, int y, bool stretch, int width, int height, int& out_x, int& out_y) {
++    const int left = stretch ? 0 : 160;
++    const int display_width = stretch ? 1280 : 960;
++    if (x < left || x >= left + display_width || y < 0 || y >= 720 || width <= 0 || height <= 0)
++        return false;
++    out_x = (x - left) * width / display_width;
++    out_y = y * height / 720;
++    return true;
++}
++}
++#endif
+diff --git a/src/system.h b/src/system.h
+--- a/src/system.h
++++ b/src/system.h
+@@ -75,6 +75,7 @@
+ #  define SUPPORT_JOYSTICK_AXIS
+ #  define SUPPORT_FILE_BROWSER
+ #elif defined(__SWITCH__)
++#  define SUPPORT_MOUSE
+ #  define SUPPORT_JOYSTICK
+ #  define SUPPORT_JOYSTICK_AXIS
+ #  define USE_CUSTOM_FILEBUF 16 * 1024

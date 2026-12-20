@@ -26,6 +26,8 @@ export interface CaseInsensitiveVfs {
 export class CaseInsensitiveVfsImpl implements CaseInsensitiveVfs {
   private contentRoot = '';
   private index = new Map<string, string>();
+  // Keep real spellings for exact hits. Never guess between equivalent names.
+  private aliases = new Map<string, string | null>();
   private readonly fs: RuntimeFs;
   private readonly decryptor: RpgmAssetDecryptor;
 
@@ -36,24 +38,49 @@ export class CaseInsensitiveVfsImpl implements CaseInsensitiveVfs {
 
   async buildIndex(contentRoot: string): Promise<void> {
     this.contentRoot = contentRoot.replace(/\\/g, '/').replace(/\/+$/, '');
+    this.clearPrefetch();
     this.index.clear();
+    this.aliases.clear();
+    this.statFallbacks = 0;
     this.walk(this.contentRoot, '');
   }
 
+  statFallbacks = 0;
+
   private walk(absDir: string, relPrefix: string): void {
-    const entries = this.fs.readDirSync(absDir);
+    const entries = this.fs.readDirEntriesSync?.(absDir) ?? this.fs.readDirSync(absDir);
     if (!entries) return;
-    for (const name of entries) {
+    for (const entry of entries) {
+      const name = typeof entry === 'string' ? entry : entry.name;
       if (!name || name === '.' || name === '..') continue;
       const absChild = joinPosix(absDir, name);
       const relChild = relPrefix ? `${relPrefix}/${name}` : name;
-      const st = this.fs.statSync(absChild);
-      if (st && isDirectoryMode(st.mode)) {
+      // Old runtimes return bare names. Some devices also return DT_UNKNOWN.
+      let directory: boolean;
+      if (typeof entry === 'string' || (!entry.isFile && !entry.isDirectory)) {
+        this.statFallbacks++;
+        const st = this.fs.statSync(absChild);
+        directory = !!st && isDirectoryMode(st.mode);
+      } else {
+        directory = entry.isDirectory;
+      }
+      if (directory) {
         this.walk(absChild, relChild);
       } else {
-        this.index.set(relChild.toLowerCase(), absChild);
+        this.index.set(relChild, absChild);
+        const alias = relChild.normalize('NFC').toLowerCase();
+        const previous = this.aliases.get(alias);
+        this.aliases.set(alias, previous === undefined || previous === absChild ? absChild : null);
       }
     }
+  }
+
+  fontPaths(): string[] {
+    return [...this.index.entries()].filter(([key]) => /^fonts\/[^/]+\.(ttf|ttc|otf)$/i.test(key))
+      .sort(([a], [b]) => {
+        const left = a.toLowerCase(), right = b.toLowerCase();
+        return left < right ? -1 : left > right ? 1 : a < b ? -1 : a > b ? 1 : 0;
+      }).map(([, path]) => path);
   }
 
   size(): number {
@@ -61,21 +88,15 @@ export class CaseInsensitiveVfsImpl implements CaseInsensitiveVfs {
   }
 
   normalizeRelativePath(relativeOrUrlPath: string): string {
-    let raw = relativeOrUrlPath.trim();
+    return this.relativePath(relativeOrUrlPath).normalize('NFC').toLowerCase();
+  }
+
+  private relativePath(relativeOrUrlPath: string): string {
+    let raw = relativeOrUrlPath;
     const qIdx = raw.indexOf('?');
     if (qIdx >= 0) raw = raw.slice(0, qIdx);
     const hIdx = raw.indexOf('#');
     if (hIdx >= 0) raw = raw.slice(0, hIdx);
-
-    try {
-      if (raw.includes('%')) {
-        raw = decodeURIComponent(raw);
-      }
-    } catch {
-      // Keep original string if malformed percent-encoding
-    }
-
-    raw = raw.replace(/\\/g, '/');
 
     if (raw.startsWith('http://') || raw.startsWith('https://')) {
       try {
@@ -87,6 +108,16 @@ export class CaseInsensitiveVfsImpl implements CaseInsensitiveVfs {
     } else if (raw.startsWith('file://')) {
       raw = raw.slice('file://'.length);
     }
+
+    try {
+      if (raw.includes('%')) {
+        raw = decodeURIComponent(raw);
+      }
+    } catch {
+      // Keep original string if malformed percent-encoding
+    }
+
+    raw = raw.replace(/\\/g, '/');
 
     if (this.contentRoot && raw.toLowerCase().startsWith(this.contentRoot.toLowerCase() + '/')) {
       raw = raw.slice(this.contentRoot.length + 1);
@@ -105,29 +136,99 @@ export class CaseInsensitiveVfsImpl implements CaseInsensitiveVfs {
       }
       segments.push(seg);
     }
-    return segments.join('/').toLowerCase();
+    return segments.join('/');
   }
 
   resolveAssetPath(relativeOrUrlPath: string): string | null {
-    const relLower = this.normalizeRelativePath(relativeOrUrlPath);
+    const relative = this.relativePath(relativeOrUrlPath);
+    const exact = this.index.get(relative);
+    if (exact) return exact;
+    const relLower = relative.normalize('NFC').toLowerCase();
     if (!relLower) return null;
 
-    const direct = this.index.get(relLower);
+    const direct = this.aliases.get(relLower);
     if (direct) return direct;
 
     // Fallback to encrypted MV/MZ variants if plain `.png`/`.ogg`/`.m4a` was requested
     for (const encCandidate of encryptedCandidatesForPlainPath(relLower)) {
-      const hit = this.index.get(encCandidate);
+      const hit = this.aliases.get(encCandidate);
       if (hit) return hit;
     }
 
     return null;
   }
 
-  readAssetBytes(relativeOrUrlPath: string): { bytes: Uint8Array; mime: string; actualPath: string } | null {
+  onRead?: (ms: number, async: boolean) => void;
+  private warm?: { path: string; read: Promise<ArrayBuffer | Uint8Array | null>; expires: number };
+  prefetches = 0;
+  prefetchHits = 0;
+  prefetchPaused = false;
+  clearPrefetch() { this.warm = undefined; }
+
+  // One short-lived read, not a decoded-image cache. Retain raw bytes so
+  // the eventual requester still chooses the correct encrypted/plain path.
+  prefetch(path: string) {
+    if (this.prefetchPaused || this.warm || this.activeReads || !this.fs.readFile) return;
+    const actual = this.resolveAssetPath(path);
+    if (!actual) return;
+    const size = this.fs.statSync(actual)?.size;
+    if (!size || size > 4 * 1024 * 1024) return;
+    const start = performance.now();
+    this.prefetches++;
+    const read = this.readRaw(actual).catch(() => null);
+    this.warm = { path: actual, read, expires: start + 5000 };
+    setTimeout(() => { if (this.warm?.expires === start + 5000) this.clearPrefetch(); }, 5000);
+  }
+  private activeReads = 0;
+  private readonly waiting: Array<() => void> = [];
+
+  get hasAsyncReads(): boolean { return typeof this.fs.readFile === 'function'; }
+
+  // Limit outstanding SD operations so image/audio decoders can also use libuv.
+  async readAssetAsync(path: string, cancelled?: () => boolean) {
+    if (!this.fs.readFile) return this.readAssetBytes(path);
+    const actual = this.resolveAssetPath(path);
+    if (!actual || cancelled?.()) return null;
+    if (this.warm?.path === actual) {
+      const entry = this.warm;
+      this.clearPrefetch();
+      const raw = await entry.read;
+      if (cancelled?.()) return null;
+      if (raw) {
+        this.prefetchHits++;
+        return this.prepareAsset(path, actual, raw);
+      }
+    }
+    const raw = await this.readRaw(actual, cancelled);
+    return cancelled?.() ? null : this.prepareAsset(path, actual, raw);
+  }
+
+  private async readRaw(actual: string, cancelled?: () => boolean) {
+    if (this.activeReads >= 2) await new Promise<void>(resolve => this.waiting.push(resolve));
+    else this.activeReads++;
+    try {
+      if (cancelled?.()) return null;
+      const start = performance.now();
+      const raw = await this.fs.readFile!(actual);
+      this.onRead?.(performance.now() - start, true);
+      return raw;
+    } finally {
+      const next = this.waiting.shift();
+      if (next) next();
+      else this.activeReads--;
+    }
+  }
+
+  readAssetBytes(relativeOrUrlPath: string) {
     const actualPath = this.resolveAssetPath(relativeOrUrlPath);
     if (!actualPath) return null;
+    const start = performance.now();
     const raw = this.fs.readFileSync(actualPath);
+    this.onRead?.(performance.now() - start, false);
+    return this.prepareAsset(relativeOrUrlPath, actualPath, raw);
+  }
+
+  private prepareAsset(relativeOrUrlPath: string, actualPath: string, raw: ArrayBuffer | Uint8Array | null) {
     if (!raw) return null;
     let bytes: Uint8Array = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
     // Only pre-decrypt when a caller asked for a plain asset path (.png/.ogg/.m4a)
@@ -142,6 +243,9 @@ export class CaseInsensitiveVfsImpl implements CaseInsensitiveVfs {
     }
     return {
       bytes,
+      // nx.js returns a fresh ArrayBuffer per read. Injected adapters may
+      // return shared views, which must never be handed out for mutation.
+      owned: raw instanceof ArrayBuffer && this.fs.freshReadBuffers === true && bytes.buffer === raw,
       mime: mimeTypeForAssetPath(actualPath),
       actualPath,
     };
@@ -161,7 +265,7 @@ export class CaseInsensitiveVfsImpl implements CaseInsensitiveVfs {
         urlStr.startsWith('data:') ||
         urlStr.startsWith('romfs:');
       if (!isPassThroughScheme) {
-        const asset = vfs.readAssetBytes(urlStr);
+        const asset = await vfs.readAssetAsync(urlStr);
         if (asset) {
           return new Response(asset.bytes as any, {
             status: 200,
@@ -175,7 +279,34 @@ export class CaseInsensitiveVfsImpl implements CaseInsensitiveVfs {
     };
 
     // Provide lightweight XMLHttpRequest shim for RPG Maker MV/MZ DataManager & WebAudio
+    // Some MV database plugins rely on request order during Scene_Boot.
+    // Keep both SD reads in flight, but dispatch boot callbacks in FIFO order.
+    let bootTail = Promise.resolve();
     class NxRpgXMLHttpRequest {
+      static readonly UNSENT = 0;
+      static readonly OPENED = 1;
+      static readonly HEADERS_RECEIVED = 2;
+      static readonly LOADING = 3;
+      static readonly DONE = 4;
+      readonly UNSENT = 0;
+      readonly OPENED = 1;
+      readonly HEADERS_RECEIVED = 2;
+      readonly LOADING = 3;
+      readonly DONE = 4;
+      responseURL = '';
+      private mime = '';
+      private size = 0;
+      getResponseHeader(name: string): string | null {
+        if (!this.mime) return null;
+        switch (name.toLowerCase()) {
+          case 'content-type': return this.mime;
+          case 'content-length': return String(this.size);
+          default: return null;
+        }
+      }
+      getAllResponseHeaders(): string {
+        return this.mime ? `content-length: ${this.size}\r\ncontent-type: ${this.mime}\r\n` : '';
+      }
       status = 0;
       statusText = '';
       readyState = 0;
@@ -183,10 +314,14 @@ export class CaseInsensitiveVfsImpl implements CaseInsensitiveVfs {
       response: any = null;
       responseText = '';
       mimeOverride = '';
-      onload: (() => void) | null = null;
-      onerror: ((err?: any) => void) | null = null;
-      onreadystatechange: (() => void) | null = null;
-      private method = 'GET';
+      onload: ((event: any) => void) | null = null;
+      onerror: ((event: any) => void) | null = null;
+      onabort: ((event: any) => void) | null = null;
+      onloadend: ((event: any) => void) | null = null;
+      onreadystatechange: ((event: any) => void) | null = null;
+      private asynchronous = true;
+      private generation = 0;
+      private sending = false;
       private url = '';
       private listeners = new Map<string, Array<(ev?: any) => void>>();
 
@@ -204,41 +339,79 @@ export class CaseInsensitiveVfsImpl implements CaseInsensitiveVfs {
         );
       }
       private emit(type: string): void {
-        if (type === 'load' && this.onload) this.onload();
-        if (type === 'error' && this.onerror) this.onerror();
-        if (type === 'readystatechange' && this.onreadystatechange) this.onreadystatechange();
-        for (const fn of this.listeners.get(type) ?? []) {
-          fn({ target: this });
-        }
+        const event = { type, target: this, currentTarget: this, lengthComputable: !!this.mime, loaded: this.size, total: this.size };
+        const handler = (this as any)[`on${type}`];
+        handler?.call(this, event);
+        for (const fn of [...(this.listeners.get(type) ?? [])]) fn.call(this, event);
       }
       overrideMimeType(mime: string): void {
         this.mimeOverride = mime;
       }
       setRequestHeader(): void {}
-      open(method: string, url: string): void {
-        this.method = method;
-        this.url = url;
+      private reset(): void {
+        this.generation++;
+        this.sending = false;
+        this.responseURL = this.mime = '';
+        this.size = this.status = 0;
+        this.statusText = this.responseText = this.mimeOverride = '';
+        this.response = null;
+      }
+      open(_method: string, url: string, async = true): void {
+        this.reset();
+        this.asynchronous = async;
+        this.url = String(url);
         this.readyState = 1;
+        this.emit('readystatechange');
+      }
+      abort(): void {
+        const wasSending = this.sending;
+        this.reset();
+        this.readyState = 0;
+        if (wasSending) {
+          this.emit('abort');
+          this.emit('loadend');
+        }
       }
       send(): void {
-        const run = () => {
-          const asset = vfs.readAssetBytes(this.url);
+        if (this.readyState !== 1 || this.sending) throw new Error('InvalidStateError');
+        this.sending = true;
+        const request = this.generation;
+        const complete = (type: string) => {
+          this.sending = false;
+          this.readyState = 4;
+          this.emit('readystatechange');
+          if (request === this.generation) this.emit(type);
+          if (request === this.generation) this.emit('loadend');
+        };
+        const receive = (asset: ReturnType<typeof vfs.readAssetBytes>) => {
+          if (request !== this.generation) return;
           if (!asset) {
             this.status = 404;
             this.statusText = 'Not Found';
-            this.readyState = 4;
-            this.emit('readystatechange');
-            this.emit('error');
+            complete('error');
             return;
           }
           this.status = 200;
           this.statusText = 'OK';
-          this.readyState = 4;
-          if (this.responseType === 'arraybuffer') {
-            this.response = asset.bytes.buffer.slice(
-              asset.bytes.byteOffset,
-              asset.bytes.byteOffset + asset.bytes.byteLength,
-            );
+          this.responseURL = this.url;
+          this.mime = asset.mime || 'application/octet-stream';
+          this.size = asset.bytes.byteLength;
+          if (this.asynchronous) {
+            this.readyState = 2;
+            this.emit('readystatechange');
+            if (request !== this.generation) return;
+            this.readyState = 3;
+            this.emit('readystatechange');
+            if (request !== this.generation) return;
+            this.emit('progress');
+            if (request !== this.generation) return;
+          }
+          if (this.responseType === 'blob') {
+            this.response = new Blob([asset.bytes as any], { type: this.mimeOverride || asset.mime });
+          } else if (this.responseType === 'arraybuffer') {
+            const { bytes, owned } = asset;
+            this.response = owned && !bytes.byteOffset && bytes.byteLength === bytes.buffer.byteLength
+              ? bytes.buffer : bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
           } else {
             const text = new TextDecoder().decode(asset.bytes);
             this.responseText = text;
@@ -252,10 +425,37 @@ export class CaseInsensitiveVfsImpl implements CaseInsensitiveVfs {
               this.response = text;
             }
           }
-          this.emit('readystatechange');
-          this.emit('load');
+          complete('load');
         };
-        queueMicrotask(run);
+        if (this.asynchronous) this.emit('loadstart');
+        if (request !== this.generation) return;
+        if (!this.asynchronous) {
+          receive(vfs.readAssetBytes(this.url));
+        } else if (vfs.hasAsyncReads) {
+          const stale = () => request !== this.generation;
+          const read = vfs.readAssetAsync(this.url, stale);
+          const failed = () => {
+            if (stale()) return;
+            this.status = 0;
+            this.statusText = 'Read failed';
+            complete('error');
+          };
+          if (typeof g.Scene_Boot === 'function' && g.SceneManager?._scene instanceof g.Scene_Boot) {
+            const previous = bootTail;
+            // Attach rejection handling immediately, even when waiting for another read.
+            const ready = read.then(asset => () => receive(asset), () => failed);
+            bootTail = previous.then(() => ready).then(deliver => {
+              try { deliver(); }
+              catch (error) { queueMicrotask(() => { throw error; }); }
+            });
+          } else {
+            void read.then(receive, failed);
+          }
+        } else {
+          queueMicrotask(() => {
+            if (request === this.generation) receive(vfs.readAssetBytes(this.url));
+          });
+        }
       }
     }
 

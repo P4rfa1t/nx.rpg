@@ -13,7 +13,7 @@ class I18nService {
   bool load_from_directory(const std::filesystem::path& i18n_dir, std::string_view language_code);
   bool load_from_json_string(std::string_view json_text);
 
-  /// Looks up a dotted key such as `"app.applet_warning"` or `"tabs.library"`.
+  /// Looks up a dotted key such as `"startup.full_memory"` or `"tabs.library"`.
   [[nodiscard]] std::string translate(std::string_view dotted_key, std::string_view fallback = "") const;
 
   [[nodiscard]] const std::string& active_language() const noexcept { return language_; }

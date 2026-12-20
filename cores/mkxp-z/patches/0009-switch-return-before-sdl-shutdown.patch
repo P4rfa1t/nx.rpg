@@ -1,0 +1,48 @@
+diff --git a/src/main.cpp b/src/main.cpp
+index 049d759..081e85b 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -52,6 +52,7 @@
+ 
+ #ifdef __SWITCH__
+ #include <switch.h>
++#include <cerrno>
+ #include <cstdlib>
+ #include <sys/resource.h>
+ #include <cstring>
+@@ -972,8 +973,16 @@ int main(int argc, char *argv[]) {
+         clkrstExit();
+       }
+     };
+-    if (conf.nxrpg.active && !conf.nxrpg.returnTo.empty() && envHasNextLoad() &&
+-        access(conf.nxrpg.returnTo.c_str(), F_OK) == 0) {
++    if (!conf.nxrpg.active) {
++      nxrpg_boot("[exit] launcher chainload skipped: no active manifest");
++    } else if (conf.nxrpg.returnTo.empty()) {
++      nxrpg_boot("[exit] launcher chainload skipped: no returnTo path");
++    } else if (!envHasNextLoad()) {
++      nxrpg_boot("[exit] launcher chainload skipped: loader has no next-load support");
++    } else if (access(conf.nxrpg.returnTo.c_str(), F_OK) != 0) {
++      nxrpg_boot("[exit] launcher chainload skipped: access(%s) failed (errno=%d)",
++                 conf.nxrpg.returnTo.c_str(), errno);
++    } else {
+       const std::string retArgv = conf.nxrpg.returnTo + " --from-core";
+       const Result rc = envSetNextLoad(conf.nxrpg.returnTo.c_str(), retArgv.c_str());
+       nxrpg_boot("[exit] launcher chainload result=0x%x", rc);
+@@ -1052,6 +1061,16 @@ int main(int argc, char *argv[]) {
+     alcCloseDevice(alcDev);
+ #ifdef __SWITCH__
+     nxrpg_boot("[exit] OpenAL device closed");
++    if (!envIsNso() && envGetExitFuncPtr()) {
++      // SDL window/subsystem teardown can stall on Switch. The loader can
++      // take over even when no explicit launcher return was scheduled.
++      restoreClock();
++      romfsExit();
++      fflush(stdout);
++      fflush(stderr);
++      nxrpg_boot("[exit] returning to NRO loader via _Exit before SDL shutdown");
++      std::_Exit(0);
++    }
+ #endif
+     SDL_DestroyWindow(win);
+ 

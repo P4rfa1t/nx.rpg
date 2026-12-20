@@ -128,7 +128,7 @@ std::optional<std::string> extract_mvz_encrypted_title(const fs::path& content_r
   std::vector<fs::path> encrypted;
   for (fs::directory_iterator it(*titles_dir, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
     if (!it->is_regular_file(ec)) continue;
-    std::string ext = to_lower_ascii(it->path().extension().string());
+    std::string ext = to_lower_ascii(nxrpg::paths::utf8(it->path().extension()));
     if (ext == ".rpgmvp" || ext == ".png_") {
       encrypted.push_back(it->path());
     }
@@ -173,7 +173,7 @@ std::optional<std::pair<std::string, std::string>> extract_rgss_title(
   if (archives.empty()) {
     for (fs::directory_iterator it(game_dir, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
       if (!it->is_regular_file(ec)) continue;
-      std::string ext = to_lower_ascii(it->path().extension().string());
+      std::string ext = to_lower_ascii(nxrpg::paths::utf8(it->path().extension()));
       if (ext == ".rgss3a" || ext == ".rgss2a" || ext == ".rgssad") {
         archives.push_back(it->path());
       }
@@ -221,7 +221,7 @@ std::optional<std::pair<std::string, std::string>> extract_rgss_title(
         ifs.read(data.data(), static_cast<std::streamsize>(data_size));
         if (static_cast<std::uint32_t>(ifs.gcount()) != data_size) break;
         decrypt_rgss_payload(data, magic);
-        std::string ext = image_ext_for_bytes(data, to_lower_ascii(fs::path(name).extension().string()));
+        std::string ext = image_ext_for_bytes(data, to_lower_ascii(nxrpg::paths::utf8(nxrpg::paths::from_utf8(name).extension())));
         return std::make_pair(std::move(data), std::move(ext));
       } else {
         ifs.seekg(static_cast<std::streamoff>(data_size), std::ios::cur);
@@ -272,7 +272,7 @@ std::optional<std::pair<std::string, std::string>> extract_rgss_title(
       ifs.read(data.data(), static_cast<std::streamsize>(e.size));
       if (static_cast<std::uint32_t>(ifs.gcount()) == e.size) {
         decrypt_rgss_payload(data, e.key);
-        std::string ext = image_ext_for_bytes(data, to_lower_ascii(fs::path(e.name).extension().string()));
+        std::string ext = image_ext_for_bytes(data, to_lower_ascii(nxrpg::paths::utf8(nxrpg::paths::from_utf8(e.name).extension())));
         return std::make_pair(std::move(data), std::move(ext));
       }
     }
@@ -299,9 +299,9 @@ fs::path CoverExtractor::extract_to_cache(
 
   // 1. Copy plain unencrypted cover if available
   if (!game.cover_source_path.empty()) {
-    fs::path src(game.cover_source_path);
+    fs::path src = nxrpg::paths::from_utf8(game.cover_source_path);
     if (auto bytes = read_file_str(src, 16u * 1024u * 1024u)) {
-      std::string ext = image_ext_for_bytes(*bytes, to_lower_ascii(src.extension().string()));
+      std::string ext = image_ext_for_bytes(*bytes, to_lower_ascii(nxrpg::paths::utf8(src.extension())));
       if (ext == ".jpeg") ext = ".jpg";
       if (ext.empty()) ext = ".png";
       fs::path dst = cover_cache_dir / (game.id + ext);
@@ -314,7 +314,7 @@ fs::path CoverExtractor::extract_to_cache(
   // 2. Decrypt MV/MZ encrypted title image (.rpgmvp / .png_)
   if ((game.engine == EngineKind::Rmmv || game.engine == EngineKind::Rmmz) &&
       !game.content_root.empty()) {
-    if (auto png_bytes = extract_mvz_encrypted_title(fs::path(game.content_root))) {
+    if (auto png_bytes = extract_mvz_encrypted_title(nxrpg::paths::from_utf8(game.content_root))) {
       std::string ext = image_ext_for_bytes(*png_bytes, ".png");
       fs::path dst = cover_cache_dir / (game.id + ext);
       if (paths::write_file_atomic(dst, *png_bytes)) {
@@ -325,7 +325,7 @@ fs::path CoverExtractor::extract_to_cache(
 
   // 3. Extract RGSS1/2/3 archive title image (.rgssad / .rgss2a / .rgss3a)
   if (rgss_version_for_engine(game.engine) > 0 && !game.game_path.empty()) {
-    if (auto extracted = extract_rgss_title(fs::path(game.game_path), game.exec_name)) {
+    if (auto extracted = extract_rgss_title(nxrpg::paths::from_utf8(game.game_path), game.exec_name)) {
       std::string ext = extracted->second;
       if (ext == ".jpeg") ext = ".jpg";
       fs::path dst = cover_cache_dir / (game.id + ext);

@@ -1,3 +1,5 @@
+#include <cstdlib>
+#include "nxrpg/encoding.hpp"
 #include "nxrpg/json.hpp"
 
 #include <charconv>
@@ -470,6 +472,12 @@ std::string JsonValue::dump(bool pretty) const {
 }
 
 std::optional<JsonValue> JsonValue::parse(std::string_view text) {
+  std::string decoded;
+  if (text.starts_with("\xff\xfe") || text.starts_with("\xfe\xff")) {
+    decoded = encoding::decode_bom_text(text);
+    text = decoded;
+  }
+  if (!encoding::is_valid_utf8(text)) return std::nullopt;
   Parser parser(text);
   return parser.parse_root();
 }

@@ -47,8 +47,8 @@ static struct {
 struct client {
     struct in_addr peer;
     int ctl, pasv;               /* control connection; passive listener, -1 without one */
-    char cwd[512];
-    char from[512];              /* RNFR's path, until RNTO */
+    char cwd[1024];
+    char from[1024];              /* RNFR's path, until RNTO */
     char in[1536];               /* control input not yet taken as a line */
     size_t len;
     char *buf;                   /* BLOCK bytes, for transfers and listings */
@@ -183,9 +183,14 @@ static bool resolve(const struct client *c, const char *arg, char *out, size_t n
     }
 }
 
-static void fs_path(const char *path, char *out, size_t n)
+static bool fs_path(const char *path, char *out, size_t n)
 {
-    snprintf(out, n, "%s%s", srv.root, !strcmp(path, "/") ? "" : path);
+    size_t base = strlen(srv.root), suffix = !strcmp(path, "/") ? 0 : strlen(path);
+    if (base >= n || suffix >= n - base) return false;
+    memcpy(out, srv.root, base);
+    memcpy(out + base, path, suffix);
+    out[base + suffix] = 0;
+    return true;
 }
 
 /* One line of a listing in out; its length, or -1 if it does not fit. */
@@ -276,14 +281,13 @@ static int open_data(struct client *c)
 
 static void list(struct client *c, const char *cmd, const char *arg)
 {
-    char path[512], fs[1024], p[1280], line[640];
+    char path[1024], fs[1024], p[2048], line[1152];
     while (*arg == '-') {            /* LIST -la: options, ignored */
         const char *sp = strchr(arg, ' ');
         arg = sp ? sp + 1 : "";
     }
     DIR *d = NULL;
-    if (resolve(c, arg, path, sizeof path)) {
-        fs_path(path, fs, sizeof fs);
+    if (resolve(c, arg, path, sizeof path) && fs_path(path, fs, sizeof fs)) {
         d = opendir(fs);
     }
     if (!d) {
@@ -422,7 +426,7 @@ static void stor(struct client *c, const char *path, const char *fs)
 static void session(int ctl, struct in_addr peer)
 {
     struct client c = { .peer = peer, .ctl = ctl, .pasv = -1, .buf = malloc(BLOCK) };
-    char line[1024], path[512], fs[1024];
+    char line[1152], path[1024], fs[1024];
     /* No account: any USER is accepted and PASS logs in at once, so a file
      * manager needs no setup. Whoever can reach the port can read and write
      * the shared folder, which is why the page asks for a trusted network. */
@@ -445,7 +449,10 @@ static void session(int ctl, struct in_addr peer)
                 path_cmd |= !strcmp(line, path_cmds[i]);
             bool named = in && (path_cmd || !strcmp(line, "CWD")) && resolve(&c, arg, path, sizeof path);
             if (!named) path[0] = '\0';
-            fs_path(path, fs, sizeof fs);
+            if (!fs_path(path, fs, sizeof fs)) {
+                reply(&c, "550 Path too long.");
+                continue;
+            }
             struct stat st;
 
             if (!strcmp(line, "USER")) {
@@ -523,8 +530,9 @@ static void session(int ctl, struct in_addr peer)
                 }
             } else {   /* RNTO */
                 char from[1024];
-                fs_path(c.from, from, sizeof from);
-                if (!c.from[0]) {
+                if (!fs_path(c.from, from, sizeof from)) {
+                    reply(&c, "550 Path too long.");
+                } else if (!c.from[0]) {
                     reply(&c, "503 Send RNFR first.");
                 } else if (lstat(fs, &st) == 0 || errno != ENOENT) {
                     reply(&c, "550 Destination exists or cannot be accessed.");
