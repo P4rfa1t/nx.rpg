@@ -4,15 +4,21 @@ Repository guidance for AI coding agents and human contributors working on **nx.
 
 ---
 
-## 1. Project Overview & Current Phase
+## 1. Project overview and entry points
 
-- **Current Status**: `v0.2.0` release baseline. See `docs/HANDOFF_LVGL_HOME.md` for the current launcher implementation and device verification checklist.
+- **Current Status**: `v0.2.0` release baseline. Start with [the maintainer handoff](docs/HANDOFF.md). The older LVGL handoff documents a historical test build, not the current release.
 - **Target Platform**: Nintendo Switch (`Horizon OS` / `libnx` / `devkitA64`, `aarch64-none-elf`).
-- **Unified Frontend (`nx.rpg.nro`)**: **C++20 + LVGL 9.6.0** with a libnx framebuffer (`launcher/`), TitleID `016e787270670000`. Requires full-memory mode on Switch; the optional HOME shortcut has its own TitleID `056e787270670000`. The library uses incremental metadata caching in `cache/library.json`. `NXRPG_DESKTOP_PREVIEW` enables the Borealis desktop target.
+- **Unified Frontend (`nx.rpg.nro`)**: **C++20 + LVGL 9.6.0** with a libnx framebuffer (`launcher/`), TitleID `016e787270670000`. The library and game cores require full-memory mode. Album mode offers only guidance, explicit shortcut creation and exit; the optional HOME shortcut has its own TitleID `056e787270670000`. The library uses incremental metadata caching in `cache/library.json`. `NXRPG_DESKTOP_PREVIEW` enables the legacy Borealis desktop target, not the production UI. Use `NXRPG_TEST_LVGL_HOME=ON` for the real LVGL views.
 - **Three Pinned Upstream Cores** (locked in `third_party/upstreams.lock.json`, checkouts gitignored):
   1. **EasyRPG Player** (`EasyRPG/Player` @ `a99ca834...`, C++ / CMake `switch-release` / EGL+`glad` + `libnx` `audout` / GPL-3.0) → RM 2000 (`rm2k`) & RM 2003 (`rm2k3`) → `cores/easyrpg.nro`
   2. **nx.js** (`TooTallNate/nx.js` @ `462203af...`, `switch-v8 >= 15.0.243-9` + Skia GPU + GLES3 WebGL2 + FFmpeg `audren` + WASM / MIT) → RM MV (`rmmv`) & RM MZ (`rmmz`) → `cores/nxjs-mvz.nro`
   3. **mkxp-z** (`mkxp-z/mkxp-z` @ `a8f9d9ee...`, Meson `>= 1.4.0` + static Ruby MRI 3.1 + SDL2 + Mesa GLES2 + OpenAL Soft + PhysFS / GPL-2.0) → RM XP (`rmxp`), VX (`rmvx`), VX Ace (`rmvxa`) → `cores/mkxp-z.nro`
+
+### Documentation and contribution policy
+
+- Keep `README.md` in English and `README.zh-CN.md` in Simplified Chinese. Link the two at the top. Update both when changing player-facing behavior. Keep `AGENTS.md`, `CLAUDE.md` and `docs/HANDOFF.md` in English only.
+- Keep commit messages and release notes free of individual game names. Do not publish local paths, personal identifiers, logs or user content. Use synthetic fixtures in tests.
+- Change the production UI under `launcher/src/views/lvgl_*.cpp`, `full_memory_guide.cpp` and `switch_frontend.cpp`. Keep both launcher locale files in sync. The library and game details are text-only. Preserve controller focus, touch targets, long titles and the default cancel action for destructive operations.
 
 Read the engineering specs before implementing features:
 - `docs/ARCHITECTURE.md` — Multi-NRO chainloading, Applet vs Application V8/WASM memory regimes, `clkrst` CPU profiles, SD layout
@@ -42,6 +48,8 @@ Read the engineering specs before implementing features:
    - Treat `sdmc:/switch/nx.rpg/games/<folder>/` as strictly **read-only** at runtime.
    - All JSON configs, caches, manifests, and redirected saves MUST use **atomic write-temp-fsync-rename** (`<file>.tmp` → `fsync` → `rename`) to prevent Horizon OS exFAT corruption.
    - Never commit commercial games, official RTP assets, or proprietary fonts.
+   - User-initiated installation and deletion are library operations, not runtime writes. Revalidate the selected folder, reject incomplete installs and concurrent transfers, and preserve `saves/` and `config/games/`. The display title must never replace the path-derived ID.
+   - Never deploy as a side effect of building. For a requested update, verify the device, ordinary SD storage and target file names. Update only the required programs, not the whole SD tree.
 
 4. **Schema-First Contracts**
    - Any change to config, cache, lockfile, or manifest fields MUST update `common/schemas/*.schema.json`, matching C++/TS headers (`common/include/nxrpg/`, `cores/nxjs-mvz/shim/src/types.ts`), and `docs/LAUNCH_PROTOCOL.md`, and pass `python3 scripts/validate-repo.py`.
@@ -68,19 +76,24 @@ nx.rpg/
 
 ---
 
-## 4. Common Commands & Validation
+## 4. Common commands and validation
 
 Run from repository root:
 
 ```bash
 # Run full repository validation (JSON Schemas, example configs, lockfile, SERIES, shell syntax)
 make validate
-# (or directly: python3 scripts/validate-repo.py && bash -n scripts/*.sh)
+# (or directly: python3 -I scripts/validate-repo.py && for f in scripts/*.sh; do bash -n "$f" || exit 1; done)
 
 # Check local devkitPro / devkitA64 / CMake / Meson / Node / pnpm toolchain
 bash scripts/check-env.sh
 
-# Checkout exact locked upstream commits from third_party/upstreams.lock.json
+# Build and run the host suite including controller/touch interaction tests
+cmake -S tests -B build/host-tests -DNXRPG_TEST_LVGL_HOME=ON
+cmake --build build/host-tests --parallel
+ctest --test-dir build/host-tests --output-on-failure
+
+# For core work only: use disposable checkouts at the pinned revisions
 bash scripts/bootstrap-cores.sh
 
 # Dry-run check patch queues against checked-out third_party/ repos
