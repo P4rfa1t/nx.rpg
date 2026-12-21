@@ -1,30 +1,8 @@
 name: Release Switch NROs
 
-# Full 4-target build producing one Switch install ZIP plus the GPL
-# corresponding-source archive, published as a GitHub Release.
-# Triggered by version tags (v*) or manually. Day-to-day per-target builds
-# live in build-launcher.yml / build-easyrpg.yml / build-nxjs-mvz.yml /
-# build-mkxp-z.yml with path filters so only touched cores rebuild.
+# Run manually on a version tag to publish, or on a branch for build artifacts only.
 
 on:
-  push:
-    tags: ['v*']
-    branches: [main]
-    paths:
-      - 'common/**'
-      - 'launcher/**'
-      - 'cores/**'
-      - 'scripts/**'
-      - 'assets/**'
-      - '.github/workflows/release.yml'
-  pull_request:
-    paths:
-      - 'common/**'
-      - 'launcher/**'
-      - 'cores/**'
-      - 'scripts/**'
-      - 'assets/**'
-      - '.github/workflows/release.yml'
   workflow_dispatch:
 
 permissions:
@@ -289,6 +267,14 @@ jobs:
           curl -fsSL https://github.com/ruby/ruby/archive/refs/tags/v3_1_3.tar.gz -o "$RUBY_TARBALL"
           bash scripts/package-release-sources.sh "$GITHUB_REF_NAME"
 
+      - name: Verify bilingual release notes for this tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          test "$(head -n 1 CHANGELOG.md)" = "# nx.rpg $GITHUB_REF_NAME"
+          grep -Fxq '## English' CHANGELOG.md
+          grep -Fxq '## 简体中文' CHANGELOG.md
+
       - name: Check whether the tag has a release
         id: release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -309,8 +295,5 @@ jobs:
             dist/nx.rpg-v*.zip
             dist/nx.rpg-v*-gpl-sources.tar.gz
           fail_on_unmatched_files: true
-          body: |
-            下载 `nx.rpg-${{ github.ref_name }}.zip`，将其中的 `switch` 文件夹解压到 SD 卡根目录。
-            启动器位于 `switch/nx.rpg/nx.rpg.nro`，三个核心已放在同目录下的 `cores/`。
-            建议按住 R，通过已安装游戏以全内存模式进入 hbmenu 后再打开 nx.rpg。
-          generate_release_notes: true
+          body_path: CHANGELOG.md
+          generate_release_notes: false

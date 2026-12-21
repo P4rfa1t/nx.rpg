@@ -1,24 +1,6 @@
 name: Build EasyRPG Core NRO
 
-# Builds ONLY cores/easyrpg.nro (RM2k / RM2k3) — triggers on easyrpg patch or
-# build-script changes only.
-
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'cores/easyrpg/**'
-      - 'scripts/bootstrap-cores.sh'
-      - 'scripts/apply-patches.sh'
-      - 'scripts/build-easyrpg-switch.sh'
-      - '.github/workflows/build-easyrpg.yml'
-  pull_request:
-    paths:
-      - 'cores/easyrpg/**'
-      - 'scripts/bootstrap-cores.sh'
-      - 'scripts/apply-patches.sh'
-      - 'scripts/build-easyrpg-switch.sh'
-      - '.github/workflows/build-easyrpg.yml'
   workflow_dispatch:
 
 permissions:

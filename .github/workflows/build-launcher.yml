@@ -1,24 +1,6 @@
 name: Build Launcher NRO
 
-# Builds only the Switch launcher (nx.rpg.nro) — triggers on launcher/ or
-# common/ changes so core-only edits skip this build entirely.
-
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'common/**'
-      - 'launcher/**'
-      - 'scripts/build-launcher-switch.sh'
-      - 'assets/**'
-      - '.github/workflows/build-launcher.yml'
-  pull_request:
-    paths:
-      - 'common/**'
-      - 'launcher/**'
-      - 'scripts/build-launcher-switch.sh'
-      - 'assets/**'
-      - '.github/workflows/build-launcher.yml'
   workflow_dispatch:
 
 permissions:

@@ -1,26 +1,6 @@
 name: Build nxjs-mvz Core NRO
 
-# Builds ONLY cores/nxjs-mvz.nro (RM MV / MZ) — triggers on shim, patch, or
-# build-script changes only.
-
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'cores/nxjs-mvz/**'
-      - 'common/include/nxrpg/fps_overlay.hpp'
-      - 'scripts/bootstrap-cores.sh'
-      - 'scripts/apply-patches.sh'
-      - 'scripts/build-nxjs-mvz-switch.sh'
-      - '.github/workflows/build-nxjs-mvz.yml'
-  pull_request:
-    paths:
-      - 'cores/nxjs-mvz/**'
-      - 'common/include/nxrpg/fps_overlay.hpp'
-      - 'scripts/bootstrap-cores.sh'
-      - 'scripts/apply-patches.sh'
-      - 'scripts/build-nxjs-mvz-switch.sh'
-      - '.github/workflows/build-nxjs-mvz.yml'
   workflow_dispatch:
 
 permissions:

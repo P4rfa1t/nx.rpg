@@ -1,26 +1,6 @@
 name: Build mkxp-z Core NRO
 
-# Builds ONLY cores/mkxp-z.nro (RMXP / VX / VXAce) — triggers on mkxp-z patch,
-# cross config, preload, or build-script changes only.
-
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'cores/mkxp-z/**'
-      - 'common/include/nxrpg/fps_overlay.hpp'
-      - 'scripts/bootstrap-cores.sh'
-      - 'scripts/apply-patches.sh'
-      - 'scripts/build-mkxp-z-switch.sh'
-      - '.github/workflows/build-mkxp-z.yml'
-  pull_request:
-    paths:
-      - 'cores/mkxp-z/**'
-      - 'common/include/nxrpg/fps_overlay.hpp'
-      - 'scripts/bootstrap-cores.sh'
-      - 'scripts/apply-patches.sh'
-      - 'scripts/build-mkxp-z-switch.sh'
-      - '.github/workflows/build-mkxp-z.yml'
   workflow_dispatch:
 
 permissions:

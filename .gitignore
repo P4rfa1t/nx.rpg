@@ -27,6 +27,10 @@ cores/nxjs-mvz/icon.jpg
 cores/nxjs-mvz/*.nro
 
 # Local runtime / test game dumps (never commit user games, RTPs, caches, or saves)
+# Private game settings and keyboard profiles stay local. Ship only the generic example.
+*.keys.json
+**/config/games/*
+!sdcard/switch/nx.rpg/config/games/example-game.json
 sdcard/switch/nx.rpg/games/*
 !sdcard/switch/nx.rpg/games/.gitkeep
 sdcard/switch/nx.rpg/saves/*
