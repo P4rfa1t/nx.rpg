@@ -2,6 +2,7 @@
 
 #include <array>
 #include <optional>
+#include <map>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -13,7 +14,10 @@ class JsonValue;
 inline constexpr std::array<std::string_view, 12> kControllerButtons = {
     "A", "B", "X", "Y", "L", "R", "ZL", "ZR", "PLUS", "MINUS", "LSTICK", "RSTICK"};
 
+using KeyboardMap = std::map<std::string, std::string>;
+
 struct ControllerBindings {
+  KeyboardMap keyboard;
   std::string menu = "X";
   std::string page_up = "L";
   std::string page_down = "R";
@@ -24,6 +28,7 @@ struct ControllerBindings {
 };
 
 struct ControllerOverrides {
+  KeyboardMap keyboard;
   std::optional<std::string> menu;
   std::optional<std::string> page_up;
   std::optional<std::string> page_down;

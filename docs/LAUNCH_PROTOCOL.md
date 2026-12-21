@@ -27,6 +27,8 @@ ZIP、RAR、7Z 共用原有的安装记录格式和目录。Launcher 独占创�
 
 ### 手柄配置
 
+MV/MZ 的可选 `input.keyboard` 为手柄按钮到键盘键值的对象，值为 `A` 至 `Z`、`0` 至 `9` 或 `Tab`。按按钮合并全局、单游戏和运行清单设置。核心最后读取可选的 `config/games/<id>.keys.json`（最多 4096 字节，沿用 game-config schema 的 `schemaVersion: 1` 和 `input.keyboard`，仅此映射生效）。保留原操作、ZL 和退出组合键。多个按钮映射同一键时最后一个松开才发送 keyup。示例为 `{"schemaVersion":1,"input":{"keyboard":{"ZR":"K","RSTICK":"Tab"}}}`。
+
 `input.menu`、`input.pageUp`、`input.pageDown`、`input.auxiliary` 分别控制游戏菜单、上一页、下一页和辅助动作（如 `Shift` 加速），内置默认值依次为 `X`、`L`、`R`、`Y`。默认物理 `A` 确认、`B` 返回；原有的 `input.swapConfirmCancel` 仍可交换这两个动作。
 
 全局设置与单游戏设置使用相同字段。单游戏配置逐项覆盖；选择「继承全局」会删除相应的覆盖项，而不是保存当前全局值，下次启动将读取当时的全局键位。清单则写入合并后的实际键位。Schema v1 的旧配置和旧清单仍可读取，缺少新字段时使用继承值或内置默认值。

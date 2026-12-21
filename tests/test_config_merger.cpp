@@ -32,7 +32,7 @@ int main() {
     "rtpOverridePath": "sdmc:/switch/nx.rpg/rtp/custom",
     "performance": { "cpuProfile": "boost_1785" },
     "video": { "scalingMode": "fit", "integerScale": true, "showFps": true },
-    "input": { "swapConfirmCancel": false },
+    "input": { "swapConfirmCancel": false, "keyboard": {"ZR":"K", "MINUS":"4", "LSTICK":"M", "RSTICK":"Tab"} },
     "mkxpOptions": {
       "enableWin32ApiStubs": true,
       "solidFonts": true,
@@ -73,6 +73,7 @@ int main() {
   NXRPG_CHECK(m.input.swap_confirm_cancel == false);  // per-game overrides global's true
   NXRPG_CHECK(m.input.menu == "X" && m.input.page_up == "L" && m.input.page_down == "R");
   NXRPG_CHECK(m.input.auxiliary == "Y");
+  NXRPG_CHECK(m.input.keyboard.size() == 4 && m.input.keyboard.at("RSTICK") == "Tab");
   NXRPG_CHECK(m.input.exit_combo == (std::vector<std::string>{"L", "R", "MINUS"}));
   NXRPG_CHECK(m.core_options.mkxp.solid_fonts == true);
   NXRPG_CHECK(m.core_options.mkxp.smooth_scaling == 2);
@@ -89,6 +90,7 @@ int main() {
     NXRPG_CHECK(loaded->runtime.encoding == TextEncoding::Gbk);
     NXRPG_CHECK(loaded->runtime.cpu_profile == CpuProfile::Boost1785);
     NXRPG_CHECK(loaded->core_options.mkxp.smooth_scaling == 2);
+    NXRPG_CHECK(loaded->input.keyboard == m.input.keyboard);
     NXRPG_CHECK(loaded->input.exit_combo == m.input.exit_combo);
   }
 

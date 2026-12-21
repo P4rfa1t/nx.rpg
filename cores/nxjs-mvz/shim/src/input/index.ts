@@ -61,6 +61,7 @@ export function isExitComboPressed(
 
 export class SwitchInputBridgeImpl implements SwitchInputBridge {
   onFrame?: (time: number) => void;
+  private releaseKeys?: () => void;
   private frameId: number | null = null;
   private readonly preventRuntimeExit = (event: Event) => event.preventDefault();
 
@@ -90,7 +91,17 @@ export class SwitchInputBridgeImpl implements SwitchInputBridge {
       g.Input._pollGamepads = () => {};
     }
 
-    const prevKeys = new Set<string>();
+    const reserved = new Set([confirmButton, cancelButton, menuButton, pageUpButton, pageDownButton,
+      auxiliaryButton, 'ZL', ...exitCombo]);
+    const shortcuts = new Map<string, ControllerButton[]>();
+    for (const [button, value] of Object.entries(manifest.input.keyboard ?? {})) {
+      if (!isControllerButton(button) || reserved.has(button) || typeof value !== 'string' ||
+          !/^(?:[A-Z0-9]|Tab)$/.test(value)) continue;
+      const sources = shortcuts.get(value) ?? [];
+      sources.push(button);
+      shortcuts.set(value, sources);
+    }
+    const prevKeys = new Map<string, number>();
     const dispatchKey = (type: 'keydown' | 'keyup', key: string, keyCode: number) => {
       if (typeof g.document?.dispatchEvent === 'function') {
         g.document.dispatchEvent({ type, key, keyCode, which: keyCode, preventDefault: () => {} });
@@ -103,7 +114,7 @@ export class SwitchInputBridgeImpl implements SwitchInputBridge {
     const syncKey = (active: boolean, key: string, keyCode: number) => {
       const wasActive = prevKeys.has(key);
       if (active && !wasActive) {
-        prevKeys.add(key);
+        prevKeys.set(key, keyCode);
         dispatchKey('keydown', key, keyCode);
       } else if (!active && wasActive) {
         prevKeys.delete(key);
@@ -111,6 +122,10 @@ export class SwitchInputBridgeImpl implements SwitchInputBridge {
       }
     };
 
+    this.releaseKeys = () => {
+      for (const [key, code] of prevKeys) dispatchKey('keyup', key, code);
+      prevKeys.clear();
+    };
     // Two-finger touch tap -> RPG Maker cancel (Escape / right-click)
     const scr = g.screen;
     if (manifest.runtime.enableTouch && scr && typeof scr.addEventListener === 'function') {
@@ -172,6 +187,10 @@ export class SwitchInputBridgeImpl implements SwitchInputBridge {
       syncKey(btn(pageUpButton), 'PageUp', 33);
       syncKey(btn(pageDownButton), 'PageDown', 34);
       syncKey(hasControlShortcut && btn('ZL'), 'Control', 17);
+      for (const [value, sources] of shortcuts) {
+        syncKey(sources.some(btn), value === 'Tab' ? value : value.toLowerCase(),
+          value === 'Tab' ? 9 : value.charCodeAt(0));
+      }
 
       if (menuHeld && !menuWasHeld && useSwkbd) {
         const initial = String(editWin.name() ?? '');
@@ -194,6 +213,8 @@ export class SwitchInputBridgeImpl implements SwitchInputBridge {
       cancelAnimationFrame(this.frameId);
       this.frameId = null;
     }
+    this.releaseKeys?.();
+    this.releaseKeys = undefined;
     globalThis.removeEventListener?.('beforeunload', this.preventRuntimeExit);
   }
 

@@ -69,10 +69,30 @@ std::optional<std::int64_t> get_int(const JsonValue& obj, std::string_view key) 
   return v ? v->as_int64() : std::nullopt;
 }
 
+bool valid_key(std::string_view key) {
+  return key == "Tab" || (key.size() == 1 && ((key[0] >= 'A' && key[0] <= 'Z') ||
+                                             (key[0] >= '0' && key[0] <= '9')));
+}
+
+void write_keyboard(JsonValue& input, const KeyboardMap& keyboard) {
+  if (keyboard.empty()) return;
+  auto keys = JsonValue::make_object();
+  for (const auto& [button, key] : keyboard) {
+    if (is_controller_button(button) && valid_key(key)) keys.set(button, key);
+  }
+  input.set("keyboard", std::move(keys));
+}
 }  // namespace
 
 ControllerOverrides ControllerOverrides::read_from(const JsonValue& input) {
   ControllerOverrides overrides;
+  if (const auto* keys = input.find("keyboard"); keys && keys->is_object()) {
+    for (auto name : kControllerButtons) {
+      if (const auto* key = get_str(*keys, name); key && valid_key(*key)) {
+        overrides.keyboard.emplace(std::string(name), *key);
+      }
+    }
+  }
   for (const auto& action : kControllerActions) {
     if (const auto* button = get_str(input, action.key); button && is_controller_button(*button)) {
       overrides.*action.override_field = *button;
@@ -86,10 +106,12 @@ void ControllerOverrides::apply_to(ControllerBindings& bindings) const {
   for (const auto& action : kControllerActions) {
     if (const auto& button = this->*action.override_field) bindings.*action.binding = *button;
   }
+  for (const auto& [button, key] : keyboard) bindings.keyboard[button] = key;
   if (exit_combo) bindings.exit_combo = *exit_combo;
 }
 
 void ControllerOverrides::write_to(JsonValue& input) const {
+  write_keyboard(input, keyboard);
   for (const auto& action : kControllerActions) {
     if (const auto& button = this->*action.override_field; button && is_controller_button(*button)) {
       input.set(std::string(action.key), *button);
@@ -101,6 +123,7 @@ void ControllerOverrides::write_to(JsonValue& input) const {
 }
 
 void ControllerBindings::write_to(JsonValue& input) const {
+  write_keyboard(input, keyboard);
   const ControllerBindings defaults;
   for (const auto& action : kControllerActions) {
     const auto& button = this->*action.binding;

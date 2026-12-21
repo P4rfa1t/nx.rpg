@@ -72,6 +72,11 @@
         "profile": {
           "type": "string"
         },
+        "keyboard": {
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/controllerButton" },
+          "additionalProperties": { "type": "string", "pattern": "^(?:[A-Z0-9]|Tab)$" }
+        },
         "swapConfirmCancel": {
           "type": "boolean"
         },
