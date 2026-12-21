@@ -48,8 +48,10 @@ export class DomShimControllerImpl implements DomShimController {
   get lastSceneError(): string | null {
     return this.sceneError;
   }
-  onImageReady?: (ms: number, shared: boolean) => void;
-  onUpload?: (duration: number, direct: boolean) => void;
+  onFontsChanged?: () => void;
+  onMvCoreReady?: () => void;
+  onImageReady?: (ms: number, shared: boolean, image: object) => void;
+  onUpload?: (duration: number, direct: boolean, imageStatus?: number, bytes?: number) => void;
   private readonly vfs: CaseInsensitiveVfsImpl;
   private onOpenSwkbd?: (initial: string, maxLen: number) => Promise<string | null>;
   /** Diagnostics channel writing into the per-game run log (guaranteed to
@@ -436,9 +438,6 @@ export class DomShimControllerImpl implements DomShimController {
           },
         };
       }
-      getContext(_id: string): any {
-        return null;
-      }
       focus(): void {
         const doc = this.ownerDocument;
         if (!doc || doc.activeElement === this) return;
@@ -524,6 +523,7 @@ export class DomShimControllerImpl implements DomShimController {
     }
 
     class ShimCanvas extends ShimElement {
+      resizeSerial = 0;
       private _width = 816;
       private _height = 624;
       private _offscreen: any = null;
@@ -537,6 +537,7 @@ export class DomShimControllerImpl implements DomShimController {
       }
       set width(v: number) {
         this._width = Number.isFinite(+v) ? Math.max(0, Math.trunc(+v)) : 0;
+        this.resizeSerial++;
         if (this._offscreen) this._offscreen.width = this._width;
       }
       get height(): number {
@@ -544,6 +545,7 @@ export class DomShimControllerImpl implements DomShimController {
       }
       set height(v: number) {
         this._height = Number.isFinite(+v) ? Math.max(0, Math.trunc(+v)) : 0;
+        this.resizeSerial++;
         if (this._offscreen) this._offscreen.height = this._height;
       }
 
@@ -576,7 +578,7 @@ export class DomShimControllerImpl implements DomShimController {
           ? surface.toDataURL(mime, quality) : surface.toDataURL(mime);
       }
 
-      override getContext(contextId: string, _opts?: any): any {
+      getContext(contextId: string, _opts?: any): any {
         const lower = String(contextId).toLowerCase();
         const wantsWebgl =
           lower === 'webgl2' || lower === 'webgl' || lower === 'experimental-webgl';
@@ -674,6 +676,23 @@ export class DomShimControllerImpl implements DomShimController {
         if (!(pixels instanceof Uint8ClampedArray) || pixels.length !== src.width * src.height * 4) return null;
         return new Uint8Array(pixels.buffer, pixels.byteOffset, pixels.byteLength);
       }
+      // Never defer a visible upload. The native path validates unpack state,
+      // pixel ownership and the actual GL binding before reporting a hit.
+      function nativeUpload(src: any, target: number, level: number, format: number,
+                            type: number, sub: boolean, start: number): boolean {
+        if (target !== 0x0de1 || level !== 0 || format !== 0x1908 || type !== 0x1401 ||
+            typeof gl.nxrpgUploadImage !== 'function') return false;
+        let native;
+        if (src instanceof ShimImage && src.complete) native = src.nativeImg;
+        else if (src instanceof ShimCanvas && src !== primaryWebglCanvas && src.width && src.height) {
+          native = src.ensureNativeSurface();
+        }
+        if (!native) return false;
+        const status = gl.nxrpgUploadImage(native, sub);
+        if (status !== 1 && status !== 2 && status !== 3) return false;
+        self.onUpload?.(performance.now() - start, true, status, src.width * src.height * 4);
+        return true;
+      }
       // Fixed arity for Pixi's hot paths. Preserve every other overload,
       // including typed arrays, PBO offsets and WebGL2 srcOffset.
       if (typeof gl.texImage2D === 'function') {
@@ -684,6 +703,7 @@ export class DomShimControllerImpl implements DomShimController {
             return upload.apply(null, arguments);
           }
           const start = performance.now();
+          if (internal === format && nativeUpload(src, target, level, format, type, false, start)) return;
           const pixels = canvasPixels(src, format, type);
           const result = pixels ? upload(target, level, internal, src.width, src.height, 0, format, type, pixels)
             : upload(target, level, internal, format, type, unwrapCanvasSource(src));
@@ -699,6 +719,7 @@ export class DomShimControllerImpl implements DomShimController {
             return update.apply(null, arguments);
           }
           const start = performance.now();
+          if (x === 0 && y === 0 && nativeUpload(src, target, level, format, type, true, start)) return;
           const pixels = canvasPixels(src, format, type);
           const result = pixels ? update(target, level, x, y, src.width, src.height, format, type, pixels)
             : update(target, level, x, y, format, type, unwrapCanvasSource(src));
@@ -777,11 +798,34 @@ export class DomShimControllerImpl implements DomShimController {
     // Only share in-flight local image loads. Blob URLs are owned by the
     // caller, and decoded pixels must not become a permanent second cache.
     const pendingImages = new Map<string, Promise<any>>();
+    // Limit outstanding reads + decodes together so slow decoders cannot
+    // accumulate an unbounded queue of compressed buffers and blob URLs.
+    const waiting: Array<() => void> = [];
+    let activeImages = 0;
+    function pumpImages() {
+      while (waiting.length && activeImages < (vfs.prefetchPaused ? 1 : 3)) {
+        activeImages++;
+        waiting.shift()!();
+      }
+    }
     const loadImage = (url: string): Promise<any> => {
       const cached = pendingImages.get(url);
       if (cached) return cached;
-      const job = vfs.readAssetAsync(url).then(asset => {
+      const slot = new Promise<void>(resolve => { waiting.push(resolve); pumpImages(); });
+      const job = slot.then(() => vfs.readAssetAsync(url)).then(asset => {
         if (!asset) throw new Error(`Image not found: ${url}`);
+        // Only transfer exclusive full reads. Shared adapters, views and
+        // game-owned blob URLs retain their existing browser semantics.
+        const bytes = asset.bytes;
+        if (asset.owned && !bytes.byteOffset && bytes.byteLength === bytes.buffer.byteLength &&
+            typeof NativeImage.nxrpgDecode === 'function') {
+          const length = bytes.byteLength;
+          return NativeImage.nxrpgDecode(bytes.buffer).then((image: any) => {
+            vfs.directImages++;
+            vfs.directImageBytes += length;
+            return image;
+          });
+        }
         return new Promise((resolve, reject) => {
           const image = new NativeImage();
           const objectUrl = URL.createObjectURL(new Blob([asset.bytes as any], { type: asset.mime }));
@@ -793,7 +837,11 @@ export class DomShimControllerImpl implements DomShimController {
           image.onerror = (error: unknown) => { release(); reject(error); };
           try { image.src = objectUrl; } catch (error) { release(); reject(error); }
         });
-      }).finally(() => pendingImages.delete(url));
+      }).finally(() => {
+        pendingImages.delete(url);
+        activeImages--;
+        pumpImages();
+      });
       pendingImages.set(url, job);
       return job;
     };
@@ -840,7 +888,7 @@ export class DomShimControllerImpl implements DomShimController {
         const start = performance.now();
         const ready = (img: any, shared: boolean) => {
           if (generation !== this.generation) return;
-          self.onImageReady?.(performance.now() - start, shared);
+          self.onImageReady?.(performance.now() - start, shared, this);
           this.nativeImg = img;
           this.naturalWidth = img.width ?? img.naturalWidth ?? 0;
           this.naturalHeight = img.height ?? img.naturalHeight ?? 0;
@@ -1158,7 +1206,16 @@ export class DomShimControllerImpl implements DomShimController {
     }
 
     const origAddFont = typeof fontSet.add === 'function' ? fontSet.add.bind(fontSet) : null;
+    for (const key of ['delete', 'clear'] as const) {
+      const original = fontSet[key];
+      if (typeof original !== 'function' || Object.getOwnPropertyDescriptor(fontSet, key)?.writable === false) continue;
+      fontSet[key] = function (this: unknown) {
+        self.onFontsChanged?.();
+        return original.apply(this, arguments);
+      };
+    }
     fontSet.add = (face: any) => {
+      self.onFontsChanged?.();
       if (face?.family) {
         registeredFamilies.add(normalizeFontFamily(String(face.family)));
       }
@@ -1527,6 +1584,7 @@ export class DomShimControllerImpl implements DomShimController {
       } finally {
         if (g.document) g.document.currentScript = null;
       }
+      if (/(?:^|\/)rpg_core\.js$/i.test(scriptRel)) this.onMvCoreReady?.();
       // Dynamic scripts with async=false must run before the page load handler.
       await new Promise<void>((resolve) => queueMicrotask(resolve));
     }

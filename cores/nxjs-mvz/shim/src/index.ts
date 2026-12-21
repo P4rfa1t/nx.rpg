@@ -1,3 +1,5 @@
+import { installResources } from './resources';
+import { installTilesetBarrier } from './tilesets';
 import { RpgmAssetDecryptorImpl } from './crypto/rpgm-decryptor';
 import { DomShimControllerImpl } from './dom';
 import { getDefaultRuntimeFs, type RuntimeFs } from './fs-adapter';
@@ -68,6 +70,23 @@ export class MvzBootstrapImpl implements MvzBootstrap {
     }
     const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
     const manifest = JSON.parse(new TextDecoder().decode(bytes)) as LaunchManifest;
+    // Optional sidecar keeps keyboard overrides independent of settings
+    // rewritten by older launchers. No game names or event IDs in the core.
+    if (/^[a-zA-Z0-9_-]{1,128}$/.test(manifest.game.id)) {
+      const path = `sdmc:/switch/nx.rpg/config/games/${manifest.game.id}.keys.json`;
+      try {
+        const size = this.fs.statSync(path)?.size;
+        if (size && size <= 4096) {
+          const file = this.fs.readFileSync(path);
+          if (file) {
+            const data = JSON.parse(new TextDecoder().decode(file));
+            if (data?.schemaVersion === 1 && data.input?.keyboard && typeof data.input.keyboard === 'object') {
+              manifest.input.keyboard = { ...manifest.input.keyboard, ...data.input.keyboard };
+            }
+          }
+        }
+      } catch { /* An invalid optional profile must not block boot. */ }
+    }
     this.manifest = manifest;
 
     // 0. Session banner in the shared run log (Diagnostics tab shows the tail)
@@ -83,8 +102,13 @@ export class MvzBootstrapImpl implements MvzBootstrap {
       if (manifest.logPath) appendRunLog(this.fs, manifest.logPath, line);
     });
     this.vfs.onRead = (ms, background) => this.perf.recordRead(ms, background);
-    this.dom.onImageReady = (ms, shared) => this.perf.recordImage(ms, shared);
-    this.dom.onUpload = (duration, direct) => this.perf.recordUpload(duration, direct);
+    if (manifest.game.engine === 'rmmv') this.dom.onMvCoreReady = () => this.perf.mv.installBlit(g);
+    this.dom.onFontsChanged = () => this.perf.invalidateWidths();
+    this.dom.onImageReady = (ms, shared, image) => {
+      this.perf.recordImage(ms, shared);
+      this.perf.bitmaps.ready(image, shared);
+    };
+    this.dom.onUpload = (duration, direct, status, bytes) => this.perf.recordUpload(duration, direct, status, bytes);
     this.input.onFrame = (time) => this.perf.recordFrame(time);
 
     // 2. Build case-insensitive VFS index over contentRoot
@@ -148,6 +172,15 @@ export class MvzBootstrapImpl implements MvzBootstrap {
       appendRunLog(this.fs, manifest.logPath, '[INFO] evaluating game scripts (index.html)');
     }
     await this.dom.evaluateIndexHtmlScripts('index.html', () => {
+      if (manifest.game.engine === 'rmmv') installTilesetBarrier(g);
+      if (manifest.game.engine === 'rmmv') this.perf.mv.install(g);
+      this.perf.resources = installResources(g, manifest.game.engine === 'rmmv');
+      if (manifest.game.engine === 'rmmv') {
+        this.perf.skins.install(g);
+        this.perf.bitmaps.onReady = b => this.perf.queue.offer(b);
+        this.perf.bitmaps.onClear = () => this.perf.queue.clear();
+        this.perf.bitmaps.install(g);
+      }
       this.perf.observePictures(g, this.vfs);
       this.perf.observeScene(g.SceneManager);
       this.input.install(manifest, () => {

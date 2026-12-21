@@ -234,6 +234,46 @@ describe('CaseInsensitiveVfsImpl, IsolatedSaveStorageImpl & NwjsSandboxShimImpl'
     } finally { [g.fetch, g.XMLHttpRequest] = save; }
   });
 
+  it('transfers exclusive image reads once and releases failed jobs for retry', async () => {
+    const mem = new MemoryRuntimeFs();
+    const readFile = vi.fn(async () => new Uint8Array([1, 2, 3]).buffer);
+    Object.assign(mem, { readFile, freshReadBuffers: true });
+    mem.writeFileSync('sdmc:/test/pic.png', new Uint8Array([1]));
+    const vfs = new CaseInsensitiveVfsImpl(new RpgmAssetDecryptorImpl(), mem);
+    await vfs.buildIndex('sdmc:/test');
+    const decode = vi.fn(async (bytes: ArrayBuffer) => {
+      const input = structuredClone(bytes, { transfer: [bytes] });
+      return { width: input.byteLength, height: 2 };
+    }).mockRejectedValueOnce(new Error('decode'));
+    vi.stubGlobal('Image', class { static nxrpgDecode = decode; });
+    const blob = vi.spyOn(URL, 'createObjectURL');
+    try {
+      new DomShimControllerImpl(vfs).install(makeManifest());
+      const a = new Image(), b = new Image();
+      a.onerror = vi.fn(); a.src = 'pic.png';
+      await vi.waitFor(() => expect(a.onerror).toHaveBeenCalledOnce());
+      a.src = b.src = 'pic.png';
+      await vi.waitFor(() => expect(a.complete && b.complete).toBe(true));
+      expect([a.width, b.width, vfs.directImages, vfs.directImageBytes]).toEqual([3, 3, 1, 3]);
+      expect(readFile).toHaveBeenCalledTimes(2);
+      expect(blob).not.toHaveBeenCalled();
+    } finally { blob.mockRestore(); vi.unstubAllGlobals(); }
+  });
+
+  it('keeps all colliding font spellings and resets the compact index on rebuild', async () => {
+    const mem = new MemoryRuntimeFs();
+    const vfs = new CaseInsensitiveVfsImpl(new RpgmAssetDecryptorImpl(), mem);
+    const paths = ['FONT.ttf', 'Font.ttf', 'font.ttf'].map(n => `sdmc:/test/fonts/${n}`);
+    for (const path of paths) mem.writeFileSync(path, new Uint8Array([1]));
+    await vfs.buildIndex('sdmc:/test');
+    expect(vfs.fontPaths()).toEqual(paths);
+    expect(vfs.size()).toBe(3);
+    expect(vfs.resolveAssetPath('fonts/fONT.ttf')).toBeNull();
+    await vfs.buildIndex('sdmc:/other');
+    expect(vfs.size()).toBe(0);
+    expect(vfs.fontPaths()).toEqual([]);
+  });
+
   it('decodes concurrent local images once and forgets them after completion', async () => {
     const mem = new MemoryRuntimeFs();
     const readFile = vi.fn(async () => new Uint8Array([1]));
@@ -433,6 +473,33 @@ describe('CaseInsensitiveVfsImpl, IsolatedSaveStorageImpl & NwjsSandboxShimImpl'
     } finally { perf.restoreStockClocks(); vi.useRealTimers(); }
   });
 
+  it('reuses stock MV widths by font, invalidates on face changes and leaves plugins alone', () => {
+    const measureText = vi.fn(() => ({ width: 19 }));
+    class Bitmap {
+      font = '16px Test';
+      _makeFontNameText() { return this.font; }
+      _context = { font: '', save() {}, restore() {}, measureText };
+      measureTextWidth(_text: string) { return 0; }
+    }
+    Bitmap.prototype.measureTextWidth = Function(`return function(text) {
+      var context = this._context; context.save(); context.font = this._makeFontNameText();
+      var width = context.measureText(text).width; context.restore(); return width;
+    }`)();
+    const perf = new PerformanceControllerImpl();
+    perf.observeScene({}, { Bitmap });
+    const b = new Bitmap();
+    expect(b.measureTextWidth('字')).toBe(19);
+    expect(b.measureTextWidth('字')).toBe(19);
+    expect(measureText).toHaveBeenCalledOnce();
+    b.font = '24px Test'; b.measureTextWidth('字');
+    perf.invalidateWidths(); b.measureTextWidth('字');
+    expect(measureText).toHaveBeenCalledTimes(3);
+    class Custom { calls = 0; measureTextWidth() { return ++this.calls; } }
+    perf.observeScene({}, { Bitmap: Custom });
+    const custom = new Custom();
+    expect([custom.measureTextWidth(), custom.measureTextWidth()]).toEqual([1, 2]);
+  });
+
   it('observes scene timing without changing plugin arguments, return values or errors', () => {
     const manager = { x: 3, updateScene(n: number) { return this.x + n; }, changeScene() { throw new Error('stop'); } };
     const perf = new PerformanceControllerImpl();
@@ -507,7 +574,7 @@ describe('CaseInsensitiveVfsImpl, IsolatedSaveStorageImpl & NwjsSandboxShimImpl'
     vi.useFakeTimers();
     const perf = new PerformanceControllerImpl();
     const log = vi.fn(), clearTextureCache = vi.fn();
-    const gc = { maxIdle: 3600, run: vi.fn(() => { expect(gc.maxIdle).toBe(600); }) };
+    const gc = { maxIdle: 3600, run: vi.fn(() => { expect(gc.maxIdle).toBe(60); }) };
     vi.stubGlobal('Switch', { memoryUsage: () => ({ nativeHeapUsed: 91, nativeHeapTotal: 100 }) });
     vi.stubGlobal('Graphics', { _renderer: { textureGC: gc } });
     vi.stubGlobal('PIXI', { utils: { clearTextureCache } });
@@ -521,7 +588,7 @@ describe('CaseInsensitiveVfsImpl, IsolatedSaveStorageImpl & NwjsSandboxShimImpl'
       vi.advanceTimersByTime(5000);
       expect(log.mock.calls[0][0]).toContain('frames=2 over25ms=1 worstMs=33');
       expect(log.mock.calls[0][0]).toContain('avgMs=24.50 uploads=1 direct=1 uploadMs=12 slowWithUpload8ms=1 worstFrameUploadMs=12');
-      expect(gc.run).not.toHaveBeenCalled();
+      expect(gc.run).toHaveBeenCalledOnce();
       vi.advanceTimersByTime(25000);
       expect(gc.run).toHaveBeenCalledTimes(1);
       expect(gc.maxIdle).toBe(3600);
@@ -560,6 +627,56 @@ describe('CaseInsensitiveVfsImpl, IsolatedSaveStorageImpl & NwjsSandboxShimImpl'
       gl.texImage2D(3553, 0, 6408, 2, 1, 0, 6408, 5121, raw, 4);
       expect(original.mock.calls[1].slice(8)).toEqual([raw, 4]);
       expect(read).toHaveBeenCalledTimes(2);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('submits every mutable raster and falls back on resize or partial writes', () => {
+    const g = globalThis as any;
+    const read = vi.fn(() => ({ data: new Uint8ClampedArray(8) }));
+    const raw = vi.fn(), update = vi.fn();
+    const fast = vi.fn().mockReturnValueOnce(3).mockReturnValueOnce(3);
+    const gl = { texImage2D: raw, texSubImage2D: update, nxrpgUploadImage: fast };
+    vi.stubGlobal('screen', { getContext: () => gl });
+    vi.stubGlobal('OffscreenCanvas', class { getContext() { return { getImageData: read }; } });
+    try {
+      const dom = new DomShimControllerImpl(new CaseInsensitiveVfsImpl(new RpgmAssetDecryptorImpl(), new MemoryRuntimeFs()));
+      dom.install(makeManifest());
+      g.document.createElement('canvas').getContext('webgl');
+      const c = g.document.createElement('canvas'); c.width = 2; c.height = 1;
+      gl.texImage2D(3553, 0, 6408, 6408, 5121, c);
+      gl.texSubImage2D(3553, 0, 0, 0, 6408, 5121, c);
+      expect(read).not.toHaveBeenCalled();
+      c.width = 2;
+      gl.texImage2D(3553, 0, 6408, 6408, 5121, c);
+      gl.texSubImage2D(3553, 0, 1, 0, 6408, 5121, c);
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(fast).toHaveBeenCalledTimes(3);
+      expect(raw).toHaveBeenCalledOnce(); expect(update).toHaveBeenCalledOnce();
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('uses static image uploads only for exact Pixi layouts and counts skips separately', () => {
+    const g = globalThis as any;
+    const fallback = vi.fn(), partial = vi.fn();
+    const fast = vi.fn().mockReturnValueOnce(1).mockReturnValueOnce(2);
+    const gl = { texImage2D: fallback, texSubImage2D: partial, nxrpgUploadImage: fast };
+    vi.stubGlobal('screen', { getContext: () => gl });
+    try {
+      const dom = new DomShimControllerImpl(new CaseInsensitiveVfsImpl(new RpgmAssetDecryptorImpl(), new MemoryRuntimeFs()));
+      const report = vi.fn();
+      dom.onUpload = report;
+      dom.install(makeManifest());
+      g.document.createElement('canvas').getContext('webgl');
+      const source = Object.assign(new g.Image(), { complete: true, nativeImg: {}, naturalWidth: 3, naturalHeight: 4 });
+      gl.texImage2D(3553, 0, 6408, 6408, 5121, source);
+      gl.texSubImage2D(3553, 0, 0, 0, 6408, 5121, source);
+      expect(report.mock.calls.map(c => c.slice(1))).toEqual([[true, 1, 48], [true, 2, 48]]);
+      gl.texSubImage2D(3553, 0, 1, 0, 6408, 5121, source);
+      gl.texImage2D(3553, 1, 6408, 6408, 5121, source);
+      gl.texImage2D(3553, 0, 6408, 6408, 5121, source);
+      expect(fast).toHaveBeenCalledTimes(3);
+      expect(fallback).toHaveBeenCalledTimes(2);
+      expect(partial).toHaveBeenCalledOnce();
     } finally { vi.unstubAllGlobals(); }
   });
 
@@ -1144,6 +1261,32 @@ describe('CaseInsensitiveVfsImpl, IsolatedSaveStorageImpl & NwjsSandboxShimImpl'
       vi.unstubAllGlobals();
       vi.useRealTimers();
     }
+  });
+
+  it.each(['rmmv', 'rmmz'] as const)('routes per-game keyboard actions once per edge on %s', engine => {
+    const m = makeManifest(); m.game.engine = engine;
+    m.input.keyboard = { ZR: 'K', MINUS: '4', LSTICK: 'M', RSTICK: 'Tab', A: '9', ZL: '8', PLUS: '1' };
+    const buttons = Array.from({length: 16}, () => ({ pressed: false }));
+    const pad = { connected: true, axes: [0, 0], buttons };
+    const keys = vi.fn(), exit = vi.fn(); const bridge = new SwitchInputBridgeImpl();
+    vi.useFakeTimers();
+    vi.stubGlobal('document', { dispatchEvent: keys });
+    vi.stubGlobal('navigator', { getGamepads: () => [pad] });
+    vi.stubGlobal('requestAnimationFrame', (fn: () => void) => setTimeout(fn, 16));
+    vi.stubGlobal('cancelAnimationFrame', clearTimeout);
+    try {
+      bridge.install(m, exit);
+      for (const [index, code] of [[7,75],[8,52],[10,77],[11,9],[6,17],[1,13]]) {
+        keys.mockClear(); buttons[index].pressed = true; vi.advanceTimersByTime(48);
+        buttons[index].pressed = false; vi.advanceTimersByTime(16);
+        expect(keys.mock.calls.map(([e]) => [e.type, e.keyCode])).toEqual([['keydown', code], ['keyup', code]]);
+      }
+      buttons[7].pressed = true; vi.advanceTimersByTime(16); pad.connected = false; vi.advanceTimersByTime(16);
+      expect(keys.mock.lastCall?.[0]).toMatchObject({ type: 'keyup', keyCode: 75 });
+      pad.connected = true; buttons[7].pressed = false;
+      for (const i of [4, 5, 9]) buttons[i].pressed = true;
+      vi.advanceTimersByTime(16); expect(exit).toHaveBeenCalledOnce();
+    } finally { bridge.dispose(); vi.unstubAllGlobals(); vi.useRealTimers(); }
   });
 
   it.each([

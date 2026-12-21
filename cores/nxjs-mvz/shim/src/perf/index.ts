@@ -1,3 +1,7 @@
+import { UploadQueue } from './uploads';
+import { WindowSkins } from './window-skins';
+import { MvPass } from './mv';
+import { BitmapReuse } from '../bitmap-cache';
 import type { CaseInsensitiveVfsImpl } from '../vfs';
 import { PicturePass } from './pictures';
 import type { CpuProfile } from '../types';
@@ -23,6 +27,17 @@ const PROFILE_HZ: Record<CpuProfile, number> = {
 };
 
 export class PerformanceControllerImpl implements PerformanceController {
+  readonly queue = new UploadQueue();
+  private maxFrameUploadMs = 0;
+  readonly skins = new WindowSkins();
+  readonly mv = new MvPass();
+  private slowCommand = 0;
+  private commandCode = 0;
+  private maxLogicTick = 0;
+  private tickAt = 0;
+  private tickDetail = '';
+  readonly bitmaps = new BitmapReuse();
+  resources?: ReturnType<typeof import('../resources').installResources>;
   private sessionSrv: any = null;
   private monitorId: any = null;
 
@@ -96,6 +111,15 @@ export class PerformanceControllerImpl implements PerformanceController {
   private longest = 0;
 
   private elapsed = 0;
+  private rasterUploads = 0;
+  private rasterBytes = 0;
+  private staticUploads = 0;
+  private staticBytes = 0;
+  private skippedUploads = 0;
+  private skippedBytes = 0;
+  private frameUploads = 0;
+  private maxFrameUploads = 0;
+  private maxUploadMs = 0;
   private uploads = 0;
   private direct = 0;
   private uploadMs = 0;
@@ -115,7 +139,13 @@ export class PerformanceControllerImpl implements PerformanceController {
   private longestTick = 0;
   private messageActive = false;
   private scene = '';
-  private costs = { message: 0, draw: 0, measure: 0, events: 0, screen: 0 };
+  private costs = { message: 0, draw: 0, measure: 0, events: 0, screen: 0,
+    sceneCreate: 0, terminate: 0, windowInit: 0, skin: 0, map: 0, mapMain: 0, mapScene: 0,
+    plugin: 0, script: 0, pictures: 0, tint: 0, mapLoad: 0, mapEvents: 0, refresh: 0, player: 0, sprites: 0, windows: 0, audio: 0, snapshot: 0, storage: 0 };
+  private widthHits = 0;
+  private widthMisses = 0;
+  private readonly widths = new Map<string, number>();
+  invalidateWidths() { this.widths.clear(); }
   private worstDetail = '';
   private longestDialogue = 0;
   private dialogueDetail = '';
@@ -152,20 +182,89 @@ export class PerformanceControllerImpl implements PerformanceController {
     this.pictures.install(runtime);
     // Inclusive timings may overlap. Keep only two snapshots per log interval,
     // so an unrelated scene transition cannot obscure a dialogue stall.
+    const active = new Set<string>();
     function timeMethod(proto: any, key: string, bucket: keyof typeof monitor.costs) {
       const desc = proto && Object.getOwnPropertyDescriptor(proto, key);
       if (!desc?.writable || typeof desc.value !== 'function') return;
       const original = desc.value;
       proto[key] = function (this: any) {
+        if (active.has(bucket)) return original.apply(this, arguments);
+        active.add(bucket);
         if (bucket === 'message' && (this._textState || this.pause)) monitor.messageActive = true;
         const start = performance.now();
         try { return original.apply(this, arguments); }
         finally {
+          active.delete(bucket);
           monitor.costs[bucket] += performance.now() - start;
           if (bucket === 'message' && this._textState) monitor.messageActive = true;
         }
       };
     }
+    // Only memoize the stock, side-effect-free MV implementation. Plugins
+    // overriding measurement must still run on every invocation.
+    const bitmap = runtime.Bitmap?.prototype;
+    const measure = bitmap && Object.getOwnPropertyDescriptor(bitmap, 'measureTextWidth');
+    const stock = 'function(text){varcontext=this._context;context.save();context.font=this._makeFontNameText();varwidth=context.measureText(text).width;context.restore();returnwidth;}';
+    const mzStock = stock.replace('varcontext=this._context', 'constcontext=this.context').replace('varwidth=', 'constwidth=');
+    if (measure?.writable && typeof measure.value === 'function' &&
+        [stock, mzStock].includes(Function.prototype.toString.call(measure.value).replace(/\s/g, ''))) {
+      bitmap.measureTextWidth = function (text: string) {
+        if (typeof text !== 'string' || !text || text.length > 48 || typeof this._makeFontNameText !== 'function') {
+          return measure.value.apply(this, arguments);
+        }
+        const font = this._makeFontNameText();
+        if (typeof font !== 'string' || font.length > 128) return measure.value.apply(this, arguments);
+        const key = `${font.length}:${font}${text}`;
+        const cached = monitor.widths.get(key);
+        if (cached !== undefined) { monitor.widthHits++; return cached; }
+        const width = measure.value.apply(this, arguments);
+        monitor.widthMisses++;
+        if (Number.isFinite(width) && width > 0) {
+          if (monitor.widths.size >= 1024) monitor.widths.clear();
+          monitor.widths.set(key, width);
+        }
+        return width;
+      };
+    }
+    for (const cls of [runtime.Scene_Base, runtime.Scene_MenuBase, runtime.Scene_Menu, runtime.Scene_Map,
+      runtime.Scene_File, runtime.Scene_Load, runtime.Scene_Save, runtime.Scene_ItemBase]) {
+      timeMethod(cls?.prototype, 'create', 'sceneCreate');
+      timeMethod(cls?.prototype, 'terminate', 'terminate');
+    }
+    timeMethod(runtime.Window_Base?.prototype, 'initialize', 'windowInit');
+    timeMethod(runtime.Window?.prototype, '_refreshAllParts', 'skin');
+    timeMethod(runtime.Scene_Map?.prototype, 'update', 'mapScene');
+    timeMethod(runtime.Scene_Map?.prototype, 'updateMain', 'mapMain');
+    timeMethod(runtime.Scene_Map?.prototype, 'onMapLoaded', 'mapLoad');
+    timeMethod(runtime.Game_Map?.prototype, 'update', 'map');
+    timeMethod(runtime.Game_Interpreter?.prototype, 'pluginCommand', 'plugin');
+    timeMethod(runtime.Game_Interpreter?.prototype, 'command355', 'script');
+    timeMethod(runtime.Sprite?.prototype, '_executeTint', 'tint');
+    timeMethod(runtime.Game_Screen?.prototype, 'updatePictures', 'pictures');
+    const interpreter = runtime.Game_Interpreter?.prototype;
+    const execute = Object.getOwnPropertyDescriptor(interpreter ?? {}, 'executeCommand');
+    if (execute?.writable && typeof execute.value === 'function') {
+      interpreter.executeCommand = function () {
+        const code = this._list?.[this._index]?.code;
+        const start = performance.now();
+        try { return execute.value.apply(this, arguments); } finally {
+          const ms = performance.now() - start;
+          if (ms > monitor.slowCommand && Number.isInteger(code)) {
+            monitor.slowCommand = ms;
+            monitor.commandCode = code;
+          }
+        }
+      };
+    }
+    timeMethod(runtime.Game_Map?.prototype, 'updateEvents', 'mapEvents');
+    timeMethod(runtime.Game_Map?.prototype, 'refresh', 'refresh');
+    timeMethod(runtime.Game_Player?.prototype, 'update', 'player');
+    timeMethod(runtime.Spriteset_Map?.prototype, 'update', 'sprites');
+    timeMethod(runtime.WindowLayer?.prototype, 'update', 'windows');
+    timeMethod(runtime.AudioManager, 'playSe', 'audio');
+    timeMethod(runtime.Bitmap, 'snap', 'snapshot');
+    timeMethod(runtime.StorageManager, 'load', 'storage');
+    timeMethod(runtime.StorageManager, 'save', 'storage');
     timeMethod(runtime.Window_Message?.prototype, 'update', 'message');
     timeMethod(runtime.Bitmap?.prototype, 'drawText', 'draw');
     timeMethod(runtime.Bitmap?.prototype, 'measureTextWidth', 'measure');
@@ -180,7 +279,14 @@ export class PerformanceControllerImpl implements PerformanceController {
         const start = performance.now();
         if (key === 'updateScene') monitor.pictures.beginUpdate();
         try {
-          return arguments.length ? original.apply(this, arguments) : original.call(this);
+          const previous = manager._scene;
+          const result = arguments.length ? original.apply(this, arguments) : original.call(this);
+          if (key === 'changeScene' && previous !== manager._scene) monitor.queue.clear();
+          if (key === 'renderScene' && monitor.queue.size) {
+            monitor.queue.drain(runtime.Graphics?._renderer, monitor.frameUploadMs >= 2 ||
+              monitor.frameLogic + monitor.frameChange + performance.now() - start >= 10);
+          }
+          return result;
         } finally {
           const ms = performance.now() - start;
           if (key === 'updateScene') {
@@ -199,18 +305,34 @@ export class PerformanceControllerImpl implements PerformanceController {
     }
   }
 
-  recordUpload(duration: number, direct: boolean): void {
+  recordUpload(duration: number, direct: boolean, status = 0, bytes = 0): void {
+    if (status === 2) {
+      this.skippedUploads++;
+      this.skippedBytes += bytes;
+      return;
+    }
+    if (status === 3) { this.rasterUploads++; this.rasterBytes += bytes; }
+    if (status === 1) { this.staticUploads++; this.staticBytes += bytes; }
+    this.maxFrameUploads = Math.max(this.maxFrameUploads, ++this.frameUploads);
+    this.maxUploadMs = Math.max(this.maxUploadMs, duration);
     this.uploads++;
     if (direct) this.direct++;
     this.uploadMs += duration;
     this.frameUploadMs += duration;
+    this.maxFrameUploadMs = Math.max(this.maxFrameUploadMs, this.frameUploadMs);
   }
 
   private detail(): string {
     const c = this.costs;
     return `scene=${this.scene || 'unknown'} ticks=${this.ticks} maxTickMs=${Math.round(this.longestTick)}` +
       ` active=${Number(this.messageActive)} messageMs=${Math.round(c.message)} drawMs=${Math.round(c.draw)}` +
-      ` measureMs=${Math.round(c.measure)} eventsMs=${Math.round(c.events)} screenMs=${Math.round(c.screen)}`;
+      ` measureMs=${Math.round(c.measure)} eventsMs=${Math.round(c.events)} screenMs=${Math.round(c.screen)}` +
+      ` mapEventsMs=${Math.round(c.mapEvents)} refreshMs=${Math.round(c.refresh)} playerMs=${Math.round(c.player)}` +
+      ` spritesMs=${Math.round(c.sprites)} windowsMs=${Math.round(c.windows)} audioMs=${Math.round(c.audio)}` +
+      ` createMs=${Math.round(c.sceneCreate)} terminateMs=${Math.round(c.terminate)} windowInitMs=${Math.round(c.windowInit)} skinMs=${Math.round(c.skin)}` +
+      ` mapSceneMs=${Math.round(c.mapScene)} mapMainMs=${Math.round(c.mapMain)} mapMs=${Math.round(c.map)} mapLoadMs=${Math.round(c.mapLoad)}` +
+      ` pluginMs=${Math.round(c.plugin)} scriptMs=${Math.round(c.script)} picturesMs=${Math.round(c.pictures)} tintMs=${Math.round(c.tint)}` +
+      ` snapshotMs=${Math.round(c.snapshot)} storageMs=${Math.round(c.storage)}`;
   }
 
   recordFrame(time: number): void {
@@ -223,6 +345,11 @@ export class PerformanceControllerImpl implements PerformanceController {
       if (delta > 25) {
         this.slow++;
         if (this.frameUploadMs >= 8) this.uploadSlowFrames++;
+      }
+      if (this.longestTick > this.maxLogicTick) {
+        this.maxLogicTick = this.longestTick;
+        this.tickAt = Date.now();
+        this.tickDetail = this.detail();
       }
       if (delta > this.longest) {
         this.worstDetail = this.detail();
@@ -238,12 +365,16 @@ export class PerformanceControllerImpl implements PerformanceController {
         this.dialogueDetail = `logicMs=${Math.round(this.frameLogic)} uploadMs=${Math.round(this.frameUploadMs)} ${this.detail()}`;
       }
     }
+    this.frameUploads = 0;
     this.frameUploadMs = 0;
     this.frameSync = this.frameLogic = this.frameChange = this.frameRender = 0;
     this.ticks = this.longestTick = 0;
     this.scene = '';
     this.messageActive = false;
     const c = this.costs;
+    c.sceneCreate = c.terminate = c.windowInit = c.skin = c.map = c.mapMain = c.mapScene = 0;
+    c.plugin = c.script = c.pictures = c.tint = c.mapLoad = 0;
+    c.mapEvents = c.refresh = c.player = c.sprites = c.windows = c.audio = c.snapshot = c.storage = 0;
     c.message = c.draw = c.measure = c.events = c.screen = 0;
     this.previousFrame = time;
   }
@@ -255,6 +386,8 @@ export class PerformanceControllerImpl implements PerformanceController {
     this.monitorId = null;
     this.previousFrame = -1;
     this.frames = this.slow = this.longest = 0;
+    this.rasterUploads = this.rasterBytes = this.staticUploads = this.staticBytes = this.skippedUploads = this.skippedBytes = 0;
+    this.maxUploadMs = this.frameUploads = this.maxFrameUploads = 0;
     this.elapsed = this.uploads = this.direct = this.uploadMs = this.frameUploadMs = this.worstUploadMs = this.uploadSlowFrames = 0;
     let peakJs = 0, peakNative = 0, peakExternal = 0;
     const sw = g.Switch;
@@ -275,49 +408,94 @@ export class PerformanceControllerImpl implements PerformanceController {
         const spike = previousNative > 0 && native >= 0.60 &&
           mem.nativeHeapUsed - previousNative >= 256 * 1048576;
         previousNative = mem.nativeHeapUsed;
+        const imageMiB = mib(mem.imageBytes), canvasMiB = mib(mem.canvasBytes);
+        const pixelPressure = imageMiB + canvasMiB >= 192;
         if (this.vfs) {
-          this.vfs.prefetchPaused = native >= 0.60 || js >= 0.80;
+          this.vfs.prefetchPaused = pixelPressure || native >= 0.60 || js >= 0.80;
           if (this.vfs.prefetchPaused) this.vfs.clearPrefetch();
         }
-        highSamples = js > 0.85 || native > 0.85 ? highSamples + 1 : 0;
+        const renderer = g.Graphics?._app?.renderer ?? g.Graphics?._renderer;
+        const textures = renderer?.textureManager?._managedTextures ?? renderer?.texture?.managedTextures;
+        let pixels = 0;
+        if (Array.isArray(textures)) for (const t of textures) {
+          if (t && !t._glRenderTargets && !t.framebuffer) pixels += (t.realWidth || t.width || 0) * (t.realHeight || t.height || 0);
+        }
+        const textureMiB = mib(pixels * 4);
+        const high = native >= 0.6 || js >= 0.8 || textureMiB >= 128 || pixelPressure;
+        this.queue.pressure(high);
+        this.skins.pressure(high);
+        this.bitmaps.pressure(native, js, textureMiB, imageMiB, canvasMiB);
+        highSamples = js > 0.85 || native >= 0.68 || textureMiB >= 256 ? highSamples + 1 : 0;
         if (cooldown > 0) cooldown--;
         if ((spike || highSamples >= 2) && !cooldown) {
           // Keep active textures and cache identities intact. Pixi's collector
           // considers last use; never clear the global texture lookup table.
-          const renderer = g.Graphics?._app?.renderer ?? g.Graphics?._renderer;
           const gc = renderer?.textureGC;
           if (typeof gc?.run === 'function' && Number.isFinite(gc.maxIdle) && gc.maxIdle > 0) {
             const old = gc.maxIdle;
-            cooldown = 6;
+            cooldown = 30;
             try {
-              gc.maxIdle = Math.min(old, spike ? 300 : 600);
+              gc.maxIdle = Math.min(old, native >= 0.89 ? 60 : native >= 0.8 ? 150 : spike ? 300 : 600);
               gc.run();
               trims++;
             } finally { gc.maxIdle = old; }
           }
         }
         // First snapshot after 5 s, then at most one append per minute.
-        if (samples++ % 12 === 0) {
-          log?.(`[PERF] jsMiB=${mib(mem.usedHeapSize)}/${mib(mem.heapSizeLimit)} nativeMiB=${mib(mem.nativeHeapUsed)}/${mib(mem.nativeHeapTotal)} externalMiB=${mib(mem.externalMemory)} frames=${this.frames} over25ms=${this.slow} worstMs=${Math.round(this.longest)} trims=${trims}` +
+        if (++samples % 60 === 5) {
+          log?.(`[PERF] core=nxjs-mvz jsMiB=${mib(mem.usedHeapSize)}/${mib(mem.heapSizeLimit)} nativeMiB=${mib(mem.nativeHeapUsed)}/${mib(mem.nativeHeapTotal)} externalMiB=${mib(mem.externalMemory)} frames=${this.frames} over25ms=${this.slow} worstMs=${Math.round(this.longest)} trims=${trims}` +
             ` avgMs=${(this.elapsed / Math.max(1, this.frames)).toFixed(2)} uploads=${this.uploads} direct=${this.direct}` +
             ` uploadMs=${Math.round(this.uploadMs)} slowWithUpload8ms=${this.uploadSlowFrames} worstFrameUploadMs=${Math.round(this.worstUploadMs)}` +
+            ` rasterUploads=${this.rasterUploads} rasterBytes=${this.rasterBytes} staticUploads=${this.staticUploads} staticBytes=${this.staticBytes} skippedUploads=${this.skippedUploads} skippedBytes=${this.skippedBytes}` +
+            ` maxFrameUploadMs=${Math.round(this.maxFrameUploadMs)} uploadQueue=${this.queue.size} queuePeak=${this.queue.peak} warmed=${this.queue.warmed} queueMerged=${this.queue.merged} queueDropped=${this.queue.discarded}` +
+            ` maxFrameUploads=${this.maxFrameUploads} maxUploadMs=${Math.round(this.maxUploadMs)}` +
             ` peakJsMiB=${peakJs} peakNativeMiB=${peakNative} peakExternalMiB=${peakExternal}` +
+            ` peakCanvasMiB=${mib(mem.canvasPeakBytes)} bitmapBudgetMiB=${mib(this.bitmaps.budgetBytes)}` +
+            ` directImages=${this.vfs?.directImages ?? 0} directImageBytes=${this.vfs?.directImageBytes ?? 0}` +
+            ` peakImageMiB=${mib(mem.imagePeakBytes)} imageCloses=${mem.imageCloses ?? 0} retiredImageMiB=${mib(mem.imageRetiredBytes)}` +
+            ` expiredBitmaps=${this.bitmaps.expired} cacheDroppedMiB=${mib(this.bitmaps.droppedBytes)} gpuDrops=${this.bitmaps.gpuDrops}` +
+            ` imageMiB=${mib(mem.imageBytes)} canvasMiB=${mib(mem.canvasBytes)} skiaMiB=${mib(mem.skiaBytes)} pcmMiB=${mib(mem.pcmBytes)} textureEstimateMiB=${textureMiB} rasterRetries=${mem.rasterRetries ?? 0}` +
+            ` menuRepeatAvgMs=${Math.round((this.resources?.menuRepeatTotal ?? 0) / Math.max(1, (this.resources?.menuCount ?? 0) - 1))} skinHits=${this.skins.skinHits} paletteHits=${this.skins.paletteHits} reusedContents=${this.skins.reusedContents}` +
+            ` menuCount=${this.resources?.menuCount ?? 0} menuFirstMs=${this.resources?.menuFirst ?? 0} menuMaxMs=${this.resources?.menuMax ?? 0} menuHeapMiB=${this.resources?.menuFirstHeap ?? 0}/${this.resources?.menuLastHeap ?? 0}` +
+            ` menuMs=${this.resources?.menuMs ?? 0} menuDeferred=${this.resources?.deferred ?? 0} menuDemanded=${this.resources?.demanded ?? 0} deferredBacks=${this.resources?.backs ?? 0}` +
+            ` bgmErrors=${this.resources?.failed ?? 0} bgmRetries=${this.resources?.retries ?? 0} bgmRecovered=${this.resources?.recovered ?? 0}` +
             ` syncReads=${this.syncReads} syncMs=${Math.round(this.syncMs)} asyncReads=${this.asyncReads} asyncMaxMs=${Math.round(this.asyncMaxMs)}` +
             ` images=${this.images} sharedImages=${this.sharedImages} imageReadyMaxMs=${Math.round(this.imageMaxMs)}` +
+            ` bitmapHits=${this.bitmaps.hits} bitmapReused=${this.bitmaps.reused} textureReused=${this.bitmaps.resident} bitmapEvicted=${this.bitmaps.evicted}` +
+            ` textureGrace=${this.bitmaps.protectedTextures} idleSlices=${mem.idleSlices ?? 0} idleUs=${mem.idleUs ?? 0} idleMaxUs=${mem.idleMaxUs ?? 0}` +
+            ` bitmapPoolBytes=${this.bitmaps.bytes} fileDecodes=${this.bitmaps.decoded} repeatDecodes=${this.bitmaps.repeats}` +
+            ` widthHits=${this.widthHits} widthMisses=${this.widthMisses}` +
             ` prefetch=${this.vfs?.prefetches ?? 0} prefetchHits=${this.vfs?.prefetchHits ?? 0}` +
+            ` portraitHits=${this.bitmaps.portraitHits} portraitMisses=${this.bitmaps.portraitMisses} weakHits=${this.bitmaps.weakHits}` +
+            ` pictureLoads=${this.pictures.switches} pictureLoadMaxMs=${Math.round(this.pictures.switchMaxMs)} sameTone=${this.pictures.equalTone}` +
             ` gpuTints=${this.pictures.gpu} mergedTints=${this.pictures.merged} rasterTints=${this.pictures.raster}` +
+            ` skinDeferred=${this.skins.deferred} skinPainted=${this.skins.painted} skinMerged=${this.skins.merged}` +
+            ` pacedFrames=${this.mv.paced} queuedTicks=${this.mv.queued} maxTicks=${this.mv.maxTicks} directBlits=${this.mv.directBlits} emptyParts=${this.mv.emptyParts} idlePictures=${this.mv.idlePictures} tintSized=${this.mv.tintSized}` +
+            ` commandCode=${this.commandCode} maxCommandMs=${Math.round(this.slowCommand)}` +
             ` worst[${this.worstDetail}] dialogueMs=${Math.round(this.longestDialogue)} dialogue[${this.dialogueDetail}]` +
-            ` worstSyncMs=${Math.round(this.worstSync)} worstLogicMs=${Math.round(this.worstLogic)} worstChangeMs=${Math.round(this.worstChange)} worstRenderMs=${Math.round(this.worstRender)}` +
+            ` tickEndMs=${this.tickAt} gcEpochMs=${mem.gcEpochMs ?? 0} gcFrame=${mem.gcFrame ?? 0} gcType=${mem.gcType ?? 0} gcFlags=${mem.gcFlags ?? 0}` +
+            ` gcNativeMiB=${mib(mem.gcBefore)}/${mib(mem.gcAfter)} gcJsMiB=${mib(mem.gcJsBefore)}/${mib(mem.gcJsAfter)}` +
+            ` tickFrame[${this.tickDetail}] worstSyncMs=${Math.round(this.worstSync)} worstLogicMs=${Math.round(this.worstLogic)} worstChangeMs=${Math.round(this.worstChange)} worstRenderMs=${Math.round(this.worstRender)}` +
             (typeof mem.gcTotalUs === 'number' ? ` gcCount=${mem.gcCount - previousGcCount} gcMs=${Math.round((mem.gcTotalUs - previousGcUs) / 1000)} sessionMaxGcMs=${Math.round(mem.gcMaxUs / 1000)}` : ''));
           previousGcUs = mem.gcTotalUs ?? 0;
           previousGcCount = mem.gcCount ?? 0;
           this.syncReads = this.asyncReads = this.syncMs = this.asyncMaxMs = 0;
           this.images = this.sharedImages = this.imageMaxMs = 0;
           if (this.vfs) this.vfs.prefetches = this.vfs.prefetchHits = 0;
+          this.widthHits = this.widthMisses = 0;
+          this.maxFrameUploadMs = 0;
+          this.queue.peak = this.queue.size;
+          this.mv.paced = this.mv.maxTicks = this.mv.directBlits = this.mv.emptyParts = this.mv.idlePictures = this.mv.tintSized = 0;
+          this.slowCommand = this.commandCode = this.maxLogicTick = 0;
+          this.tickAt = 0;
+          this.tickDetail = '';
+          this.pictures.switches = this.pictures.switchMaxMs = this.pictures.equalTone = 0;
           this.pictures.gpu = this.pictures.merged = this.pictures.raster = 0;
           this.worstDetail = this.dialogueDetail = '';
           this.longestDialogue = 0;
           this.worstSync = this.worstLogic = this.worstChange = this.worstRender = 0;
+          this.rasterUploads = this.rasterBytes = this.staticUploads = this.staticBytes = this.skippedUploads = this.skippedBytes = 0;
+          this.maxUploadMs = this.frameUploads = this.maxFrameUploads = 0;
           this.elapsed = this.uploads = this.direct = this.uploadMs = this.worstUploadMs = this.uploadSlowFrames = 0;
           peakJs = peakNative = peakExternal = 0;
           this.frames = this.slow = this.longest = trims = 0;
@@ -325,6 +503,6 @@ export class PerformanceControllerImpl implements PerformanceController {
       } catch {
         // An unavailable metric or unsupported Pixi version must not stop play.
       }
-    }, 5000);
+    }, 1000);
   }
 }

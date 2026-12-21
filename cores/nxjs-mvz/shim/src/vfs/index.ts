@@ -25,9 +25,11 @@ export interface CaseInsensitiveVfs {
 
 export class CaseInsensitiveVfsImpl implements CaseInsensitiveVfs {
   private contentRoot = '';
-  private index = new Map<string, string>();
-  // Keep real spellings for exact hits. Never guess between equivalent names.
-  private aliases = new Map<string, string | null>();
+  // One relative spelling per normalized key. Only real collisions need a set.
+  private index = new Map<string, string | Set<string>>();
+  private fileCount = 0;
+  directImages = 0;
+  directImageBytes = 0;
   private readonly fs: RuntimeFs;
   private readonly decryptor: RpgmAssetDecryptor;
 
@@ -40,7 +42,7 @@ export class CaseInsensitiveVfsImpl implements CaseInsensitiveVfs {
     this.contentRoot = contentRoot.replace(/\\/g, '/').replace(/\/+$/, '');
     this.clearPrefetch();
     this.index.clear();
-    this.aliases.clear();
+    this.fileCount = 0;
     this.statFallbacks = 0;
     this.walk(this.contentRoot, '');
   }
@@ -67,24 +69,36 @@ export class CaseInsensitiveVfsImpl implements CaseInsensitiveVfs {
       if (directory) {
         this.walk(absChild, relChild);
       } else {
-        this.index.set(relChild, absChild);
         const alias = relChild.normalize('NFC').toLowerCase();
-        const previous = this.aliases.get(alias);
-        this.aliases.set(alias, previous === undefined || previous === absChild ? absChild : null);
+        const previous = this.index.get(alias);
+        if (previous === undefined) this.index.set(alias, relChild);
+        else if (typeof previous === 'string') {
+          if (previous === relChild) continue;
+          this.index.set(alias, new Set([previous, relChild]));
+        } else {
+          if (previous.has(relChild)) continue;
+          previous.add(relChild);
+        }
+        this.fileCount++;
       }
     }
   }
 
   fontPaths(): string[] {
-    return [...this.index.entries()].filter(([key]) => /^fonts\/[^/]+\.(ttf|ttc|otf)$/i.test(key))
-      .sort(([a], [b]) => {
-        const left = a.toLowerCase(), right = b.toLowerCase();
-        return left < right ? -1 : left > right ? 1 : a < b ? -1 : a > b ? 1 : 0;
-      }).map(([, path]) => path);
+    const paths: string[] = [];
+    for (const [key, value] of this.index) {
+      if (!/^fonts\/[^/]+\.(ttf|ttc|otf)$/.test(key)) continue;
+      if (typeof value === 'string') paths.push(value);
+      else for (const path of value) paths.push(path);
+    }
+    return paths.sort((a, b) => {
+      const left = a.toLowerCase(), right = b.toLowerCase();
+      return left < right ? -1 : left > right ? 1 : a < b ? -1 : a > b ? 1 : 0;
+    }).map(path => joinPosix(this.contentRoot, path));
   }
 
   size(): number {
-    return this.index.size;
+    return this.fileCount;
   }
 
   normalizeRelativePath(relativeOrUrlPath: string): string {
@@ -141,18 +155,17 @@ export class CaseInsensitiveVfsImpl implements CaseInsensitiveVfs {
 
   resolveAssetPath(relativeOrUrlPath: string): string | null {
     const relative = this.relativePath(relativeOrUrlPath);
-    const exact = this.index.get(relative);
-    if (exact) return exact;
     const relLower = relative.normalize('NFC').toLowerCase();
     if (!relLower) return null;
 
-    const direct = this.aliases.get(relLower);
-    if (direct) return direct;
+    const direct = this.index.get(relLower);
+    if (typeof direct === 'string') return joinPosix(this.contentRoot, direct);
+    if (direct?.has(relative)) return joinPosix(this.contentRoot, relative);
 
     // Fallback to encrypted MV/MZ variants if plain `.png`/`.ogg`/`.m4a` was requested
     for (const encCandidate of encryptedCandidatesForPlainPath(relLower)) {
-      const hit = this.aliases.get(encCandidate);
-      if (hit) return hit;
+      const hit = this.index.get(encCandidate);
+      if (typeof hit === 'string') return joinPosix(this.contentRoot, hit);
     }
 
     return null;

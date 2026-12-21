@@ -29,6 +29,9 @@ void main() {
 
 export class PicturePass {
   gpu = 0;
+  equalTone = 0;
+  switches = 0;
+  switchMaxMs = 0;
   merged = 0;
   raster = 0;
   private depth = 0;
@@ -74,6 +77,17 @@ export class PicturePass {
       return shader;
     }
 
+    const load = proto.loadBitmap;
+    if (typeof load === 'function') proto.loadBitmap = function () {
+      const start = performance.now();
+      try { return load.apply(this, arguments); } finally {
+        pass.switches++;
+        pass.switchMaxMs = Math.max(pass.switchMaxMs, performance.now() - start);
+      }
+    };
+    // Skip only the stock setter's no-op case. A plugin setter must still
+    // observe calls. Preserve real transitions and the deferred GPU path.
+    const stockTone = Function.prototype.toString.call(proto.setColorTone).replace(/\s/g, '').includes('if(!this._colorTone.equals(tone)){this._colorTone=tone.clone();this._refresh();}');
     // Keep every logical tone assignment, including calls observed by plugins.
     // Only defer the visual refresh it triggers. Any unrelated refresh (frame,
     // bitmap or blend color) still runs synchronously and supersedes the pending one.
@@ -81,6 +95,13 @@ export class PicturePass {
       const setter = proto[key];
       if (typeof setter !== 'function' || setter !== g.Sprite.prototype[key]) continue;
       proto[key] = function () {
+        const tone = arguments[0];
+        if (stockTone && key === 'setColorTone' && Array.isArray(tone) && tone.length === 4 &&
+            this._colorTone?.length === 4 && this._colorTone[0] === tone[0] && this._colorTone[1] === tone[1] &&
+            this._colorTone[2] === tone[2] && this._colorTone[3] === tone[3]) {
+          pass.equalTone++;
+          return;
+        }
         if (!pass.depth) return setter.apply(this, arguments);
         const previous = changing;
         changing = this;
