@@ -1,0 +1,221 @@
+--- a/source/image.h
++++ b/source/image.h
+@@ -36,6 +36,7 @@
+ 	enum ImageFormat format;
+ 	size_t decoded_bytes;
+ 	u32 generation;
++	uint64_t pixel_serial;
+ 	void *cached_sk_image; // sk_sp<SkImage>* — lazily built in canvas.cc
+ } nx_image_t;
+ 
+--- a/source/image.cc
++++ b/source/image.cc
+@@ -174,6 +174,10 @@
+ 		data->decoded.data = nullptr;
+ 		img->decoded_bytes = size_t(img->width) * img->height * 4;
+ 		nx_images += img->decoded_bytes;
++		// Assigned only on successful main-thread publication. Pointer reuse
++		// after GC or a second decode cannot turn into a false upload hit.
++		static uint64_t serial = 0;
++		img->pixel_serial = ++serial;
+ 	}
+ 	data->image_val.Reset();
+ 	data->buffer_val.Reset();
+--- a/source/webgl.cc
++++ b/source/webgl.cc
+@@ -23,6 +23,10 @@
+  *     view so a short buffer can't make the driver read/write out of bounds.
+  */
+ #include "webgl.h"
++#include "image.h"
++#include "include/core/SkImage.h"
++#include "include/core/SkPixmap.h"
++#include <memory>
+ #include "nxrpg_fps_overlay.hpp"
+ 
+ extern bool nxrpg_show_fps;
+@@ -79,7 +83,14 @@
+ 	uint8_t kind;
+ };
+ 
++// A collision only drops an optimization. Never retain GL wrappers, images
++// or pixels here. Only freshly generated names may enter the table.
++struct UploadStamp {
++	GLuint id = 0;
++	uint64_t serial = 0;
++};
+ struct WebGLState {
++	UploadStamp uploads[512]{};
+ 	EGLDisplay dpy = EGL_NO_DISPLAY;
+ 	EGLSurface surf = EGL_NO_SURFACE;
+ 	EGLContext ctx = EGL_NO_CONTEXT;
+@@ -112,6 +123,7 @@
+ 		obj->SetPrototype(iso->GetCurrentContext(), st->protos[kind].Get(iso))
+ 		    .Check();
+ 	}
++	if (st && kind == K_TEXTURE && id) st->uploads[id % 512] = {id, 0};
+ 	GLObj *o = new GLObj{id, sync, loc, kind};
+ 	nx::Wrap<GLObj>(iso, obj, o, free_gl_obj);
+ 	return obj;
+@@ -639,7 +651,14 @@
+ DELETE_OBJ(w_delete_buffer, glDeleteBuffers)
+ DELETE_OBJ(w_delete_framebuffer, glDeleteFramebuffers)
+ DELETE_OBJ(w_delete_renderbuffer, glDeleteRenderbuffers)
+-DELETE_OBJ(w_delete_texture, glDeleteTextures)
++FN(w_delete_texture) {
++	GUARD();
++	auto *o = get_gl_obj(info[0]);
++	if (!o || !o->id) return;
++	st->uploads[o->id % 512] = {};
++	glDeleteTextures(1, &o->id);
++	o->id = 0;
++}
+ DELETE_OBJ(w_delete_query, glDeleteQueries)
+ DELETE_OBJ(w_delete_sampler, glDeleteSamplers)
+ DELETE_OBJ(w_delete_transform_feedback, glDeleteTransformFeedbacks)
+@@ -1101,9 +1120,74 @@
+ // texImage2D / texSubImage2D with an ArrayBufferView | null | PBO-offset
+ // source. The TS wrapper normalizes TexImageSource objects (ImageData, Image,
+ // ImageBitmap, canvases) into the ArrayBufferView form before calling this.
++static void invalidate_upload(GLenum target) {
++	if (target != GL_TEXTURE_2D) return;
++	GLint id = 0;
++	glGetIntegerv(GL_TEXTURE_BINDING_2D, &id);
++	st->uploads[GLuint(id) % 512].serial = 0;
++}
++
++// Pixi's premultiplied level-zero RGBA path only. Convert BGRA directly
++// into one transient buffer, without a second surface and alpha round trip.
++// 0 = use standard conversion, 1 = submitted, 2 = identical full update.
++FN(w_upload_image) {
++	GUARD();
++	if (info.Length() != 2 || !st->unpack_premultiply || st->unpack_flip_y ||
++	    st->unpack_row_length || st->unpack_alignment != 4) return;
++	auto *img = nx_get_image(info.GetIsolate(), info[0]);
++	if (!img || !img->decoded_bytes || !img->pixel_serial) return;
++	GLint id = 0, pbo = 0, x = 0, y = 0;
++	glGetIntegerv(GL_TEXTURE_BINDING_2D, &id);
++	glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &pbo);
++	glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &x);
++	glGetIntegerv(GL_UNPACK_SKIP_ROWS, &y);
++	if (!id || pbo || x || y) return;
++	auto &stamp = st->uploads[GLuint(id) % 512];
++	const bool sub = info[1]->IsTrue();
++	if (sub && stamp.id == GLuint(id) && stamp.serial == img->pixel_serial) {
++		info.GetReturnValue().Set(2);
++		return;
++	}
++	const uint8_t *src = img->data;
++	SkPixmap pm;
++	if (!src && img->cached_sk_image) {
++		auto &image = *static_cast<sk_sp<SkImage> *>(img->cached_sk_image);
++		if (!image->peekPixels(&pm) || pm.colorType() != kBGRA_8888_SkColorType ||
++		    pm.rowBytes() != size_t(img->width) * 4) return;
++		src = static_cast<const uint8_t *>(pm.addr());
++	}
++	if (!src) return;
++	std::unique_ptr<uint8_t, decltype(&free)> rgba(
++	    static_cast<uint8_t *>(malloc(img->decoded_bytes)), free);
++	if (!rgba) return;
++	auto *dst = rgba.get();
++	for (size_t i = 0; i < img->decoded_bytes; i += 4) {
++		dst[i] = src[i + 2];
++		dst[i + 1] = src[i + 1];
++		dst[i + 2] = src[i];
++		dst[i + 3] = src[i + 3];
++	}
++	stamp.serial = 0;
++	if (sub)
++		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, img->width, img->height,
++		                GL_RGBA, GL_UNSIGNED_BYTE, dst);
++	else
++		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, img->width, img->height, 0,
++		             GL_RGBA, GL_UNSIGNED_BYTE, dst);
++	// Only a successful full definition proves the allocated extent. Leave
++	// ordinary GL errors visible through the existing WebGL error queue.
++	if (!sub && stamp.id == GLuint(id) && st->synthetic_error == GL_NO_ERROR) {
++		GLenum err = glGetError();
++		if (err == GL_NO_ERROR) stamp.serial = img->pixel_serial;
++		else record_error(err);
++	}
++	info.GetReturnValue().Set(1);
++}
++
+ static void tex_image_2d_common(const FunctionCallbackInfo<Value> &info,
+                                 bool sub) {
+ 	GUARD();
++	invalidate_upload(a_u32(info, 0));
+ 	GLenum target = a_u32(info, 0);
+ 	GLint level = a_i32(info, 1);
+ 	GLint p2 = a_i32(info, 2); // internalformat (tex) / xoffset (sub)
+@@ -1231,6 +1315,7 @@
+ 
+ FN(w_tex_storage_2d) {
+ 	GUARD();
++	invalidate_upload(a_u32(info, 0));
+ 	glTexStorage2D(a_u32(info, 0), a_i32(info, 1), a_u32(info, 2),
+ 	               a_i32(info, 3), a_i32(info, 4));
+ }
+@@ -1242,12 +1327,14 @@
+ 
+ FN(w_copy_tex_image_2d) {
+ 	GUARD();
++	invalidate_upload(a_u32(info, 0));
+ 	glCopyTexImage2D(a_u32(info, 0), a_i32(info, 1), a_u32(info, 2),
+ 	                 a_i32(info, 3), a_i32(info, 4), a_i32(info, 5),
+ 	                 a_i32(info, 6), a_i32(info, 7));
+ }
+ FN(w_copy_tex_sub_image_2d) {
+ 	GUARD();
++	invalidate_upload(a_u32(info, 0));
+ 	glCopyTexSubImage2D(a_u32(info, 0), a_i32(info, 1), a_i32(info, 2),
+ 	                    a_i32(info, 3), a_i32(info, 4), a_i32(info, 5),
+ 	                    a_i32(info, 6), a_i32(info, 7));
+@@ -1263,6 +1350,7 @@
+ //   srcData[, srcOffset, srcLengthOverride]) or (..., imageSize, offset)
+ FN(w_compressed_tex_image_2d) {
+ 	GUARD();
++	invalidate_upload(a_u32(info, 0));
+ 	GLenum target = a_u32(info, 0);
+ 	GLint level = a_i32(info, 1);
+ 	GLenum internalformat = a_u32(info, 2);
+@@ -1293,6 +1381,7 @@
+ }
+ FN(w_compressed_tex_sub_image_2d) {
+ 	GUARD();
++	invalidate_upload(a_u32(info, 0));
+ 	GLenum target = a_u32(info, 0);
+ 	GLint level = a_i32(info, 1);
+ 	GLint xo = a_i32(info, 2), yo = a_i32(info, 3);
+@@ -1400,11 +1489,15 @@
+ }
+ FN(w_framebuffer_texture_2d) {
+ 	GUARD();
++	// Never deduplicate render targets, even after detaching.
++	st->uploads[obj_id(info[3]) % 512] = {};
+ 	glFramebufferTexture2D(a_u32(info, 0), a_u32(info, 1), a_u32(info, 2),
+ 	                       obj_id(info[3]), a_i32(info, 4));
+ }
+ FN(w_framebuffer_texture_layer) {
+ 	GUARD();
++	// Never deduplicate render targets, even after detaching.
++	st->uploads[obj_id(info[2]) % 512] = {};
+ 	glFramebufferTextureLayer(a_u32(info, 0), a_u32(info, 1), obj_id(info[2]),
+ 	                          a_i32(info, 3), a_i32(info, 4));
+ }
+@@ -2535,6 +2628,7 @@
+ 	}
+ 	st->width = w;
+ 	st->height = h;
++	for (auto &entry : st->uploads) entry = {};
+ 	st->active = true;
+ 	st->dirty = false;
+ 	st->draw_fbo = 0;
+@@ -2788,6 +2882,7 @@
+ 	    {"stencilMaskSeparate", w_stencil_mask_separate, 2},
+ 	    {"stencilOp", w_stencil_op, 3},
+ 	    {"stencilOpSeparate", w_stencil_op_separate, 4},
++	    {"nxrpgUploadImage", w_upload_image, 2},
+ 	    {"texImage2D", w_tex_image_2d, 9},
+ 	    {"texImage3D", w_tex_image_3d, 10},
+ 	    {"texParameterf", w_tex_parameterf, 3},

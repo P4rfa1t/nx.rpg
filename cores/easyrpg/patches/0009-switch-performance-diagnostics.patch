@@ -1,0 +1,59 @@
+diff --git a/src/graphics.cpp b/src/graphics.cpp
+index f19c4b0..3ec2fbf 100644
+--- a/src/graphics.cpp
++++ b/src/graphics.cpp
+@@ -31,6 +31,44 @@
+ #include "baseui.h"
+ #include "game_clock.h"
+ 
++#ifdef __SWITCH__
++#include <malloc.h>
++#include <cstdio>
++#include <algorithm>
++extern std::string nxGlyphLog;
++
++namespace {
++void NxPerfFrame() {
++	using Clock = std::chrono::steady_clock;
++	static auto previous = Clock::now();
++	static auto interval = previous;
++	static bool first = true;
++	static unsigned long long frames = 0, over = 0, peak = 0;
++	static double sum = 0, worst = 0;
++	const auto now = Clock::now();
++	const double ms = std::chrono::duration<double, std::milli>(now - previous).count();
++	previous = now;
++	++frames;
++	over += ms > 25.0;
++	sum += ms;
++	worst = std::max(worst, ms);
++	const auto used = static_cast<unsigned long long>(mallinfo().uordblks);
++	peak = std::max(peak, used);
++	if (now - interval < (first ? std::chrono::seconds(5) : std::chrono::seconds(60))) return;
++	if (!nxGlyphLog.empty()) {
++		if (FILE* fp = std::fopen(nxGlyphLog.c_str(), "a")) {
++			std::fprintf(fp, "[PERF] core=easyrpg frames=%llu over25ms=%llu avgMs=%.3f worstMs=%.0f nativeMiB=%llu/NA peakNativeMiB=%llu\n", frames, over, sum / frames, worst, used / 1048576, peak / 1048576);
++			std::fclose(fp);
++		}
++	}
++	first = false;
++	interval = now;
++	frames = over = 0;
++	sum = worst = 0;
++}
++}
++#endif
++
+ using namespace std::chrono_literals;
+ 
+ namespace Graphics {
+@@ -63,6 +101,9 @@ void Graphics::Quit() {
+ }
+ 
+ void Graphics::Update() {
++#ifdef __SWITCH__
++	NxPerfFrame();
++#endif
+ 	fps_overlay->SetDrawFps(DisplayUi->RenderFps());
+ 
+ 	//Update Graphics:

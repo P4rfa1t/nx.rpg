@@ -1,6 +1,6 @@
 # cores/easyrpg — EasyRPG Player 核心适配层
 
-- **上游锁定基线**：`EasyRPG/Player` @ `a99ca834b8560f6a39a4df5de2d3972523ba2f30`（见 `third_party/upstreams.lock.json`）
+- **上游锁定基线**：`EasyRPG/Player` @ `79bf7b00b9a7dc1d349f220b017f868f6f718375`（见 `third_party/upstreams.lock.json`）
 - **上游 Switch 原生后端**：
   - 图形：`src/platform/switch/ui.cpp`（原生 EGL / OpenGL + `glad`，内嵌 `resources/switch/touch_ui.png`）
   - 音频：`src/platform/switch/audio.cpp`（原生 `libnx` `audout`，48 kHz 立体声 16-bit PCM 双缓冲工作线程）

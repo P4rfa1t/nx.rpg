@@ -1,0 +1,41 @@
+--- a/source/native_budget.h
++++ b/source/native_budget.h
+@@ -11,3 +11,4 @@
+ uint8_t *nx_raster_alloc(v8::Isolate *iso, size_t bytes);
+ inline size_t nx_idle_slices = 0, nx_idle_us = 0, nx_idle_max_us = 0;
+ inline size_t nx_frame_number = 0;
++inline size_t nx_image_peak = 0, nx_image_closes = 0, nx_image_retired = 0;
+--- a/source/image.cc
++++ b/source/image.cc
+@@ -25,6 +25,11 @@
+ 	// vs. freeing `data` below doesn't strictly matter since the cache owns its
+ 	// own copy, but release it up front to keep teardown tidy.
+ 	nx_image_release_cache(image);
++	// Count ownership retirement once. Skia may still retain a GPU copy.
++	if (image->decoded_bytes) {
++		++nx_image_closes;
++		nx_image_retired += image->decoded_bytes;
++	}
+ 	nx_images -= image->decoded_bytes;
+ 	image->decoded_bytes = 0;
+ 	++image->generation;
+@@ -174,6 +179,7 @@
+ 		data->decoded.data = nullptr;
+ 		img->decoded_bytes = size_t(img->width) * img->height * 4;
+ 		nx_images += img->decoded_bytes;
++		if (nx_images > nx_image_peak) nx_image_peak = nx_images;
+ 		// Assigned only on successful main-thread publication. Pointer reuse
+ 		// after GC or a second decode cannot turn into a false upload hit.
+ 		static uint64_t serial = 0;
+--- a/source/memory.cc
++++ b/source/memory.cc
+@@ -80,6 +80,9 @@
+ 	set("gcTotalUs", gc_total_us);
+ 	set("gcMaxUs", sample.us);
+ 	set("imageBytes", nx_images);
++	set("imagePeakBytes", nx_image_peak);
++	set("imageCloses", nx_image_closes);
++	set("imageRetiredBytes", nx_image_retired);
+ 	set("canvasBytes", nx_rasters);
+ 	set("pcmBytes", nx_pcm.load());
+ 	set("skiaBytes", nx_skia_budget(0));

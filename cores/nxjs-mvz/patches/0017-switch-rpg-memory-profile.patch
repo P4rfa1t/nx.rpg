@@ -1,0 +1,164 @@
+--- a/source/main.cc
++++ b/source/main.cc
+@@ -695,12 +695,12 @@
+ 		break;
+ 	}
+ 	// Resolve the GPU resource-cache budget (MiB; 0 = leave Skia's default).
+-	// AUTO: 512 MiB in full-memory mode (ample headroom for a texture-heavy
+-	// app's working set), Skia default in applet mode (tight RAM — a big cache
++	// AUTO: Pixi manages its own GL textures. Bound the separate Skia 2D
++	// cache to 96 MiB, Skia default in applet mode (tight RAM — a big cache
+ 	// would starve Mesa). An explicit `[renderer] gpu_cache` overrides.
+ 	uint32_t gpu_cache_mib = ctx->config.gpu_cache_mib;
+ 	if (gpu_cache_mib == NX_GPU_CACHE_AUTO)
+-		gpu_cache_mib = g_tight_memory ? 0u : 512u;
++		gpu_cache_mib = g_tight_memory ? 0u : 96u;
+ 	sk_sp<SkSurface> gpu =
+ 	    want_gpu ? nx_skia_gpu_screen_init(width, height, /*samples=*/4,
+ 	                                       gpu_cache_mib)
+@@ -1598,9 +1598,12 @@
+ 	// Socket buffers: start from the regime-selected base, then apply any
+ 	// [socket] overrides from nxjs.ini (clamped + logged).
+ 	SocketInitConfig socket_cfg =
+-	    tight_memory ? s_socketInitConfigLean : s_socketInitConfigFull;
++	    s_socketInitConfigLean; // SD assets, libuv wakeups and plugin requests
+ 	nx_config_apply_socket(&socket_cfg, &nx_ctx->config, tight_memory);
+ 	g_effective_socket_cfg = socket_cfg;
++	fprintf(stderr, "[nx.rpg] lean sockets rx=%u tx=%u efficiency=%u\n",
++	        unsigned(socket_cfg.tcp_rx_buf_size), unsigned(socket_cfg.tcp_tx_buf_size),
++	        unsigned(socket_cfg.sb_efficiency));
+ 	rc = socketInitialize(&socket_cfg);
+ 	if (R_FAILED(rc))
+ 		diagAbortWithResult(rc);
+@@ -1691,7 +1694,7 @@
+ 	// that didn't fit; a ~5s render-loop freeze as the heap gradually exhausted).
+ 	//
+ 	// So pick the WASM headroom by regime unless the app overrides it:
+-	//   - application mode: 64 MiB (WASM works out of the box).
++	//   - application mode: 32 MiB for RPG Maker plugins (64 via wasm=on).
+ 	//   - applet mode: 0 (WASM is opt-in via [v8] code_headroom_mb / wasm=on;
+ 	//     applet can't afford the dual-mapped headroom by default).
+ 	// 0 headroom => 64 MiB arena (V8's minimum code range; cannot go lower).
+@@ -1699,7 +1702,7 @@
+ 	if (can_jit) {
+ 		headroom_mb = nx_ctx->config.code_headroom_mb;
+ 		if (headroom_mb == NX_CODE_HEADROOM_AUTO)
+-			headroom_mb = tight_memory ? 0u : 64u;
++			headroom_mb = tight_memory ? 0u : 32u;
+ 		horizon_mman_set_code_budget(headroom_mb, 0);
+ 		fprintf(stderr, "[v8] code arena: WASM headroom = %u MiB%s\n",
+ 		        headroom_mb,
+--- a/source/native_budget.h
++++ b/source/native_budget.h
+@@ -11,4 +11,9 @@
+ uint8_t *nx_raster_alloc(v8::Isolate *iso, size_t bytes);
+ inline size_t nx_idle_slices = 0, nx_idle_us = 0, nx_idle_max_us = 0;
+ inline size_t nx_frame_number = 0;
++inline size_t nx_canvas_peak = 0;
++inline void nx_track_raster(size_t bytes) {
++	nx_rasters += bytes;
++	if (nx_rasters > nx_canvas_peak) nx_canvas_peak = nx_rasters;
++}
+ inline size_t nx_image_peak = 0, nx_image_closes = 0, nx_image_retired = 0;
+--- a/source/canvas.cc
++++ b/source/canvas.cc
+@@ -317,7 +317,7 @@
+ 			return;
+ 		}
+ 		canvas->data = buffer;
+-		if (!reuse) nx_rasters += buf_size;
++		if (!reuse) nx_track_raster(buf_size);
+ 		canvas->raster_bytes = buf_size;
+ 		canvas->surface =
+ 		    make_raster_surface(buffer, canvas->width, canvas->height);
+@@ -2124,7 +2124,7 @@
+ 	canvas->magic = NX_CANVAS_MAGIC;
+ 	canvas->width = width;
+ 	canvas->height = height;
+-	nx_rasters += buf_size;
++	nx_track_raster(buf_size);
+ 	canvas->raster_bytes = buf_size;
+ 	canvas->data = buffer;
+ 	canvas->surface_dirty = false;
+--- a/source/memory.cc
++++ b/source/memory.cc
+@@ -84,6 +84,7 @@
+ 	set("imageCloses", nx_image_closes);
+ 	set("imageRetiredBytes", nx_image_retired);
+ 	set("canvasBytes", nx_rasters);
++	set("canvasPeakBytes", nx_canvas_peak);
+ 	set("pcmBytes", nx_pcm.load());
+ 	set("skiaBytes", nx_skia_budget(0));
+ 	set("rasterRetries", nx_retries);
+--- a/packages/runtime/src/image.ts
++++ b/packages/runtime/src/image.ts
+@@ -37,6 +37,17 @@
+  * ```
+  */
+ export class Image extends EventTarget {
++	// Consume a private VFS buffer. Never expose the decoder's working
++	// store while its native worker reads it. Older V8 can copy instead.
++	static async nxrpgDecode(input: ArrayBuffer): Promise<Image> {
++		const bytes = typeof input.transfer === 'function' ? input.transfer() : input.slice(0);
++		const image = new Image();
++		_(image).complete = false;
++		await $.imageDecode(image, bytes);
++		_(image).complete = true;
++		return image;
++	}
++
+ 	declare onload: ((this: Image, ev: Event) => any) | null;
+ 	declare onerror: ((this: Image, ev: ErrorEvent) => any) | null;
+ 	declare decoding: 'async' | 'sync' | 'auto';
+--- a/packages/runtime/src/console.ts
++++ b/packages/runtime/src/console.ts
+@@ -156,6 +156,7 @@
+ 	 * re-read `console.canvas` afterward.
+ 	 */
+ 	get canvas(): OffscreenCanvas {
++		this.showPending();
+ 		// The per-frame present keeps the GLOBAL console's terminal pixels
+ 		// current after an app takes over the screen, but only once the app
+ 		// has shown interest by reading `console.canvas` (otherwise the eager
+@@ -200,7 +201,23 @@
+ 	 *
+ 	 * @param s The text to print to the console.
+ 	 */
++	// Plugin startup logs must not claim the screen before Pixi chooses GL.
++	// Keep a bounded tail for explicit console use and uncaught errors.
++	#pending = '';
++	#visible = false;
++	showPending() {
++		if (!this.#isGlobal || this.#visible) return;
++		this.#visible = true;
++		const tail = this.#pending;
++		this.#pending = '';
++		if (tail) this.print(tail);
++	}
++
+ 	print = (s: string) => {
++		if (this.#isGlobal && !this.#visible) {
++			this.#pending = (this.#pending + String(s)).slice(-8192);
++			return;
++		}
+ 		// Prefer the canvas-backed terminal; fall back to the native libnx
+ 		// console ($.print) when it's unavailable (early boot before the font
+ 		// loads, or the host test binary with no display).
+--- a/packages/runtime/src/index.ts
++++ b/packages/runtime/src/index.ts
+@@ -334,6 +334,7 @@
+ 	});
+ 	dispatchEvent(ev);
+ 	if (ev.defaultPrevented) return 0;
++	console.showPending();
+ 	console.error('Uncaught', e);
+ 	console.log('\nPress + to exit');
+ 	return 1;
+@@ -347,6 +348,7 @@
+ 	});
+ 	dispatchEvent(ev);
+ 	if (ev.defaultPrevented) return 0;
++	console.showPending();
+ 	console.error('Uncaught (in promise)', r);
+ 	console.log('\nPress + to exit');
+ 	return 1;

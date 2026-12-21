@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-11-24",
+  "updatedAt": "2026-12-20",
   "cores": {
     "easyrpg": {
       "name": "EasyRPG Player",
       "repoUrl": "https://github.com/EasyRPG/Player.git",
       "branch": "master",
-      "commit": "a99ca834b8560f6a39a4df5de2d3972523ba2f30",
+      "commit": "79bf7b00b9a7dc1d349f220b017f868f6f718375",
       "checkoutDir": "third_party/EasyRPG-Player",
       "patchSeries": "cores/easyrpg/patches/SERIES",
       "license": "GPL-3.0-or-later",
@@ -18,7 +18,7 @@
       "name": "nx.js",
       "repoUrl": "https://github.com/TooTallNate/nx.js.git",
       "branch": "main",
-      "commit": "462203af39179fb630ae7fe981f3361b7147cdfb",
+      "commit": "1f0e898b79550433ab9761f141a44943e571da54",
       "checkoutDir": "third_party/nx.js",
       "patchSeries": "cores/nxjs-mvz/patches/SERIES",
       "license": "MIT",

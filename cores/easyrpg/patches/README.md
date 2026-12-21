@@ -1,6 +1,6 @@
 # EasyRPG Player 补丁队列精确规格
 
-基于上游 `EasyRPG/Player` 提交 `a99ca834b8560f6a39a4df5de2d3972523ba2f30` 源码审计，制定以下 3 个外科手术式补丁：
+基于上游 `EasyRPG/Player` 提交 `79bf7b00b9a7dc1d349f220b017f868f6f718375` 源码审计，制定以下 3 个外科手术式补丁：
 
 ---
 

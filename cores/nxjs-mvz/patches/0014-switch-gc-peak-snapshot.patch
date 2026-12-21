@@ -1,0 +1,82 @@
+--- a/source/native_budget.h
++++ b/source/native_budget.h
+@@ -10,3 +10,4 @@
+ void nx_budget_tick(v8::Isolate *iso, bool shutdown = false);
+ uint8_t *nx_raster_alloc(v8::Isolate *iso, size_t bytes);
+ inline size_t nx_idle_slices = 0, nx_idle_us = 0, nx_idle_max_us = 0;
++inline size_t nx_frame_number = 0;
+--- a/source/main.cc
++++ b/source/main.cc
+@@ -2009,6 +2009,7 @@
+ 		// an exit signal when NOT driving a GPU surface (legacy framebuffer apps
+ 		// rely on it to detect an OS-initiated close).
+ 		while (is_running) {
++			++nx_frame_number;
+ 			const uint64_t frame_start_ns = uv_hrtime();
+ 			bool applet_active = appletMainLoop();
+ 			// When the screen is GPU-backed, EGL owns the NWindow and
+--- a/source/memory.cc
++++ b/source/memory.cc
+@@ -17,14 +17,37 @@
+ using Clock = std::chrono::steady_clock;
+ Clock::time_point gc_start;
+ size_t gc_count = 0, gc_total_us = 0, gc_max_us = 0;
+-void gc_begin(Isolate *, GCType, GCCallbackFlags) {
++// Fixed snapshots, no JS handles or logging inside collection callbacks.
++struct GCSample {
++	size_t us, frame, epochMs, type, flags, before, after, jsBefore, jsAfter;
++};
++GCSample current{}, longest{};
++void gc_begin(Isolate *iso, GCType type, GCCallbackFlags flags) {
++	HeapStatistics stats;
++	iso->GetHeapStatistics(&stats);
++	current = {};
++	current.frame = nx_frame_number;
++	current.type = size_t(type);
++	current.flags = size_t(flags);
++	current.before = size_t(mallinfo().uordblks);
++	current.jsBefore = stats.used_heap_size();
++	current.epochMs = std::chrono::duration_cast<std::chrono::milliseconds>(
++	    std::chrono::system_clock::now().time_since_epoch()).count();
+ 	gc_start = Clock::now();
+ }
+-void gc_end(Isolate *, GCType, GCCallbackFlags) {
++void gc_end(Isolate *iso, GCType, GCCallbackFlags) {
+ 	const size_t us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - gc_start).count();
+ 	++gc_count;
+ 	gc_total_us += us;
+ 	if (us > gc_max_us) gc_max_us = us;
++	if (us > longest.us) {
++		HeapStatistics stats;
++		iso->GetHeapStatistics(&stats);
++		longest = current;
++		longest.us = us;
++		longest.after = size_t(mallinfo().uordblks);
++		longest.jsAfter = stats.used_heap_size();
++	}
+ }
+ 
+ 
+@@ -41,12 +64,21 @@
+ 		         Number::New(iso, static_cast<double>(v)))
+ 		    .Check();
+ 	};
++	const auto sample = longest;
++	set("gcFrame", sample.frame);
++	set("gcEpochMs", sample.epochMs);
++	set("gcType", sample.type);
++	set("gcFlags", sample.flags);
++	set("gcBefore", sample.before);
++	set("gcAfter", sample.after);
++	set("gcJsBefore", sample.jsBefore);
++	set("gcJsAfter", sample.jsAfter);
+ 	set("gcCount", gc_count);
+ 	set("idleSlices", nx_idle_slices);
+ 	set("idleUs", nx_idle_us);
+ 	set("idleMaxUs", nx_idle_max_us);
+ 	set("gcTotalUs", gc_total_us);
+-	set("gcMaxUs", gc_max_us);
++	set("gcMaxUs", sample.us);
+ 	set("imageBytes", nx_images);
+ 	set("canvasBytes", nx_rasters);
+ 	set("pcmBytes", nx_pcm.load());

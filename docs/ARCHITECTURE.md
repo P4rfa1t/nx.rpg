@@ -74,7 +74,7 @@ Switch Homebrew 环境（Atmosphère `hbmenu` / `nro` loader）提供 `libnx` �
 
 | 子系统 | EasyRPG Player (`easyrpg.nro`) | nx.js + Shim (`nxjs-mvz.nro`) | mkxp-z (`mkxp-z.nro`) |
 | :--- | :--- | :--- | :--- |
-| **锁定上游提交** | `a99ca834...` (`master`) | `462203af...` (`main`) | `a8f9d9ee...` (`dev`, v2.4.2) |
+| **锁定上游提交** | `79bf7b00...` (`master`) | `1f0e898b...` (`main`) | `a8f9d9ee...` (`dev`, v2.4.2) |
 | **图形渲染后端** | **原生 EGL / OpenGL + `glad`**（`src/platform/switch/ui.cpp`） | **Skia GPU（Canvas2D）+ 原生 GLES3（WebGL2）**（`screen` 单上下文切换） | **SDL2 + Mesa EGL / OpenGL ES 2**（`gfx_backend=gles`） |
 | **音频输出后端** | **原生 `libnx` `audout`**（48 kHz 16-bit 双缓冲线程）+ WildMIDI/FluidSynth/FMMidi | **Web Audio API + FFmpeg + `audren`** | **OpenAL Soft** + `SDL_sound` + Ogg/Vorbis + FluidSynth |
 | **脚本/逻辑虚拟机** | C++ LCF 事件解释器（`liblcf >= 0.8.1`） | **V8 JavaScript 引擎**（`>= 15.0.243-9`）+ WebAssembly | **Ruby MRI 3.1**（静态链接 `libruby-static.a` + `arm64` 协程） |

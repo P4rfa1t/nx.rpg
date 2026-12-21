@@ -1,4 +1,4 @@
-# Patch series for TooTallNate/nx.js @ 462203af39179fb630ae7fe981f3361b7147cdfb
+# Patch series for TooTallNate/nx.js @ 1f0e898b79550433ab9761f141a44943e571da54
 0001-applet-bind-env-set-next-load.patch
 0002-switch-log-to-nxrpg-logs-dir.patch
 0003-switch-frame-presentation.patch
@@ -8,3 +8,11 @@
 0007-switch-glyph-fallback.patch
 0008-switch-render-upload-and-frame-cost.patch
 0009-switch-reuse-raster-pixels.patch
+0010-switch-cache-short-text-runs.patch
+0011-switch-native-budget.patch
+0012-switch-static-texture-upload.patch
+0013-switch-v8-idle-slices.patch
+0014-switch-gc-peak-snapshot.patch
+0015-switch-direct-raster-upload.patch
+0016-switch-image-lifetime-metrics.patch
+0017-switch-rpg-memory-profile.patch

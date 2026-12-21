@@ -1,4 +1,4 @@
-# Patch series for EasyRPG/Player @ a99ca834b8560f6a39a4df5de2d3972523ba2f30
+# Patch series for EasyRPG/Player @ 79bf7b00b9a7dc1d349f220b017f868f6f718375
 # Lines starting with '#' are comments; active .patch filenames are listed in apply order.
 
 0001-switch-nxrpg-manifest-and-chainload.patch
@@ -9,3 +9,5 @@
 0006-switch-per-game-controls.patch
 0007-switch-glyph-fallback.patch
 0008-switch-touch-mouse.patch
+0009-switch-performance-diagnostics.patch
+0010-switch-portlibs-ini-compatibility.patch

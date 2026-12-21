@@ -1,0 +1,555 @@
+--- a/source/audio.cc
++++ b/source/audio.cc
+@@ -17,6 +17,7 @@
+ #include "audio-sink.h"
+ #include "error.h"
+ #include "media-decoder.h"
++#include "native_budget.h"
+ #include "util.h"
+ #include "wrap.h"
+ #include <stdlib.h>
+@@ -382,6 +383,7 @@
+ // ---------------------------------------------------------------------------
+ 
+ struct decode_audio_t {
++	~decode_audio_t() { for (auto *channel : channels) free(channel); }
+ 	const char *err_str = nullptr;
+ 	char err_buf[256] = {};
+ 	uint8_t *input = nullptr;
+@@ -420,9 +422,10 @@
+ 	                   : data->num_channels;
+ 	Local<Array> channel_data = Array::New(iso, channels);
+ 	for (int c = 0; c < channels; c++) {
++		nx_pcm += size_t(data->length) * sizeof(float);
+ 		std::unique_ptr<BackingStore> bs = ArrayBuffer::NewBackingStore(
+ 		    data->channels[c], (size_t)data->length * sizeof(float),
+-		    [](void *p, size_t, void *) { free(p); }, nullptr);
++		    [](void *p, size_t bytes, void *) { nx_pcm -= bytes; free(p); }, nullptr);
+ 		data->channels[c] = nullptr; // ownership moved to the ArrayBuffer
+ 		Local<ArrayBuffer> ab = ArrayBuffer::New(iso, std::move(bs));
+ 		channel_data->Set(context, c, ab).Check();
+--- a/source/canvas.cc
++++ b/source/canvas.cc
+@@ -16,6 +16,8 @@
+ #include "font.h"
+ #include "path2d.h"
+ #include "image.h"
++#include "native_budget.h"
++#include <turbojpeg.h>
+ #include "util.h"
+ #include "wrap.h"
+ #include <alloca.h>
+@@ -285,6 +287,8 @@
+ 	context->ctx = nullptr;
+ 	canvas->surface.reset();
+ 	if (canvas->data && !reuse) {
++		nx_rasters -= canvas->raster_bytes;
++		canvas->raster_bytes = 0;
+ 		free(canvas->data);
+ 		canvas->data = nullptr;
+ 	}
+@@ -307,16 +311,20 @@
+ 		if (reuse)
+ 			memset(buffer, 0, buf_size);
+ 		else
+-			buffer = (uint8_t *)calloc(1, buf_size);
++			buffer = nx_raster_alloc(iso, buf_size);
+ 		if (!buffer) {
+ 			nx_throw(iso, "out of memory");
+ 			return;
+ 		}
+ 		canvas->data = buffer;
++		if (!reuse) nx_rasters += buf_size;
++		canvas->raster_bytes = buf_size;
+ 		canvas->surface =
+ 		    make_raster_surface(buffer, canvas->width, canvas->height);
+ 		if (!canvas->surface) {
+ 			nx_throw(iso, "Failed to create Skia surface");
++			nx_rasters -= canvas->raster_bytes;
++			canvas->raster_bytes = 0;
+ 			free(canvas->data);
+ 			canvas->data = nullptr;
+ 			return;
+@@ -2083,8 +2091,8 @@
+ 
+ void free_canvas(nx_canvas_t *c) {
+ 	c->surface.reset();
+-	if (c->data)
+-		free(c->data);
++	nx_rasters -= c->raster_bytes;
++	free(c->data);
+ 	delete c;
+ }
+ 
+@@ -2107,7 +2115,7 @@
+ 		return;
+ 	}
+ 	size_t buf_size = (size_t)width * height * 4;
+-	uint8_t *buffer = (uint8_t *)calloc(1, buf_size);
++	uint8_t *buffer = nx_raster_alloc(iso, buf_size);
+ 	if (!buffer) {
+ 		nx_throw(iso, "out of memory");
+ 		return;
+@@ -2116,9 +2124,12 @@
+ 	canvas->magic = NX_CANVAS_MAGIC;
+ 	canvas->width = width;
+ 	canvas->height = height;
++	nx_rasters += buf_size;
++	canvas->raster_bytes = buf_size;
+ 	canvas->data = buffer;
+ 	canvas->surface_dirty = false;
+ 	canvas->surface = make_raster_surface(buffer, width, height);
++	if (!canvas->surface) { free_canvas(canvas); nx_throw(iso, "out of memory"); return; }
+ 	Local<Object> obj = nx::NewWrapped(iso);
+ 	nx::Wrap<nx_canvas_t>(iso, obj, canvas, free_canvas);
+ 	info.GetReturnValue().Set(obj);
+@@ -2554,7 +2565,7 @@
+ 	double source_w = 0, source_h = 0;
+ 	nx_image_t *img = nx_get_image(iso, info[0]);
+ 	if (img) {
+-		if (!img->data || img->width == 0 || img->height == 0)
++		if ((!img->data && !img->cached_sk_image) || img->width == 0 || img->height == 0)
+ 			return;
+ 		// Memoize the wrapped SkImage on the image object. Rebuilding it per
+ 		// draw gave each call a fresh image identity, defeating Ganesh's
+@@ -2582,6 +2593,13 @@
+ 			if (!cached)
+ 				return;
+ 			img->cached_sk_image = new sk_sp<SkImage>(std::move(cached));
++			// Only immutable decoded images can discard the source. Video
++			// frames and camera buffers remain writable by their producers.
++			if (img->decoded_bytes) {
++				if (img->format == FORMAT_JPEG) tjFree(img->data);
++				else free(img->data);
++				img->data = nullptr;
++			}
+ 		}
+ 		image = *static_cast<sk_sp<SkImage> *>(img->cached_sk_image);
+ 		source_w = img->width;
+@@ -3002,6 +3020,8 @@
+ 	// Release the raster backing; adopt the GPU surface.
+ 	c->surface.reset();
+ 	if (c->data) {
++		nx_rasters -= c->raster_bytes;
++		c->raster_bytes = 0;
+ 		free(c->data);
+ 		c->data = nullptr;
+ 	}
+--- a/source/canvas.h
++++ b/source/canvas.h
+@@ -35,6 +35,7 @@
+ 	uint32_t height;
+ 	uint8_t *data;
+ 	sk_sp<SkSurface> surface;
++	size_t raster_bytes = 0;
+ 	bool surface_dirty;
+ 	// Phase 2.2: when true, `surface` is a GPU-backed SkSurface (the screen's
+ 	// EGL FBO 0) rather than a raster surface over `data`. getImageData/encode
+--- a/source/image.cc
++++ b/source/image.cc
+@@ -1,4 +1,5 @@
+ #include "image.h"
++#include "native_budget.h"
+ #include "async.h"
+ #include "error.h"
+ #include "util.h"
+@@ -24,6 +25,9 @@
+ 	// vs. freeing `data` below doesn't strictly matter since the cache owns its
+ 	// own copy, but release it up front to keep teardown tidy.
+ 	nx_image_release_cache(image);
++	nx_images -= image->decoded_bytes;
++	image->decoded_bytes = 0;
++	++image->generation;
+ 	if (image->data) {
+ 		if (image->format == FORMAT_JPEG) {
+ 			tjFree(image->data);
+@@ -115,6 +119,8 @@
+ 	int err;
+ 	const char *err_str;
+ 	nx_image_t *image;
++	nx_image_t decoded{};
++	u32 generation;
+ 	Global<Value> image_val;
+ 	Global<Value> buffer_val;
+ 	uint8_t *input;
+@@ -123,36 +129,52 @@
+ 
+ void nx_decode_image_do(nx_work_t *req) {
+ 	decode_image_t *data = (decode_image_t *)req->data;
+-	data->image->format = identify_image_format(data->input, data->input_size);
+-	if (data->image->format == FORMAT_PNG) {
+-		data->image->data = decode_png(data->input, data->input_size,
+-		                               &data->image->width,
+-		                               &data->image->height);
+-	} else if (data->image->format == FORMAT_JPEG) {
+-		if (decode_jpeg(data->input, data->input_size, &data->image->data,
+-		                (int *)&data->image->width,
+-		                (int *)&data->image->height)) {
+-			data->err_str = tjGetErrorStr();
++	data->decoded.format = identify_image_format(data->input, data->input_size);
++	if (data->decoded.format == FORMAT_PNG) {
++		data->decoded.data = decode_png(data->input, data->input_size,
++		                               &data->decoded.width,
++		                               &data->decoded.height);
++	} else if (data->decoded.format == FORMAT_JPEG) {
++		if (decode_jpeg(data->input, data->input_size, &data->decoded.data,
++		                (int *)&data->decoded.width,
++		                (int *)&data->decoded.height)) {
++			data->err_str = "JPEG decode failed";
+ 			return;
+ 		}
+-	} else if (data->image->format == FORMAT_WEBP) {
+-		data->image->data = decode_webp(data->input, data->input_size,
+-		                                (int *)&data->image->width,
+-		                                (int *)&data->image->height);
++	} else if (data->decoded.format == FORMAT_WEBP) {
++		data->decoded.data = decode_webp(data->input, data->input_size,
++		                                (int *)&data->decoded.width,
++		                                (int *)&data->decoded.height);
+ 	} else {
+ 		data->err_str = "Unsupported image format";
+ 		return;
+ 	}
+-	if (data->image->data == NULL) {
++	if (data->decoded.data == NULL) {
+ 		data->err_str = "Image decode was not initialized";
+ 		return;
+ 	}
+-	// `data->image->data` holds premultiplied BGRA; canvas.cc wraps it in an
++	// `data->decoded.data` holds premultiplied BGRA; canvas.cc wraps it in an
+ 	// SkImage at draw time. No persistent surface object needed.
+ }
+ 
+ MaybeLocal<Value> nx_decode_image_cb(Isolate *iso, nx_work_t *req) {
+ 	decode_image_t *data = (decode_image_t *)req->data;
++	// Publish only a completed decode, and never overwrite a newer src.
++	if (data->image->generation != data->generation)
++		data->err_str = "Image decode superseded";
++	if (data->err_str) {
++		close_image(&data->decoded);
++	} else {
++		auto *img = data->image;
++		close_image(img);
++		img->format = data->decoded.format;
++		img->width = data->decoded.width;
++		img->height = data->decoded.height;
++		img->data = data->decoded.data;
++		data->decoded.data = nullptr;
++		img->decoded_bytes = size_t(img->width) * img->height * 4;
++		nx_images += img->decoded_bytes;
++	}
+ 	data->image_val.Reset();
+ 	data->buffer_val.Reset();
+ 	if (data->err_str) {
+@@ -176,8 +198,13 @@
+ 	nx_work_t *req = new nx_work_t();
+ 	decode_image_t *data = new decode_image_t();
+ 	req->data = data;
+-	req->data_dtor = [](void *p) { delete static_cast<decode_image_t *>(p); };
++	req->data_dtor = [](void *p) {
++		auto *job = static_cast<decode_image_t *>(p);
++		close_image(&job->decoded);
++		delete job;
++	};
+ 	data->image = image;
++	data->generation = ++image->generation;
+ 	data->image_val.Reset(iso, info[0]);
+ 	data->buffer_val.Reset(iso, info[1]);
+ 	data->input = buf;
+@@ -196,6 +223,7 @@
+ 	Local<Context> context = iso->GetCurrentContext();
+ 	Local<Object> img = nx::NewWrapped(iso);
+ 	nx_image_t *data = (nx_image_t *)calloc(1, sizeof(nx_image_t));
++	if (!data) { nx_throw(iso, "out of memory"); return; }
+ 	data->magic = NX_IMAGE_MAGIC;
+ 	nx::Wrap<nx_image_t>(iso, img, data, free_image);
+ 	if (info.Length() == 2) {
+@@ -212,6 +240,7 @@
+ 			return;
+ 		}
+ 		data->data = (uint8_t *)calloc(1, (size_t)w * h * 4);
++		if (!data->data) { nx_throw(iso, "out of memory"); return; }
+ 	}
+ 	info.GetReturnValue().Set(img);
+ }
+@@ -275,7 +304,10 @@
+ 	if (tjDecompressHeader3(handle, jpegBuf, jpegSize, width, height, &subsamp,
+ 	                        &colorspace) == -1)
+ 		goto cleanup;
++	if (*width <= 0 || *height <= 0 || *width > 16384 || *height > 16384)
++		goto cleanup;
+ 	*output = tjAlloc((*width) * (*height) * tjPixelSize[TJPF_BGRA]);
++	if (!*output) goto cleanup;
+ 	if (tjDecompress2(handle, jpegBuf, jpegSize, *output, *width, 0, *height,
+ 	                  TJPF_BGRA, TJFLAG_FASTDCT) == -1) {
+ 		tjFree(*output);
+--- a/source/image.h
++++ b/source/image.h
+@@ -34,6 +34,8 @@
+ 	u8 *data;
+ 	bool data_needs_js_free; // (legacy flag; now always malloc/free or tjFree)
+ 	enum ImageFormat format;
++	size_t decoded_bytes;
++	u32 generation;
+ 	void *cached_sk_image; // sk_sp<SkImage>* — lazily built in canvas.cc
+ } nx_image_t;
+ 
+--- a/source/irs.cc
++++ b/source/irs.cc
+@@ -60,7 +60,7 @@
+ 	memset(data, 0, sizeof(nx_ir_sensor_t));
+ 	data->sampling_number = (u64)-1;
+ 	data->image = nx_get_image(iso, info[0]);
+-	if (!data->image) {
++	if (!data->image || !data->image->data || data->image->decoded_bytes) {
+ 		free(data);
+ 		nx_throw(iso, "invalid image");
+ 		return;
+--- a/source/main.cc
++++ b/source/main.cc
+@@ -27,6 +27,7 @@
+ #include "module.h"
+ #include "skia_gpu.h"
+ #include "types.h"
++#include "native_budget.h"
+ #include "util.h"
+ #include "webgl.h"
+ #include "nxrpg_fps_overlay.hpp"
+@@ -2022,6 +2023,7 @@
+ 				uv_run(&loop, UV_RUN_NOWAIT);
+ 				// Drain V8 microtasks (promise reactions).
+ 				iso->PerformMicrotaskCheckpoint();
++				nx_budget_tick(iso);
+ 				// Surface any unhandled rejection collected this turn.
+ 				if (!nx_ctx->unhandled_rejected_promise.IsEmpty()) {
+ 					nx_emit_unhandled_rejection_event(iso);
+@@ -2155,6 +2157,7 @@
+ 	g_loop = NULL;
+ 
+ 	stop_boot_guard();
++	{ Isolate::Scope scope(iso); nx_budget_tick(iso, true); }
+ 	iso->Dispose();
+ 	delete create_params.array_buffer_allocator;
+ 	V8::Dispose();
+--- a/source/media-decoder.cc
++++ b/source/media-decoder.cc
+@@ -787,8 +787,9 @@
+ 	int nch = 0;
+ 	bool ok = false;
+ 	// Planar accumulation buffers (resized as frames arrive).
+-	std::vector<std::vector<float>> acc;
+-	std::vector<float> scratch;
++	size_t samples = 0, capacity = 0;
++	float *scratch = nullptr;
++	size_t scratch_capacity = 0;
+ 
+ 	unsigned char *avio_buf = (unsigned char *)av_malloc(65536);
+ 	if (!avio_buf) {
+@@ -873,7 +874,6 @@
+ 					goto done;
+ 				}
+ 				*sample_rate = (uint32_t)frame->sample_rate;
+-				acc.resize((size_t)nch);
+ 				// Convert to interleaved f32 at the native rate/layout —
+ 				// deinterleave below (swr output layout = input layout).
+ 				ret = swr_alloc_set_opts2(
+@@ -888,50 +888,71 @@
+ 				}
+ 			}
+ 			int src_nch = frame->ch_layout.nb_channels;
+-			scratch.resize((size_t)frame->nb_samples * src_nch);
+-			uint8_t *out_ptr = (uint8_t *)scratch.data();
++			if (src_nch < nch || frame->nb_samples <= 0 ||
++			    size_t(frame->nb_samples) > SIZE_MAX / sizeof(float) / src_nch) {
++				snprintf(errbuf, errbuf_size, "invalid audio frame");
++				goto done;
++			}
++			const size_t needed = size_t(frame->nb_samples) * src_nch;
++			if (needed > scratch_capacity) {
++				auto *next = (float *)realloc(scratch, needed * sizeof(float));
++				if (!next) {
++					snprintf(errbuf, errbuf_size, "out of memory");
++					goto done;
++				}
++				scratch = next;
++				scratch_capacity = needed;
++			}
++			uint8_t *out_ptr = (uint8_t *)scratch;
+ 			int got = swr_convert(swr, &out_ptr, frame->nb_samples,
+ 			                      (const uint8_t **)frame->extended_data,
+ 			                      frame->nb_samples);
+-			if (got > 0) {
+-				for (int c = 0; c < nch; c++) {
+-					std::vector<float> &dst = acc[(size_t)c];
+-					size_t off = dst.size();
+-					dst.resize(off + (size_t)got);
+-					for (int i = 0; i < got; i++)
+-						dst[off + i] = scratch[(size_t)i * src_nch + c];
++			if (got < 0 || samples + size_t(got) > UINT32_MAX) {
++				snprintf(errbuf, errbuf_size, "audio conversion failed or too long");
++				goto done;
++			}
++			// Grow each final channel in place. Keep slack bounded for long
++			// tracks and transfer directly to the JS ArrayBuffer on success.
++			if (samples + got > capacity) {
++				capacity = samples + got + std::min<size_t>(samples / 2, 262144);
++				for (int c = 0; c < nch; ++c) {
++					auto *p = (float *)realloc(channels[c], capacity * sizeof(float));
++					if (!p) {
++						snprintf(errbuf, errbuf_size, "out of memory");
++						goto done;
++					}
++					channels[c] = p;
+ 				}
+ 			}
++			for (int c = 0; c < nch; ++c)
++				for (int i = 0; i < got; ++i)
++					channels[c][samples + i] = scratch[size_t(i) * src_nch + c];
++			samples += got;
+ 			av_frame_unref(frame);
+ 		}
+ 		if (at_eof)
+ 			break;
+ 	}
+ 
+-	if (nch == 0 || acc[0].empty()) {
++	if (nch == 0 || !samples) {
+ 		snprintf(errbuf, errbuf_size, "audio file contains no audio data");
+ 		goto done;
+ 	}
+ 	*num_channels = nch;
+-	*length = (uint32_t)acc[0].size();
+-	for (int c = 0; c < nch; c++) {
+-		channels[c] = (float *)malloc((size_t)*length * sizeof(float));
+-		if (!channels[c]) {
+-			for (int j = 0; j < c; j++) {
+-				free(channels[j]);
+-				channels[j] = nullptr;
+-			}
+-			snprintf(errbuf, errbuf_size, "out of memory");
+-			goto done;
+-		}
+-		size_t have = acc[(size_t)c].size();
+-		size_t want = (size_t)*length;
+-		memcpy(channels[c], acc[(size_t)c].data(),
+-		       (have < want ? have : want) * sizeof(float));
+-	}
++	*length = (uint32_t)samples;
++	for (int c = 0; c < nch; ++c)
++		if (auto *p = (float *)realloc(channels[c], samples * sizeof(float)))
++			channels[c] = p;
+ 	ok = true;
+ 
+ done:
++	free(scratch);
++	if (!ok) {
++		for (int c = 0; c < NX_MEDIA_MAX_CHANNELS; ++c) {
++			free(channels[c]);
++			channels[c] = nullptr;
++		}
++	}
+ 	if (pkt)
+ 		av_packet_free(&pkt);
+ 	if (frame)
+--- a/source/memory.cc
++++ b/source/memory.cc
+@@ -1,6 +1,8 @@
+ #include "types.h"
+ #include <malloc.h>
+ #include <chrono>
++#include "native_budget.h"
++#include <v8-external-memory-accounter.h>
+ 
+ using namespace v8;
+ 
+@@ -42,6 +44,11 @@
+ 	set("gcCount", gc_count);
+ 	set("gcTotalUs", gc_total_us);
+ 	set("gcMaxUs", gc_max_us);
++	set("imageBytes", nx_images);
++	set("canvasBytes", nx_rasters);
++	set("pcmBytes", nx_pcm.load());
++	set("skiaBytes", nx_skia_budget(0));
++	set("rasterRetries", nx_retries);
+ 	set("totalHeapSize", stats.total_heap_size());
+ 	set("totalHeapSizeExecutable", stats.total_heap_size_executable());
+ 	set("totalPhysicalSize", stats.total_physical_size());
+@@ -75,3 +82,46 @@
+ 	iso->AddGCEpilogueCallback(gc_end);
+ 	NX_SET_FUNC(init_obj, "memoryUsage", nx_memory_usage);
+ }
++
++// Never enter V8 from weak callbacks or decoder workers. Set the ledger
++// before Update because a collection may immediately finalize wrappers.
++void nx_budget_tick(Isolate *iso, bool shutdown) {
++	static ExternalMemoryAccounter account;
++	static size_t reported = 0;
++	static int prior = 0;
++	static auto last = Clock::time_point::min();
++	const size_t live = shutdown ? 0 : nx_images + nx_rasters;
++	const int64_t delta = int64_t(live) - int64_t(reported);
++	if (delta) {
++		reported = live;
++		if (delta < 0) account.Decrease(iso, size_t(-delta));
++		else account.Increase(iso, size_t(delta));
++	}
++	if (shutdown) return;
++	static unsigned frames = 0;
++	if (++frames % 12 && delta < (8 << 20)) return;
++	const size_t total = fake_heap_end - fake_heap_start;
++	if (!total) return;
++	const size_t pct = size_t(mallinfo().uordblks) * 100 / total;
++	const int level = pct >= 89 ? 3 : pct >= 80 ? 2 : pct >= 68 ? 1 : 0;
++	const auto now = Clock::now();
++	if (level && (level > prior || last == Clock::time_point::min() ||
++	              now - last >= std::chrono::seconds(10))) {
++		nx_skia_budget(level);
++		if (level >= 2) iso->MemoryPressureNotification(level == 3 ?
++		    MemoryPressureLevel::kCritical : MemoryPressureLevel::kModerate);
++		last = now;
++		prior = level;
++	} else if (!level) prior = 0;
++}
++
++uint8_t *nx_raster_alloc(Isolate *iso, size_t bytes) {
++	auto *p = (uint8_t *)calloc(1, bytes);
++	if (!p) {
++		++nx_retries;
++		nx_skia_budget(3);
++		iso->LowMemoryNotification();
++		p = (uint8_t *)calloc(1, bytes);
++	}
++	return p;
++}
+--- /dev/null
++++ b/source/native_budget.h
+@@ -0,0 +1,11 @@
++#pragma once
++#include "types.h"
++#include <atomic>
++
++// Image and canvas ownership changes on the isolate thread only. Backing
++// stores can die on another thread and are already accounted for by V8.
++inline size_t nx_images = 0, nx_rasters = 0, nx_retries = 0;
++inline std::atomic<size_t> nx_pcm{0};
++size_t nx_skia_budget(int level);
++void nx_budget_tick(v8::Isolate *iso, bool shutdown = false);
++uint8_t *nx_raster_alloc(v8::Isolate *iso, size_t bytes);
+--- a/source/skia_gpu.cc
++++ b/source/skia_gpu.cc
+@@ -233,3 +233,15 @@
+ 		s_dpy = nullptr;
+ 	}
+ }
++
++size_t nx_skia_budget(int level) {
++	if (!s_gr || !s_ctx || eglGetCurrentContext() != s_ctx) return 0;
++	int count = 0;
++	size_t used = 0;
++	s_gr->getResourceCacheUsage(&count, &used);
++	if (level) {
++		const size_t target = (level == 1 ? 160u : level == 2 ? 80u : 32u) << 20;
++		if (used > target) s_gr->purgeUnlockedResources(used - target, true);
++	}
++	return used;
++}

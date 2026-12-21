@@ -1,0 +1,38 @@
+diff --git a/src/game_dynrpg.cpp b/src/game_dynrpg.cpp
+index a2657f1..cadf503 100644
+--- a/src/game_dynrpg.cpp
++++ b/src/game_dynrpg.cpp
+@@ -32,6 +32,11 @@
+ #include <cstring>
+ #include <fstream>
+ #include <lcf/inireader.h>
++#ifdef __SWITCH__
++#include <ini.h>
++#include <iterator>
++#include <strings.h>
++#endif
+ #include <lcf/rpg/saveeventexecframe.h>
+ 
+ #include "dynrpg_easyrpg.h"
+@@ -231,7 +236,21 @@ bool Game_DynRpg::HasPlugin(std::string_view name, bool by_comment) {
+ 
+ 	if (auto is = fs.OpenFile("DynRPG.ini")) {
+ 		lcf::INIReader ini(is);
++#ifdef __SWITCH__
++		// Older Switch portlibs lack INIReader::HasSection. Use the same inih
++		// parser and count sections containing a parsed key, as newer liblcf does.
++		struct SectionSearch { std::string name; bool found = false; } search{std::string(name)};
++		auto section_stream = fs.OpenFile("DynRPG.ini");
++		std::string text{std::istreambuf_iterator<char>(section_stream), std::istreambuf_iterator<char>()};
++		ini_parse_string(text.c_str(), [](void* user, const char* section, const char*, const char*) {
++			auto& result = *static_cast<SectionSearch*>(user);
++			if (strcasecmp(section, result.name.c_str()) == 0) result.found = true;
++			return 1;
++		}, &search);
++		if (search.found) {
++#else
+ 		if (ini.HasSection(name)) {
++#endif
+ 			return ini.GetBoolean(name, "Enabled", true);
+ 		}
+ 	}

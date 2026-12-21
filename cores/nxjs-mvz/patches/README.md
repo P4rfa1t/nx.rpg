@@ -1,6 +1,6 @@
 # nx.js 补丁队列精确规格
 
-基于上游 `TooTallNate/nx.js` 提交 `462203af39179fb630ae7fe981f3361b7147cdfb` 源码审计，上游已完成 Application 模式下 512 MiB V8 Heap Sizing 修复（见上游 `source/V8-HEAP-SIZING-HANDOFF.md`），仅需 1 个极小原生绑定补丁：
+基于上游 `TooTallNate/nx.js` 提交 `1f0e898b79550433ab9761f141a44943e571da54` 源码审计，上游已完成 Application 模式下 512 MiB V8 Heap Sizing 修复（见上游 `source/V8-HEAP-SIZING-HANDOFF.md`），仅需 1 个极小原生绑定补丁：
 
 ---
 

@@ -1,0 +1,71 @@
+--- a/source/native_budget.h
++++ b/source/native_budget.h
+@@ -9,3 +9,4 @@
+ size_t nx_skia_budget(int level);
+ void nx_budget_tick(v8::Isolate *iso, bool shutdown = false);
+ uint8_t *nx_raster_alloc(v8::Isolate *iso, size_t bytes);
++inline size_t nx_idle_slices = 0, nx_idle_us = 0, nx_idle_max_us = 0;
+--- a/source/memory.cc
++++ b/source/memory.cc
+@@ -42,6 +42,9 @@
+ 		    .Check();
+ 	};
+ 	set("gcCount", gc_count);
++	set("idleSlices", nx_idle_slices);
++	set("idleUs", nx_idle_us);
++	set("idleMaxUs", nx_idle_max_us);
+ 	set("gcTotalUs", gc_total_us);
+ 	set("gcMaxUs", gc_max_us);
+ 	set("imageBytes", nx_images);
+@@ -92,7 +95,12 @@
+ 	static auto last = Clock::time_point::min();
+ 	const size_t live = shutdown ? 0 : nx_images + nx_rasters;
+ 	const int64_t delta = int64_t(live) - int64_t(reported);
+-	if (delta) {
++	// Coalesce small increases without hiding frees or large allocation bursts.
++	static unsigned pending = 0;
++	if (delta <= 0 || delta >= (1 << 20) || ++pending >= 4) {
++		pending = 0;
++	}
++	if (delta && !pending) {
+ 		reported = live;
+ 		if (delta < 0) account.Decrease(iso, size_t(-delta));
+ 		else account.Increase(iso, size_t(delta));
+--- a/source/main.cc
++++ b/source/main.cc
+@@ -1622,7 +1622,7 @@
+ 	// NewSingleThreadedDefaultPlatform: the multi-threaded default spins worker
+ 	// threads whose abseil/pthread sync faults on Horizon.
+ 	std::unique_ptr<Platform> platform =
+-	    platform::NewSingleThreadedDefaultPlatform();
++	    platform::NewSingleThreadedDefaultPlatform(platform::IdleTaskSupport::kEnabled);
+ 	V8::InitializePlatform(platform.get());
+ 
+ 	// Memory-gated JIT policy: full-JIT's libnx jitCreate dual-maps a >=64 MiB
+@@ -2009,6 +2009,7 @@
+ 		// an exit signal when NOT driving a GPU surface (legacy framebuffer apps
+ 		// rely on it to detect an OS-initiated close).
+ 		while (is_running) {
++			const uint64_t frame_start_ns = uv_hrtime();
+ 			bool applet_active = appletMainLoop();
+ 			// When the screen is GPU-backed, EGL owns the NWindow and
+ 			// appletMainLoop() can return false immediately, which would end the
+@@ -2065,6 +2066,18 @@
+ 				// which skips teardown and leaks V8's svcMapMemory arenas ->
+ 				// the NEXT launch crashes in Arena::CommitRange/_malloc_r.
+ 				break;
++			}
++
++			// Give V8 a short cooperative deadline only on light frames. Never
++			// wait for work, force a collection or run JS inside a weak callback.
++			const uint64_t idle_start_ns = uv_hrtime();
++			if (!nx_ctx->had_error && !nx_ctx->frame_handler.IsEmpty() &&
++			    idle_start_ns - frame_start_ns < 10000000ULL) {
++				platform::RunIdleTasks(platform.get(), iso, 0.00075);
++				const size_t spent = (uv_hrtime() - idle_start_ns) / 1000;
++				++nx_idle_slices;
++				nx_idle_us += spent;
++				if (spent > nx_idle_max_us) nx_idle_max_us = spent;
+ 			}
+ 
+ 			if (nx_ctx->rendering_mode == NX_RENDERING_MODE_CONSOLE) {

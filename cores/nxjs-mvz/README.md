@@ -1,6 +1,6 @@
 # cores/nxjs-mvz — nx.js + RPG Maker MV / MZ 核心适配层
 
-- **上游锁定基线**：`TooTallNate/nx.js` @ `462203af39179fb630ae7fe981f3361b7147cdfb`（需配合 `switch-v8 >= 15.0.243-9`）
+- **上游锁定基线**：`TooTallNate/nx.js` @ `1f0e898b79550433ab9761f141a44943e571da54`（需配合 `switch-v8 >= 15.0.243-9`）
 - **打包模式约束**：必须使用 **`NXJS_FAT=1` (`--fat`)** 自包含打包为 `sdmc:/switch/nx.rpg/cores/nxjs-mvz.nro`（禁用默认的 `--slim` 外部 `sdmc:/nx.js/` 依赖）。
 - **NACP 关键配置**：在 `package.json` 中显式声明 `"userAccountSaveDataSize": 0`，禁用 `nx.js` 默认挂载 Switch 系统账户存档及弹出用户头像选择框的行为，改由 `shim/src/storage/` 将 `localStorage` 与文件存档统一持久化到 `sdmc:/switch/nx.rpg/saves/<game_id>/`。
 - **启动参数陷阱规避**：`nx.js` 会将 `Switch.argv[1]` 解释为入口 JS 脚本路径而非普通 CLI 标志！因此 Launcher 启动 `nxjs-mvz.nro` 时**不传 `argv[1]`**，由内嵌于 RomFS 的 `romfs:/main.js`（由 `shim/src/index.ts` 打包生成）直接固定读取 `sdmc:/switch/nx.rpg/runtime/launch.json`。

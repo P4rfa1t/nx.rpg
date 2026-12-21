@@ -1,0 +1,75 @@
+diff --git a/src/display/graphics.cpp b/src/display/graphics.cpp
+index 9ff2ab4..1e6652b 100644
+--- a/src/display/graphics.cpp
++++ b/src/display/graphics.cpp
+@@ -47,6 +47,10 @@
+ 
+ #ifdef __SWITCH__
+ #include "nxrpg_fps_overlay.hpp"
++#include <malloc.h>
++#include <cstdio>
++#include <cstdint>
++#include <switch.h>
+ extern void nxrpg_boot(const char *fmt, ...);
+ #endif
+ 
+@@ -808,6 +812,39 @@ private:
+ 
+ std::function<void ()> mkxp_angle_direct3d_resize_callback = nullptr;
+ 
++#ifdef __SWITCH__
++// Measure time between presented frames, including game logic and frame pacing.
++static void nxrpgPerfFrame() {
++    static const uint64_t frequency = SDL_GetPerformanceFrequency();
++    static uint64_t previous = 0, windowStart = 0, durationSum = 0, worst = 0;
++    static unsigned long long frames = 0, over25 = 0;
++    static size_t peakBytes = 0;
++    static bool firstWindow = true;
++    const uint64_t now = SDL_GetPerformanceCounter();
++    const size_t used = static_cast<unsigned int>(mallinfo().uordblks);
++    if (used > peakBytes) peakBytes = used;
++    if (!previous) { previous = windowStart = now; return; }
++    const uint64_t elapsed = now - previous;
++    previous = now;
++    ++frames;
++    durationSum += elapsed;
++    if (elapsed > worst) worst = elapsed;
++    if (static_cast<double>(elapsed) * 1000.0 > static_cast<double>(frequency) * 25.0) ++over25;
++    if (now - windowStart < frequency * (firstWindow ? 5 : 60)) return;
++    constexpr double mib = 1024.0 * 1024.0;
++    char total[32] = "NA";
++    if (envHasHeapOverride() && envGetHeapOverrideSize())
++        std::snprintf(total, sizeof(total), "%.1f", envGetHeapOverrideSize() / mib);
++    std::fprintf(stderr, "[PERF] core=mkxp-z frames=%llu over25ms=%llu avgMs=%.3f worstMs=%.0f nativeMiB=%.1f/%s peakNativeMiB=%.1f\n",
++                 frames, over25, 1000.0 * durationSum / frequency / frames,
++                 1000.0 * worst / frequency, used / mib, total, peakBytes / mib);
++    std::fflush(stderr);
++    windowStart = now;
++    durationSum = worst = frames = over25 = 0;
++    firstWindow = false;
++}
++#endif
++
+ struct GraphicsPrivate {
+     /* Screen resolution, ie. the resolution at which
+      * RGSS renders at (settable with Graphics.resize_screen).
+@@ -1077,6 +1114,9 @@ private:
+             metaBlitBufferFlippedScaled(args...);
+             drawFpsOverlay();
+             SDL_GL_SwapWindow(threadData->window);
++#ifdef __SWITCH__
++            nxrpgPerfFrame();
++#endif
+ #ifdef __SWITCH__
+             static bool firstSwap = true;
+             if (firstSwap) {
+@@ -1822,6 +1862,9 @@ void Graphics::repaintWait(const AtomicFlag &exitCond, bool checkReset) {
+         p->metaBlitBufferFlippedScaled(scaleIsSpecial);
+         p->drawFpsOverlay();
+         SDL_GL_SwapWindow(p->threadData->window);
++#ifdef __SWITCH__
++        nxrpgPerfFrame();
++#endif
+         p->fpsLimiter.delay();
+         
+         p->threadData->ethread->notifyFrame();

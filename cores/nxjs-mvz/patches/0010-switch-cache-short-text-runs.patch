@@ -1,0 +1,80 @@
+--- a/source/canvas.cc
++++ b/source/canvas.cc
+@@ -468,8 +468,7 @@
+ // Shape `text` via HarfBuzz and produce Skia glyph IDs + baseline-relative
+ // positions (y-down), applying text-align and text-baseline offsets. Returns
+ // the laid-out glyph ids/positions through the out vectors.
+-static double layout_glyphs(nx_canvas_context_2d_t *context, const char *text,
+-                          double ox, double oy,
++static double shape_text(nx_canvas_context_2d_t *context, const char *text,
+                           std::vector<SkGlyphID> &out_glyphs,
+                           std::vector<SkPoint> &out_pos,
+                           std::vector<FontRun> &runs, double size) {
+@@ -506,6 +505,59 @@
+ 		x += face ? runs.back().font.getWidth(out_glyphs[i]) : gp[i].x_advance / 64.0;
+ 		y += gp[i].y_advance / 64.0;
+ 	}
++	hb_buffer_destroy(buf);
++	return x;
++}
++
++static double layout_glyphs(nx_canvas_context_2d_t *context, const char *text,
++                          double ox, double oy,
++                          std::vector<SkGlyphID> &out_glyphs,
++                          std::vector<SkPoint> &out_pos,
++                          std::vector<FontRun> &runs, double size) {
++	// MV measures, outlines and fills the same text in succession. Retain only
++	// short, unpositioned runs on the canvas thread. Font runs own SkTypeface
++	// references; no canvas, JS objects or FreeType handles are retained.
++	struct Entry {
++		std::string text;
++		uint32_t face = 0;
++		size_t fallbacks = 0;
++		double size = 0, width = 0;
++		std::vector<SkGlyphID> glyphs;
++		std::vector<SkPoint> pos;
++		std::vector<FontRun> runs;
++	};
++	static Entry slots[256];
++	const auto *face = context->state->font_face;
++	const auto id = face && face->sk_typeface ? face->sk_typeface->uniqueID() : 0;
++	const size_t len = strnlen(text, 97);
++	double x;
++	if (id && len && len <= 96) {
++		uint32_t hash = id;
++		for (size_t i = 0; i < len; ++i)
++			hash = (hash ^ (uint8_t)text[i]) * 16777619u;
++		auto &e = slots[hash & 255];
++		if (e.face == id && e.size == size && e.fallbacks == game_faces.size() && e.text == text) {
++			out_glyphs = e.glyphs;
++			out_pos = e.pos;
++			runs = e.runs;
++			x = e.width;
++		} else {
++			x = shape_text(context, text, out_glyphs, out_pos, runs, size);
++			if (runs.size() <= 12 && out_glyphs.size() <= 96) {
++				e.text = text;
++				e.face = id;
++				e.fallbacks = game_faces.size();
++				e.size = size;
++				e.width = x;
++				e.glyphs = out_glyphs;
++				e.pos = out_pos;
++				e.runs = runs;
++			}
++		}
++	} else {
++		x = shape_text(context, text, out_glyphs, out_pos, runs, size);
++	}
++	const size_t glyph_count = out_glyphs.size();
+ 	double alignment_offset = 0;
+ 	if (context->state->text_align == TEXT_ALIGN_END ||
+ 	    context->state->text_align == TEXT_ALIGN_RIGHT)
+@@ -517,7 +569,6 @@
+ 		out_pos[i].offset((SkScalar)(ox + alignment_offset),
+ 		                  (SkScalar)(oy + offset));
+ 	}
+-	hb_buffer_destroy(buf);
+ 	return x;
+ }
+ 

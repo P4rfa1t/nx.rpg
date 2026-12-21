@@ -1,0 +1,63 @@
+--- a/source/webgl.cc
++++ b/source/webgl.cc
+@@ -24,6 +24,7 @@
+  */
+ #include "webgl.h"
+ #include "image.h"
++#include "canvas.h"
+ #include "include/core/SkImage.h"
+ #include "include/core/SkPixmap.h"
+ #include <memory>
+@@ -1129,13 +1130,26 @@
+ 
+ // Pixi's premultiplied level-zero RGBA path only. Convert BGRA directly
+ // into one transient buffer, without a second surface and alpha round trip.
+-// 0 = use standard conversion, 1 = submitted, 2 = identical full update.
++// 0 = use standard conversion, 1 = submitted, 2 = identical full update, 3 = mutable raster.
+ FN(w_upload_image) {
+ 	GUARD();
+ 	if (info.Length() != 2 || !st->unpack_premultiply || st->unpack_flip_y ||
+ 	    st->unpack_row_length || st->unpack_alignment != 4) return;
++	// Mutable canvas uploads always submit fresh pixels. Never stamp a
++	// canvas, and leave lazy resize/clear and GPU readback to the old path.
++	nx_image_t raster{};
+ 	auto *img = nx_get_image(info.GetIsolate(), info[0]);
+-	if (!img || !img->decoded_bytes || !img->pixel_serial) return;
++	if (!img) {
++		auto *canvas = nx_get_canvas(info.GetIsolate(), info[0]);
++		if (!canvas || canvas->gpu || canvas->surface_dirty || !canvas->surface ||
++		    !canvas->data || !canvas->raster_bytes || !canvas->width || !canvas->height ||
++		    canvas->raster_bytes != size_t(canvas->width) * canvas->height * 4) return;
++		raster.width = canvas->width;
++		raster.height = canvas->height;
++		raster.decoded_bytes = canvas->raster_bytes;
++		raster.data = canvas->data;
++		img = &raster;
++	} else if (!img->decoded_bytes || !img->pixel_serial) return;
+ 	GLint id = 0, pbo = 0, x = 0, y = 0;
+ 	glGetIntegerv(GL_TEXTURE_BINDING_2D, &id);
+ 	glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &pbo);
+@@ -1144,7 +1158,7 @@
+ 	if (!id || pbo || x || y) return;
+ 	auto &stamp = st->uploads[GLuint(id) % 512];
+ 	const bool sub = info[1]->IsTrue();
+-	if (sub && stamp.id == GLuint(id) && stamp.serial == img->pixel_serial) {
++	if (img->pixel_serial && sub && stamp.id == GLuint(id) && stamp.serial == img->pixel_serial) {
+ 		info.GetReturnValue().Set(2);
+ 		return;
+ 	}
+@@ -1176,12 +1190,12 @@
+ 		             GL_RGBA, GL_UNSIGNED_BYTE, dst);
+ 	// Only a successful full definition proves the allocated extent. Leave
+ 	// ordinary GL errors visible through the existing WebGL error queue.
+-	if (!sub && stamp.id == GLuint(id) && st->synthetic_error == GL_NO_ERROR) {
++	if (img->pixel_serial && !sub && stamp.id == GLuint(id) && st->synthetic_error == GL_NO_ERROR) {
+ 		GLenum err = glGetError();
+ 		if (err == GL_NO_ERROR) stamp.serial = img->pixel_serial;
+ 		else record_error(err);
+ 	}
+-	info.GetReturnValue().Set(1);
++	info.GetReturnValue().Set(img == &raster ? 3 : 1);
+ }
+ 
+ static void tex_image_2d_common(const FunctionCallbackInfo<Value> &info,

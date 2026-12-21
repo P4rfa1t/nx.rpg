@@ -1,6 +1,6 @@
 # EasyRPG Player 核心集成规划（RM 2000 / RM 2003）
 
-- **上游锁定提交**：`EasyRPG/Player` @ `a99ca834b8560f6a39a4df5de2d3972523ba2f30`（`master`）
+- **上游锁定提交**：`EasyRPG/Player` @ `79bf7b00b9a7dc1d349f220b017f868f6f718375`（`master`）
 - **核心定位**：支持 RPG Maker 2000（`rm2k`）与 RPG Maker 2003（`rm2k3`）
 - **输出产物**：`sdmc:/switch/nx.rpg/cores/easyrpg.nro`（由上游目标 `easyrpg-player.nro` 重命名安装）
 - **许可证**：GPL-3.0-or-later

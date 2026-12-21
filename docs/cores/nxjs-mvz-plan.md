@@ -1,6 +1,6 @@
 # nx.js 核心集成规划（RPG Maker MV / MZ）
 
-- **上游锁定提交**：`TooTallNate/nx.js` @ `462203af39179fb630ae7fe981f3361b7147cdfb`（`main`）
+- **上游锁定提交**：`TooTallNate/nx.js` @ `1f0e898b79550433ab9761f141a44943e571da54`（`main`）
 - **底层强制依赖**：**`switch-v8 >= 15.0.243-9`**（修复 Horizon W^X JIT GC 写只读代码页导致的 Data Abort，并在 Application 模式开放 `512 MiB` V8 对象堆 + 数 GiB `newlib` `ArrayBuffer` 堆）
 - **输出产物**：`sdmc:/switch/nx.rpg/cores/nxjs-mvz.nro`（强制 `NXJS_FAT=1` `--fat` 自包含打包）
 - **许可证**：MIT
