@@ -10,8 +10,8 @@ Repository guidance for AI coding agents and human contributors working on **nx.
 - **Target Platform**: Nintendo Switch (`Horizon OS` / `libnx` / `devkitA64`, `aarch64-none-elf`).
 - **Unified Frontend (`nx.rpg.nro`)**: **C++20 + LVGL 9.6.0** with a libnx framebuffer (`launcher/`), TitleID `016e787270670000`. The library and game cores require full-memory mode. Album mode offers only guidance, explicit shortcut creation and exit; the optional HOME shortcut has its own TitleID `056e787270670000`. The library uses incremental metadata caching in `cache/library.json`. `NXRPG_DESKTOP_PREVIEW` enables the legacy Borealis desktop target, not the production UI. Use `NXRPG_TEST_LVGL_HOME=ON` for the real LVGL views.
 - **Three Pinned Upstream Cores** (locked in `third_party/upstreams.lock.json`, checkouts gitignored):
-  1. **EasyRPG Player** (`EasyRPG/Player` @ `a99ca834...`, C++ / CMake `switch-release` / EGL+`glad` + `libnx` `audout` / GPL-3.0) → RM 2000 (`rm2k`) & RM 2003 (`rm2k3`) → `cores/easyrpg.nro`
-  2. **nx.js** (`TooTallNate/nx.js` @ `462203af...`, `switch-v8 >= 15.0.243-9` + Skia GPU + GLES3 WebGL2 + FFmpeg `audren` + WASM / MIT) → RM MV (`rmmv`) & RM MZ (`rmmz`) → `cores/nxjs-mvz.nro`
+  1. **EasyRPG Player** (`EasyRPG/Player` @ `79bf7b00...`, C++ / CMake `switch-release` / EGL+`glad` + `libnx` `audout` / GPL-3.0) → RM 2000 (`rm2k`) & RM 2003 (`rm2k3`) → `cores/easyrpg.nro`
+  2. **nx.js** (`TooTallNate/nx.js` @ `1f0e898b...`, `switch-v8 >= 15.0.243-9` + Skia GPU + GLES3 WebGL2 + FFmpeg `audren` + WASM / MIT) → RM MV (`rmmv`) & RM MZ (`rmmz`) → `cores/nxjs-mvz.nro`
   3. **mkxp-z** (`mkxp-z/mkxp-z` @ `a8f9d9ee...`, Meson `>= 1.4.0` + static Ruby MRI 3.1 + SDL2 + Mesa GLES2 + OpenAL Soft + PhysFS / GPL-2.0) → RM XP (`rmxp`), VX (`rmvx`), VX Ace (`rmvxa`) → `cores/mkxp-z.nro`
 
 ### Documentation and contribution policy

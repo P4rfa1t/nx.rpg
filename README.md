@@ -76,6 +76,16 @@ Per-game display, performance, controller and compatibility settings apply on th
 
 > **Deleting a game** permanently removes the entire folder shown in Overview, including patches and old saves inside it. Isolated `saves/<game_id>/` data and per-game settings are retained. Moving or renaming the game folder may change its ID. Removing `cache/library.json` also removes favorites, recent history and play time.
 
+### Extra MV/MZ keys
+
+Set `input.keyboard` in `config/games/<id>.json`, for example `{"ZR":"K","MINUS":"4","LSTICK":"M","RSTICK":"Tab"}`. Use uppercase A–Z, digits 0–9 or `Tab`. With an older launcher, put the same section in `config/games/<id>.keys.json` alongside `"schemaVersion": 1`. The sidecar wins per button. Existing gameplay controls, ZL and the exit combo take priority. These are keyboard events and all game unlock conditions still apply.
+
+## Performance logs in development builds
+
+All three cores write `[PERF]` samples to the per-game log after about five seconds and then roughly once a minute, even with the FPS overlay off. MV/MZ reports image, canvas and decoded audio usage. These counters overlap with heap measurements. MV also defers unused menu images and retries a failed background music decode once while the same track is still requested. Switch performance depends on the game and its plugins.
+
+MV/MZ keeps ordinary plugin console output in a short buffer until the console is requested or an uncaught error occurs. Local image reads can go directly to the native decoder. The MV secondary bitmap cache shrinks as image and canvas use rises.
+
 ## Build from source
 
 Use a C++20 compiler, CMake, Python and the development packages for zlib, minizip, bzip2 and liblzma. CMake downloads pinned LVGL and libarchive sources. For Switch builds, see [Build and CI](docs/BUILD_AND_CI.md) for devkitPro, Docker and core-specific prerequisites.

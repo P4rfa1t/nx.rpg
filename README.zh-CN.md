@@ -101,12 +101,22 @@
 
 | RPG Maker 世代 | 脚本 / 运行时 | 核心进程 | 上游基线（锁定 SHA） | Switch 底层栈 |
 | :--- | :--- | :--- | :--- | :--- |
-| **RM 2000 / 2003** | LCF 事件解释器 | `cores/easyrpg.nro` | [EasyRPG/Player](https://github.com/EasyRPG/Player) `a99ca834` (GPL-3.0) | EGL/OpenGL + `libnx` `audout` |
+| **RM 2000 / 2003** | LCF 事件解释器 | `cores/easyrpg.nro` | [EasyRPG/Player](https://github.com/EasyRPG/Player) `79bf7b00` (GPL-3.0) | EGL/OpenGL + `libnx` `audout` |
 | **RM XP / VX / VX Ace** | Ruby MRI 3.1 (RGSS 1/2/3) | `cores/mkxp-z.nro` | [mkxp-z/mkxp-z](https://github.com/mkxp-z/mkxp-z) `a8f9d9ee` (GPL-2.0) | SDL2 + GLES2 + OpenAL Soft + PhysFS |
-| **RM MV** | JS / PixiJS v4 | `cores/nxjs-mvz.nro` | [TooTallNate/nx.js](https://github.com/TooTallNate/nx.js) `462203af` (MIT) | V8 + Skia / GLES3 WebGL2 + FFmpeg `audren` |
+| **RM MV** | JS / PixiJS v4 | `cores/nxjs-mvz.nro` | [TooTallNate/nx.js](https://github.com/TooTallNate/nx.js) `1f0e898b` (MIT) | V8 + Skia / GLES3 WebGL2 + FFmpeg `audren` |
 | **RM MZ** | JS / PixiJS v5 + Effekseer WASM | `cores/nxjs-mvz.nro` | 同上 | 同上 + Application 模式 V8 WASM JIT |
 
 上游源码经 `third_party/upstreams.lock.json` 锁定精确 Commit，全部修改以补丁队列（`cores/*/patches/SERIES`）形式维护，构建从干净树按序重放，可复现。
+
+### MV/MZ 游戏独立快捷键
+
+在 `config/games/<id>.json` 的 `input.keyboard` 中填写 `{"ZR":"K","MINUS":"4","LSTICK":"M","RSTICK":"Tab"}` 等映射。支持大写字母、数字和 `Tab`。旧启动器可使用 `config/games/<id>.keys.json`，内容为 `{"schemaVersion":1,"input":{"keyboard":{"ZR":"K"}}}`。独立文件按键覆盖，原有游戏操作、ZL 和退出组合键优先。快捷键仍受游戏解锁条件限制。
+
+## 开发版性能日志
+
+三个核心会在启动约 5 秒后向对应游戏日志写入第一条 `[PERF]`，之后约每分钟记录一次。关闭帧率显示也会记录。MV/MZ 还会列出图片、画布和已解码音频的占用。这些数据与堆内存有重叠，不能直接相加。MV 会推迟加载菜单暂时用不到的图片。如果背景音乐解码失败，且游戏仍要求播放同一首曲子，核心会重试一次。实际表现取决于游戏和插件。
+
+MV/MZ 会暂存最近的插件控制台输出，在需要显示控制台或出现未捕获异常时才创建终端画面。本地图片可直接交给原生解码器。图片和画布占用增加时，MV 会自动缩小备用图片缓存。
 
 ## 🛠 从源码构建（开发者）
 
