@@ -15,18 +15,31 @@ Dir.mktmpdir('nxrpg_mkxp_preload_') do |tmp|
   FileUtils.mkdir_p(game_dir)
   File.binwrite(File.join(game_dir, 'Save01.rvdata2'), 'LEGACY_SAVE_BYTES')
 
+  if ENV['TEST_INSTALLED_PATHS']
+    NXRPG_INSTALLED_PATHS = {'图' => '.nxrpg-data/d0', '图/月.png' => '.nxrpg-data/f1.png'}
+    FileUtils.mkdir_p(File.join(game_dir, '.nxrpg-data/d0'))
+    File.binwrite(File.join(game_dir, '.nxrpg-data/f1.png'), 'image')
+  end
   ENV['NXRPG_SAVE_DIR'] = save_dir
   Dir.chdir(game_dir) do
     load File.expand_path('00_nxrpg_save_redirect.rb', __dir__)
     load File.expand_path('01_nxrpg_win32_ext.rb', __dir__)
 
+    if defined?(NXRPG_INSTALLED_PATHS)
+      raise unless File.open('图/月.png', 'rb', &:read) == 'image'
+      raise unless File.binread('图/月.png') == 'image' && File.read('图/月.png') == 'image'
+      raise unless File.directory?('图') && File.file?('图/月.png') && File.stat('图/月.png').size == 5
+      raise unless Dir.children('图') == ['月.png'] && Dir.entries('.').include?('图')
+      raise unless Dir['**/*.png'] == ['图/月.png'] && Dir.foreach('图').to_a.include?('月.png')
+      raise if Dir.entries('.').include?('.nxrpg-data')
+    end
     # 1. Copy-on-Write read fallback from game_dir
     raise 'Expected CoW Save01.rvdata2 to exist' unless File.exist?('Save01.rvdata2')
     raise 'Unexpected CoW content' unless File.binread('Save01.rvdata2') == 'LEGACY_SAVE_BYTES'
 
     # 2. Writes go strictly to save_dir without touching game_dir
     File.open('Save01.rvdata2', 'wb') { |f| f.write('NEW_ISOLATED_SAVE') }
-    raise 'Game dir save should stay untouched' unless File.binread(File.join(game_dir, 'Save01.rvdata2')) == 'LEGACY_SAVE_BYTES'
+    raise 'Game dir save should stay untouched' unless File.nxrpg_orig_open(File.join(game_dir, 'Save01.rvdata2'), 'rb', &:read) == 'LEGACY_SAVE_BYTES'
     raise 'Isolated save missing' unless File.binread(File.join(save_dir, 'Save01.rvdata2')) == 'NEW_ISOLATED_SAVE'
     raise 'Leftover .tmp found' if File.exist?(File.join(save_dir, 'Save01.rvdata2.tmp'))
 

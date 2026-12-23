@@ -48,6 +48,7 @@ while IFS= read -r patch; do
   [[ -z "$patch" || "$patch" == \#* ]] && continue
   git -C "$SRC_STAGE" apply --ignore-whitespace "$PATCH_DIR/$patch"
 done < "$PATCH_DIR/SERIES"
+cp "$ROOT_DIR/common/include/nxrpg/installed_paths.hpp" "$SRC_STAGE/src/"
 cp "$ROOT_DIR/common/include/nxrpg/fps_overlay.hpp" "$SRC_STAGE/src/display/nxrpg_fps_overlay.hpp"
 cp "$ROOT_DIR/common/include/nxrpg/glyph_"*.hpp "$SRC_STAGE/src/display/"
 

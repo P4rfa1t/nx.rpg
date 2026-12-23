@@ -1,0 +1,151 @@
+diff --git a/src/filesystem_native.cpp b/src/filesystem_native.cpp
+--- a/src/filesystem_native.cpp
++++ b/src/filesystem_native.cpp
+@@ -35,29 +35,71 @@
+ #  include <fcntl.h>
+ #endif
+ 
++#include "installed_paths.hpp"
++#include <nlohmann/json.hpp>
++#include <sys/stat.h>
++namespace {
++nxrpg::InstalledPaths installed;
++std::string installedRoot;
++bool relativeGameName(const std::string& path, std::string& rel) {
++    if (installedRoot.empty()) return false;
++    if (path == installedRoot) { rel.clear(); return true; }
++    if (path.compare(0, installedRoot.size()+1, installedRoot + "/") != 0) return false;
++    rel = path.substr(installedRoot.size()+1);
++    while (!rel.empty() && rel.back() == '/') rel.pop_back();
++    return true;
++}
++std::string mappedInput(const std::string& path) {
++    std::string rel;
++    if (!relativeGameName(path, rel)) return path;
++    auto it = installed.targets.find(nxrpg::InstalledPaths::fold(rel));
++    return it == installed.targets.end() ? path : installedRoot + "/" + it->second;
++}
++}
++
++bool LoadInstalledPaths(const std::string& root) {
++    const auto path = root + "/.nxrpg-paths.json";
++    struct stat st{};
++    if (stat(path.c_str(), &st)) return errno == ENOENT && stat((root + "/.nxrpg-data").c_str(), &st) && errno == ENOENT;
++    if (st.st_size < 1 || st.st_size > 8*1024*1024) return false;
++    std::ifstream input(path, std::ios::binary);
++    auto doc = nlohmann::json::parse(input, nullptr, false);
++    if (!doc.is_object() || doc["schemaVersion"] != 1 || !doc["entries"].is_array()) return false;
++    nxrpg::InstalledPaths table;
++    for (const auto& pair : doc["entries"]) {
++        if (!pair.is_array() || pair.size() != 2 || !pair[0].is_string() || !pair[1].is_string()) return false;
++        const auto name = pair[0].get<std::string>(), alias = pair[1].get<std::string>();
++        if (!table.add(name, alias) || stat((root + "/" + table.resolve(name)).c_str(), &st) ||
++            bool(S_ISDIR(st.st_mode)) != (alias[0] == 'd')) return false;
++    }
++    installed = std::move(table);
++    installedRoot = root;
++    return true;
++}
++
+ NativeFilesystem::NativeFilesystem(std::string base_path, FilesystemView parent_fs) : Filesystem(std::move(base_path), parent_fs) {
+ }
+ 
+ bool NativeFilesystem::IsFile(std::string_view path) const {
+-	return Platform::File(ToString(path)).IsFile(false);
++	return Platform::File(mappedInput(ToString(path))).IsFile(false);
+ }
+ 
+ bool NativeFilesystem::IsDirectory(std::string_view dir, bool follow_symlinks) const {
+-	return Platform::File(ToString(dir)).IsDirectory(follow_symlinks);
++	return Platform::File(mappedInput(ToString(dir))).IsDirectory(follow_symlinks);
+ }
+ 
+ bool NativeFilesystem::Exists(std::string_view filename) const {
+-	return Platform::File(ToString(filename)).Exists();
++	return Platform::File(mappedInput(ToString(filename))).Exists();
+ }
+ 
+ int64_t NativeFilesystem::GetFilesize(std::string_view path) const {
+-	return Platform::File(ToString(path)).GetSize();
++	return Platform::File(mappedInput(ToString(path))).GetSize();
+ }
+ 
+ std::streambuf* NativeFilesystem::CreateInputStreambuffer(std::string_view path, std::ios_base::openmode mode) const {
+ #ifdef USE_CUSTOM_FILEBUF
+ 	(void)mode;
+-	int fd = open(ToString(path).c_str(), O_RDONLY);
++	int fd = open(mappedInput(ToString(path)).c_str(), O_RDONLY);
+ 	if (fd < 0) {
+ 		return nullptr;
+ 	}
+@@ -70,7 +112,7 @@
+ #ifdef _MSC_VER
+ 		Utils::ToWideString(path),
+ #else
+-		ToString(path),
++		mappedInput(ToString(path)),
+ #endif
+ 		mode);
+ 
+@@ -117,7 +159,9 @@
+ }
+ 
+ bool NativeFilesystem::GetDirectoryContent(std::string_view path, std::vector<DirectoryTree::Entry>& entries) const {
+-	std::string p = ToString(path);
++	std::string rel;
++    bool mapped = relativeGameName(ToString(path), rel);
++    std::string p = mappedInput(ToString(path));
+ 
+ 	Platform::Directory dir(p);
+ 	if (!dir) {
+@@ -125,11 +169,20 @@
+ 		return false;
+ 	}
+ 
+-	while (dir.Read()) {
++    if (mapped) {
++        auto group = installed.children.find(nxrpg::InstalledPaths::fold(rel));
++        if (group != installed.children.end()) for (const auto& name : group->second) {
++            const auto child = rel.empty() ? name : rel + "/" + name;
++            auto physical = installed.resolve(child);
++            entries.emplace_back(name, physical.find(".nxrpg-data/d") == 0 ?
++                DirectoryTree::FileType::Directory : DirectoryTree::FileType::Regular);
++        }
++    }
++    while (dir.Read()) {
+ 		const auto& name = dir.GetEntryName();
+ 		Platform::FileType type = dir.GetEntryType();
+ 
+-		if (name == "." || name == "..") {
++		if ((mapped && rel.empty() && nxrpg::InstalledPaths::hidden(std::string(name))) || name == "." || name == "..") {
+ 			continue;
+ 		}
+ 
+@@ -137,7 +190,7 @@
+ 		if (type == Platform::FileType::Directory) {
+ 			is_directory = true;
+ 		} else if (type == Platform::FileType::Unknown) {
+-			is_directory = IsDirectory(name, true);
++			is_directory = IsDirectory(p + "/" + std::string(name), true);
+ 		}
+ 
+ 		entries.emplace_back(
+diff --git a/src/platform/switch/main.cpp b/src/platform/switch/main.cpp
+--- a/src/platform/switch/main.cpp
++++ b/src/platform/switch/main.cpp
+@@ -128,6 +128,7 @@
+ }
+ #endif
+ 
++bool LoadInstalledPaths(const std::string& root);
+ std::string nxGlyphLog, nxGlyphEngine;
+ namespace {
+ 	int nxlinkSocket = -1;
+@@ -299,6 +300,7 @@
+ 		nxrpg_bridge::auxiliary_button = binding("auxiliary", HidNpadButton_Y);
+ 
+ 		if (!content_root.empty()) {
++			if (!LoadInstalledPaths(content_root)) { nxrpg_eboot("Invalid installed path map"); return false; }
+ 			args.push_back("--project-path");
+ 			args.push_back(content_root);
+ 		}

@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Installed resource path map (all cores)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "title", "entries"],
+  "properties": {
+    "schemaVersion": {"const": 1},
+    "title": {"type": "string"},
+    "entries": {
+      "type": "array",
+      "items": {
+        "type": "array", "minItems": 2, "maxItems": 2,
+        "prefixItems": [
+          {"type": "string", "pattern": "^(?!.*(?:^|/)\\.{1,2}(?:/|$))[^/:\\\\\\x00-\\x1f]+(?:/[^/:\\\\\\x00-\\x1f]+)*$"},
+          {"type": "string", "pattern": "^(?:d[0-9]+|f[0-9]+(?:\\.[a-zA-Z0-9_]{1,16})?)$"}
+        ]
+      }
+    }
+  }
+}

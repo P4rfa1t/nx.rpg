@@ -28,13 +28,14 @@ module NxRpgSaveRedirect
 
     # Relative path or explicit path inside cwd (game folder)
     cwd = Dir.pwd.tr('\\', '/').sub(%r{/*\z}, '')
-    if p.start_with?("#{cwd}/")
+    if !cwd.empty? && p.start_with?("#{cwd}/")
       p = p[(cwd.length + 1)..]
     elsif p.start_with?('./')
       p = p[2..]
     elsif p.start_with?('/') || p.include?(':')
       return nil
     end
+    return nil if p.split('/').include?('..')
     p
   end
 
@@ -47,18 +48,23 @@ module NxRpgSaveRedirect
     SAVE_PATTERNS.any? { |pat| pat.match?(base) }
   end
 
+  PATHS = defined?(NXRPG_INSTALLED_PATHS) ? NXRPG_INSTALLED_PATHS : {} unless const_defined?(:PATHS)
+  LOOKUP = PATHS.transform_keys { |name| name.tr('A-Z', 'a-z') }.freeze unless const_defined?(:LOOKUP)
+
+  def resource(path)
+    return path if LOOKUP.empty?
+    rel = normalize_rel(path)
+    rel ? LOOKUP.fetch(rel.tr('A-Z', 'a-z'), path) : path
+  end
+
   def redirect_for_read(path)
     sdir = save_dir
-    return path if sdir.nil?
-
     rel = normalize_rel(path)
-    return path unless save_relative_path?(rel)
-
-    isolated = "#{sdir}/#{rel}"
-    return isolated if File.exist?(isolated)
-
-    # Copy-on-Write fallback to pre-existing save in game folder
-    path
+    if sdir && save_relative_path?(rel)
+      isolated = "#{sdir}/#{rel}"
+      return isolated if File.nxrpg_orig_exist?(isolated)
+    end
+    resource(path)
   end
 
   def redirect_for_write(path)
@@ -186,12 +192,75 @@ if NxRpgSaveRedirect.save_dir
     alias unlink delete
   end
 
+  unless NxRpgSaveRedirect::PATHS.empty?
+    class << File
+      %i[read binread readlines foreach stat directory? readable?].each do |method|
+        original = instance_method(method)
+        define_method(method) do |path, *args, **opts, &block|
+          original.bind_call(self, NxRpgSaveRedirect.redirect_for_read(path), *args, **opts, &block)
+        end
+      end
+      alias exists? exist?
+    end
+  end
+
   class << Dir
+    unless NxRpgSaveRedirect::PATHS.empty?
+      alias nxrpg_entries entries
+      def entries(path, **opts)
+        rel = path.to_s == pwd ? '' : NxRpgSaveRedirect.normalize_rel(path)
+        return nxrpg_entries(path, **opts) unless rel
+        rel = rel.sub(%r{/+\z}, '')
+        rel = '' if rel == '.'
+        prefix = rel.empty? ? '' : rel + '/'
+        names = nxrpg_entries(rel.empty? ? '.' : NxRpgSaveRedirect.resource(rel), **opts)
+        names -= %w[.nxrpg-data .nxrpg-paths.json] if rel.empty?
+        NxRpgSaveRedirect::PATHS.each_key do |name|
+          next unless name.start_with?(prefix)
+          leaf = name.delete_prefix(prefix)
+          names << leaf unless leaf.include?('/')
+        end
+        names.uniq
+      end
+      def children(path, **opts)
+        entries(path, **opts) - %w[. ..]
+      end
+      def foreach(path, **opts, &block)
+        return enum_for(__method__, path, **opts) unless block
+        entries(path, **opts).each(&block)
+        nil
+      end
+      def each_child(path, **opts, &block)
+        return enum_for(__method__, path, **opts) unless block
+        children(path, **opts).each(&block)
+        nil
+      end
+      def exist?(path)
+        File.directory?(path)
+      end
+      alias exists? exist?
+    end
+    def [](*patterns)
+      glob(patterns)
+    end unless NxRpgSaveRedirect::PATHS.empty?
     alias nxrpg_orig_glob glob
 
     def glob(pattern, *flags, &block)
       pats = pattern.is_a?(Array) ? pattern : [pattern]
       results = nxrpg_orig_glob(pats, *flags)
+      unless NxRpgSaveRedirect::PATHS.empty?
+        results.reject! { |n| NxRpgSaveRedirect.normalize_rel(n).to_s.match?(%r{\A\.nxrpg-(?:data|paths\.json)(?:/|\z)}) }
+        pats.each do |pat|
+          rel = NxRpgSaveRedirect.normalize_rel(pat)
+          next unless rel
+          prefix = pat.to_s.tr('\\', '/').delete_suffix(rel)
+          NxRpgSaveRedirect::PATHS.each_key do |name|
+            results << prefix + name if File.fnmatch?(rel, name, File::FNM_PATHNAME | File::FNM_EXTGLOB | flags.first.to_i)
+          end
+        end
+        results.uniq!
+        results.sort!
+      end
       sdir = NxRpgSaveRedirect.save_dir
       if sdir && File.directory?(sdir)
         pats.each do |pat|

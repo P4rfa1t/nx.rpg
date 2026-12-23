@@ -1,0 +1,275 @@
+diff --git a/src/sharedstate.cpp b/src/sharedstate.cpp
+--- a/src/sharedstate.cpp
++++ b/src/sharedstate.cpp
+@@ -23,6 +23,8 @@
+ 
+ #include "util.h"
+ #include "filesystem.h"
++#include "installed_paths.hpp"
++extern nxrpg::InstalledPaths nxInstalled;
+ #include "graphics.h"
+ #include "input.h"
+ #include "audio.h"
+@@ -144,7 +146,7 @@
+ 		if (gl.ReleaseShaderCompiler)
+ 			gl.ReleaseShaderCompiler();
+ 
+-		std::string archPath = config.execName + gameArchExt();
++		std::string archPath = nxInstalled.resolve(config.execName + gameArchExt());
+ 
+ 		for (size_t i = 0; i < config.patches.size(); ++i)
+ 			fileSystem.addPath(config.patches[i].c_str());
+diff --git a/src/config.cpp b/src/config.cpp
+--- a/src/config.cpp
++++ b/src/config.cpp
+@@ -6,6 +6,31 @@
+ //
+ 
+ #include "config.h"
++#include "util/exception.h"
++#include "installed_paths.hpp"
++#include <fstream>
++#include <sys/stat.h>
++
++nxrpg::InstalledPaths nxInstalled;
++static void loadInstalledPaths() {
++    const char *file = ".nxrpg-paths.json";
++    struct stat st{};
++    if (stat(file, &st) && errno == ENOENT && stat(".nxrpg-data", &st) && errno == ENOENT) return;
++    try {
++        if (stat(file, &st) || st.st_size <= 0 || st.st_size > 8*1024*1024) throw 0;
++        std::ifstream stream(file, std::ios::binary);
++        auto doc = json5pp::parse(stream);
++        auto &obj = doc.as_object();
++        if (obj.at("schemaVersion").as_integer() != 1) throw 0;
++        for (auto &row : obj.at("entries").as_array()) {
++            auto &pair = row.as_array();
++            if (pair.size() != 2) throw 0;
++            auto name = pair[0].as_string(), alias = pair[1].as_string();
++            if (!nxInstalled.add(name, alias) || stat(nxInstalled.resolve(name).c_str(), &st) ||
++                (bool(S_ISDIR(st.st_mode)) != (alias[0] == 'd'))) throw 0;
++        }
++    } catch (...) { throw Exception(Exception::MKXPError, "Invalid installed path map"); }
++}
+ #include <SDL_filesystem.h>
+ #include <assert.h>
+ 
+@@ -346,6 +371,7 @@
+         throw Exception(Exception::MKXPError, "Unable to switch into gameFolder %s", gameFolder.c_str());
+     }
+     
++    if (nxrpg.active) loadInstalledPaths();
+     readGameINI();
+     
+     // Now check for an extra mkxp.conf in the user's save directory and merge anything else from that
+@@ -471,7 +497,7 @@
+         return;
+     }
+     
+-    std::string iniFileName(execName + ".ini");
++    std::string iniFileName = nxInstalled.resolve(execName + ".ini");
+     SDLRWStream iniFile(iniFileName.c_str(), "r");
+     
+     bool convSuccess = false;
+diff --git a/src/filesystem/filesystem.cpp b/src/filesystem/filesystem.cpp
+--- a/src/filesystem/filesystem.cpp
++++ b/src/filesystem/filesystem.cpp
+@@ -394,18 +394,41 @@
+   }
+ };
+ 
++#include "installed_paths.hpp"
++extern nxrpg::InstalledPaths nxInstalled;
++// Enumerate the original names for both the cache and uncached readers.
++static void enumerateInstalled(const char *dir, PHYSFS_EnumerateCallback cb, void *ctx) {
++  if (nxInstalled.targets.empty()) { PHYSFS_enumerate(dir, cb, ctx); return; }
++  const auto key = nxrpg::InstalledPaths::fold(dir);
++  auto extra = nxInstalled.children.find(key);
++  if (extra != nxInstalled.children.end()) {
++    for (const auto &name : extra->second)
++      if (cb(ctx, dir, name.c_str()) != PHYSFS_ENUM_OK) return;
++  }
++  if (nxInstalled.targets.count(key)) return;
++  struct State { PHYSFS_EnumerateCallback callback; void *context; } state{cb, ctx};
++  PHYSFS_enumerate(dir, [](void *opaque, const char *parent, const char *leaf) {
++    auto &st = *static_cast<State *>(opaque);
++    if (!*parent && nxrpg::InstalledPaths::hidden(leaf)) return PHYSFS_ENUM_OK;
++    auto name = *parent ? std::string(parent) + "/" + leaf : std::string(leaf);
++    if (nxInstalled.targets.count(nxrpg::InstalledPaths::fold(name))) return PHYSFS_ENUM_OK;
++    return st.callback(st.context, parent, leaf);
++  }, &state);
++}
++
+ static PHYSFS_EnumerateCallbackResult cacheEnumCB(void *d, const char *origdir,
+                                                   const char *fname) {
+   if (shState && shState->rtData().rqTerm)
+     throw Exception(Exception::MKXPError, "Game close requested. Aborting path cache enumeration.");
+ 
+   CacheEnumData &data = *static_cast<CacheEnumData *>(d);
+-  char fullPath[512];
++  std::vector<char> storage(strlen(origdir) + strlen(fname) + 513);
++  auto fullPath = storage.data();
+ 
+   if (!*origdir)
+-    snprintf(fullPath, sizeof(fullPath), "%s", fname);
++    snprintf(fullPath, storage.size(), "%s", fname);
+   else
+-    snprintf(fullPath, sizeof(fullPath), "%s/%s", origdir, fname);
++    snprintf(fullPath, storage.size(), "%s/%s", origdir, fname);
+ 
+   /* Deal with OSX' weird UTF-8 standards */
+   data.toNFC(fullPath);
+@@ -415,7 +438,7 @@
+   strTolower(lowerCase);
+ 
+   PHYSFS_Stat stat;
+-  PHYSFS_stat(fullPath, &stat);
++  if (!PHYSFS_stat(nxInstalled.resolve(fullPath).c_str(), &stat)) return PHYSFS_ENUM_OK;
+ 
+   if (stat.filetype == PHYSFS_FILETYPE_DIRECTORY) {
+     /* Create a new list for this directory */
+@@ -423,7 +446,7 @@
+ 
+     /* Iterate over its contents */
+     data.fileLists.push(&list);
+-    PHYSFS_enumerate(fullPath, cacheEnumCB, d);
++    enumerateInstalled(fullPath, cacheEnumCB, d);
+     data.fileLists.pop();
+   } else {
+     /* Get the file list for the directory we're currently
+@@ -446,7 +469,7 @@
+ 
+   CacheEnumData data(p);
+   data.fileLists.push(&p->fileLists[""]);
+-  PHYSFS_enumerate("", cacheEnumCB, &data);
++  enumerateInstalled("", cacheEnumCB, &data);
+ 
+   p->havePathCache = true;
+ 
+@@ -486,10 +509,10 @@
+   if (strcmp(lowExt, "ttf") && strcmp(lowExt, "otf"))
+     return PHYSFS_ENUM_OK;
+ 
+-  char filename[512];
+-  snprintf(filename, sizeof(filename), "%s/%s", dir, fname);
+-
+-  PHYSFS_File *handle = PHYSFS_openRead(filename);
++  const auto path = std::string(dir) + "/" + fname;
++  const char* filename = path.c_str();
++
++  PHYSFS_File *handle = PHYSFS_openRead(nxInstalled.resolve(filename).c_str());
+ 
+   if (!handle)
+     return PHYSFS_ENUM_ERROR;
+@@ -518,7 +541,7 @@
+   buffer[i] = '\0';
+ 
+   if (strcmp(buffer, "fonts") == 0)
+-    PHYSFS_enumerate(fname, fontSetEnumCB, data);
++    enumerateInstalled(fname, fontSetEnumCB, data);
+ 
+   return PHYSFS_ENUM_OK;
+ }
+@@ -526,7 +549,7 @@
+ void FileSystem::initFontSets(SharedFontState &sfs) {
+   FontSetsCBData d = {p, &sfs};
+ 
+-  PHYSFS_enumerate("", findFontsFolderCB, &d);
++  enumerateInstalled("", findFontsFolderCB, &d);
+ }
+ 
+ struct OpenReadEnumData {
+@@ -560,7 +583,7 @@
+ static PHYSFS_EnumerateCallbackResult
+ openReadEnumCB(void *d, const char *dirpath, const char *filename) {
+   OpenReadEnumData &data = *static_cast<OpenReadEnumData *>(d);
+-  char buffer[512];
++  std::string full;
+   const char *fullPath;
+ 
+   if (data.stopSearching)
+@@ -573,8 +596,8 @@
+   if (!*dirpath) {
+     fullPath = filename;
+   } else {
+-    snprintf(buffer, sizeof(buffer), "%s/%s", dirpath, filename);
+-    fullPath = buffer;
++    full = std::string(dirpath) + "/" + filename;
++    fullPath = full.c_str();
+   }
+ 
+   char last = filename[data.filenameN];
+@@ -589,7 +612,7 @@
+   if (data.pathTrans)
+     fullPath = (*data.pathTrans)[fullPath].c_str();
+ 
+-  PHYSFS_File *phys = PHYSFS_openRead(fullPath);
++  PHYSFS_File *phys = PHYSFS_openRead(nxInstalled.resolve(fullPath).c_str());
+ 
+   if (!phys) {
+     /* Failing to open this file here means there must
+@@ -613,8 +636,9 @@
+ 
+ void FileSystem::openRead(OpenHandler &handler, const char *filename) {
+   std::string filename_nm = normalize(filename, false, false);
+-  char buffer[512];
+-  size_t len = strcpySafe(buffer, filename_nm.c_str(), sizeof(buffer), -1);
++  std::vector<char> bytes(filename_nm.size() + 1);
++  auto buffer = bytes.data();
++  size_t len = strcpySafe(buffer, filename_nm.c_str(), bytes.size(), -1);
+   char *delim;
+ 
+   if (p->havePathCache)
+@@ -649,7 +673,7 @@
+     for (size_t i = 0; i < fileList.size(); ++i)
+       openReadEnumCB(&data, dir, fileList[i].c_str());
+   } else {
+-    PHYSFS_enumerate(dir, openReadEnumCB, &data);
++    enumerateInstalled(dir, openReadEnumCB, &data);
+   }
+ 
+   if (data.physfsError)
+@@ -662,7 +686,7 @@
+ void FileSystem::openReadRaw(SDL_RWops &ops, const char *filename,
+                              bool freeOnClose) {
+ 
+-  PHYSFS_File *handle = PHYSFS_openRead(normalize(filename, 0, 0).c_str());
++  PHYSFS_File *handle = PHYSFS_openRead(nxInstalled.resolve(normalize(filename, 0, 0)).c_str());
+ 
+   if (!handle)
+     throw Exception(Exception::NoFileError, "%s", filename);
+@@ -677,7 +701,7 @@
+ }
+ 
+ bool FileSystem::exists(const char *filename) {
+-  return PHYSFS_exists(normalize(filename, false, false).c_str());
++  return PHYSFS_exists(nxInstalled.resolve(normalize(filename, false, false)).c_str());
+ }
+ 
+ const char *FileSystem::desensitize(const char *filename) {
+diff --git a/binding/binding-mri.cpp b/binding/binding-mri.cpp
+--- a/binding/binding-mri.cpp
++++ b/binding/binding-mri.cpp
+@@ -19,6 +19,8 @@
+  ** along with mkxp.  If not, see <http://www.gnu.org/licenses/>.
+  */
+ 
++#include "installed_paths.hpp"
++extern nxrpg::InstalledPaths nxInstalled;
+ #include "audio/audio.h"
+ #include "filesystem/filesystem.h"
+ #include "display/graphics.h"
+@@ -1057,6 +1059,13 @@
+         rb_ary_store(script, 3, rb_utf8_str_new_cstr(decodeBuffer.c_str()));
+     }
+     
++    if (!nxInstalled.originals.empty()) {
++        VALUE paths = rb_hash_new();
++        for (const auto &name : nxInstalled.originals) {
++            rb_hash_aset(paths, rb_utf8_str_new_cstr(name.c_str()), rb_utf8_str_new_cstr(nxInstalled.resolve(name).c_str()));
++        }
++        rb_define_global_const("NXRPG_INSTALLED_PATHS", rb_obj_freeze(paths));
++    }
+     /* Execute preloaded scripts */
+     for (std::vector<std::string>::const_iterator i = conf.preloadScripts.begin();
+          i != conf.preloadScripts.end(); ++i)

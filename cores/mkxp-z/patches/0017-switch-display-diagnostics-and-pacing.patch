@@ -1,0 +1,1150 @@
+diff --git a/binding/binding-mri.cpp b/binding/binding-mri.cpp
+--- a/binding/binding-mri.cpp
++++ b/binding/binding-mri.cpp
+@@ -1,3 +1,4 @@
++#include "nx_diagnostics.h"
+ /*
+  ** binding-mri.cpp
+  **
+@@ -980,13 +981,18 @@
+     nxrpg_boot2("[boot] runRMXPScripts: scriptPack=%s", scriptPack.c_str());
+ #endif
+     
++    auto scriptFailure = [](const std::string &reason) {
++        auto &error = shState->rtData().rgssErrorMsg;
++        error = nxdiag::hint() + " script pack: " + reason;
++        nxrpg_boot2("[RGSS] %s", error.c_str());
++    };
+     if (scriptPack.empty()) {
+-        showMsg("No script file has been specified. Check the game's INI and try again.");
++        scriptFailure("No script file has been specified. Check the game's INI and try again.");
+         return;
+     }
+     
+     if (!shState->fileSystem().exists(scriptPack.c_str())) {
+-        showMsg("Unable to load scripts from '" + scriptPack + "'");
++        scriptFailure("Unable to load scripts from '" + scriptPack + "'");
+         return;
+     }
+     
+@@ -999,12 +1005,12 @@
+         scriptArray = kernelLoadDataInt(scriptPack.c_str(), false, false);
+         nxrpg_boot2("[boot] kernelLoadDataInt ok (script entries loaded)");
+     } catch (const Exception &e) {
+-        showMsg(std::string("Failed to read script data: ") + e.msg);
++        scriptFailure(std::string("Failed to read script data: ") + e.msg);
+         return;
+     }
+     
+     if (!RB_TYPE_P(scriptArray, RUBY_T_ARRAY)) {
+-        showMsg("Failed to read script data");
++        scriptFailure("Failed to read script data");
+         return;
+     }
+     
+@@ -1018,8 +1024,11 @@
+     for (long i = 0; i < scriptCount; ++i) {
+         VALUE script = rb_ary_entry(scriptArray, i);
+         
+-        if (!RB_TYPE_P(script, RUBY_T_ARRAY))
+-            continue;
++        if (!RB_TYPE_P(script, RUBY_T_ARRAY) || !RB_TYPE_P(rb_ary_entry(script, 1), RUBY_T_STRING) ||
++            !RB_TYPE_P(rb_ary_entry(script, 2), RUBY_T_STRING)) {
++            scriptFailure("invalid entry " + std::to_string(i));
++            return;
++        }
+         
+         VALUE scriptName = rb_ary_entry(script, 1);
+         VALUE scriptString = rb_ary_entry(script, 2);
+@@ -1051,9 +1060,8 @@
+             snprintf(buffer, sizeof(buffer), "Error decoding script %ld: '%s'", i,
+                      RSTRING_PTR(scriptName));
+             
+-            showMsg(buffer);
+-            
+-            break;
++            scriptFailure(buffer);
++            return;
+         }
+         
+         rb_ary_store(script, 3, rb_utf8_str_new_cstr(decodeBuffer.c_str()));
+@@ -1089,6 +1097,7 @@
+     if (!shState->rtData().rqTerm)
+         nxrpg_boot2("[boot] starting RGSS game scripts (count=%ld)", scriptCount);
+ #endif
++    std::string().swap(decodeBuffer);
+     while (true) {
+         for (long i = 0; i < scriptCount; ++i) {
+             if (shState->rtData().rqTerm)
+@@ -1109,7 +1118,7 @@
+             else
+                 len = snprintf(buf, sizeof(buf), SCRIPT_SECTION_FMT, i);
+             
+-            fname = newStringUTF8(buf, len);
++            fname = newStringUTF8(buf, len >= 0 && size_t(len) < sizeof(buf) ? len : int(strlen(buf)));
+             btData.scriptNames.insert(buf, scriptName);
+             
+             
+@@ -1156,7 +1165,9 @@
+ static void showExc(VALUE exc, const BacktraceData &btData) {
+     VALUE bt = rb_funcall2(exc, rb_intern("backtrace"), 0, NULL);
+     VALUE msg = rb_funcall2(exc, rb_intern("message"), 0, NULL);
++    if (!RB_TYPE_P(bt, RUBY_T_ARRAY)) bt = rb_ary_new();
+     VALUE bt0 = rb_ary_entry(bt, 0);
++    if (!RB_TYPE_P(bt0, RUBY_T_STRING)) bt0 = rb_str_new_cstr("unknown:0:in script");
+     VALUE name = rb_class_path(rb_obj_class(exc));
+     
+     VALUE ds = rb_sprintf("%" PRIsVALUE ": %" PRIsVALUE " (%" PRIsVALUE ")",
+@@ -1176,7 +1187,8 @@
+ #endif
+     Debug() << StringValueCStr(ds);
+     
+-    char *s = RSTRING_PTR(bt0);
++    std::string location(RSTRING_PTR(bt0), RSTRING_LEN(bt0));
++    char *s = &location[0];
+     
+     char line[16];
+     std::string file(512, '\0');
+@@ -1220,7 +1232,11 @@
+     
+ #ifdef __SWITCH__
+     // Don't create another window while EGL owns the only Switch surface.
+-    shState->rtData().rgssErrorMsg = ms.c_str();
++    shState->rtData().rgssErrorMsg = nxdiag::hint() + " | " + ms.c_str();
++    for (long i = 0; i < RARRAY_LEN(bt) && i < 5; ++i) {
++        VALUE frame = rb_ary_entry(bt, i);
++        if (RB_TYPE_P(frame, RUBY_T_STRING)) std::fprintf(stderr, "[RGSS] frame=%ld %.200s\n", i, RSTRING_PTR(frame));
++    }
+     nxrpg_boot2("[boot] RGSS script exception: %s", ms.c_str());
+ #else
+     showMsg(ms);
+@@ -1256,6 +1272,9 @@
+     int argc = 0;
+     char **argv = 0;
+     nxrpg_boot2("[boot] mriBindingExecute: ruby_sysinit...");
++    // Allow a modest startup nursery for RGSS database and script objects.
++    // Preserve explicit runtime overrides and MRI's adaptive GC thresholds.
++    setenv("RUBY_GC_HEAP_INIT_SLOTS", "30000", 0);
+     ruby_sysinit(&argc, &argv);
+     
+     nxrpg_boot2("[boot] RUBY_INIT_STACK + ruby_init...");
+diff --git a/binding/graphics-binding.cpp b/binding/graphics-binding.cpp
+--- a/binding/graphics-binding.cpp
++++ b/binding/graphics-binding.cpp
+@@ -1,3 +1,4 @@
++#include "nx_perf.h"
+ /*
+  ** graphics-binding.cpp
+  **
+@@ -36,6 +37,15 @@
+ 
+ RB_METHOD_GUARD(graphicsUpdate)
+ {
++    // Only the Ruby thread with the GVL may inspect MRI statistics.
++    static thread_local nxperf::Clock::time_point previous;
++    if (previous.time_since_epoch().count()) nxperf::logic.add(nxperf::Clock::now() - previous);
++    static unsigned sample = 0;
++    if ((sample++ % 120) == 0) {
++        nxperf::gcCount = rb_gc_count();
++        nxperf::gcMs = rb_gc_stat(ID2SYM(rb_intern("time")));
++        nxperf::liveSlots = rb_gc_stat(ID2SYM(rb_intern("heap_live_slots")));
++    }
+     RB_UNUSED_PARAM;
+ #if RAPI_MAJOR >= 2
+     drop_gvl_guard([](void*) -> void* {
+@@ -45,6 +55,7 @@
+ #else
+     shState->graphics().update();
+ #endif
++    previous = nxperf::Clock::now();
+     return Qnil;
+ }
+ RB_METHOD_GUARD_END
+diff --git a/src/config.cpp b/src/config.cpp
+--- a/src/config.cpp
++++ b/src/config.cpp
+@@ -237,6 +237,7 @@
+     });
+     
+     auto &opts = optsJ.as_object();
++    bool manifestVideo = false, fixed = true, integer = false, sync = true;
+     
+ #define GUARD(exp) \
+ try { exp } catch (...) {}
+@@ -306,7 +307,10 @@
+                 if (vo["scalingMode"].is_string()) {
+                     nxrpg.nativeSize = vo["scalingMode"].as_string() == "native";
+                     if (nxrpg.nativeSize) opts["integerScalingActive"] = false;
+-                    opts["fixedAspectRatio"] = (vo["scalingMode"].as_string() != "stretch");
++                    fixed = vo["scalingMode"].as_string() != "stretch";
++                    GUARD(integer = opts["integerScalingActive"].as_boolean();)
++                    GUARD(sync = opts["vsync"].as_boolean();)
++                    manifestVideo = true;
+                 }
+             }
+             if (mo["input"].is_object()) {
+@@ -378,6 +382,13 @@
+     userConfPath = mkxp_fs::normalizePath(std::string(customDataPath + "/" CONF_FILE).c_str(), 0, 1);
+     json::value userConf = readConfFile(userConfPath.c_str());
+     copyObject(optsJ, userConf);
++    // launch.json already includes the per-game overrides.
++    if (manifestVideo) {
++        opts["fixedAspectRatio"] = fixed;
++        opts["integerScalingActive"] = integer && fixed && !nxrpg.nativeSize;
++        opts["integerScalingLastMile"] = false;
++        opts["vsync"] = sync;
++    }
+     
+     // now RESUME
+     
+diff --git a/src/eventthread.cpp b/src/eventthread.cpp
+--- a/src/eventthread.cpp
++++ b/src/eventthread.cpp
+@@ -278,7 +278,7 @@
+             case SDL_MOUSEBUTTONDOWN :
+             case SDL_MOUSEBUTTONUP :
+             case SDL_MOUSEMOTION :
+-                if (event.button.which == SDL_TOUCH_MOUSEID)
++                if (event.button.which == SDL_TOUCH_MOUSEID && !rtData.config.nxrpg.enableTouch)
+                     continue;
+                 break;
+                 
+@@ -488,10 +488,14 @@
+                 break;
+                 
+             case SDL_MOUSEBUTTONDOWN :
++                if (event.button.button >= sizeof(mouseState.buttons) / sizeof(bool)) break;
++                mouseState.x = event.button.x; mouseState.y = event.button.y;
++                mouseState.inWindow = true;
+                 mouseState.buttons[event.button.button] = true;
+                 break;
+                 
+             case SDL_MOUSEBUTTONUP :
++                if (event.button.button >= sizeof(mouseState.buttons) / sizeof(bool)) break;
+                 mouseState.buttons[event.button.button] = false;
+                 break;
+                 
+@@ -505,6 +509,7 @@
+             case SDL_MOUSEWHEEL :
+                 /* Only consider vertical scrolling for now */
+                 SDL_AtomicAdd(&verticalScrollDistance, event.wheel.y);
++                break;
+                 
+             case SDL_FINGERDOWN :
+                 i = event.tfinger.fingerId;
+diff --git a/src/eventthread.h b/src/eventthread.h
+--- a/src/eventthread.h
++++ b/src/eventthread.h
+@@ -33,6 +33,7 @@
+ #include <stdint.h>
+ 
+ #include "config.h"
++#include "nx_view.h"
+ #include "etc-internal.h"
+ #include "sdl-util.h"
+ #include "keybindings.h"
+@@ -263,6 +264,7 @@
+     
+     SDL_GLContext glContext;
+ 
++    nxview::Axis pointerX, pointerY;
+ 	Vec2 sizeResoRatio;
+ 	Vec2i screenOffset;
+     int scale;
+diff --git a/src/main.cpp b/src/main.cpp
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -394,13 +394,22 @@
+   if (conf.fullscreen)
+     winFlags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
+ 
++  SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, conf.nxrpg.enableTouch ? "1" : "0");
+   if (SDL_Init(SDL_INIT_VIDEO) < 0) {
+     return nullptr;
+   }
+ 
+   SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GetHintBoolean(SDL_HINT_OPENGL_ES_DRIVER, SDL_FALSE) ? SDL_GL_CONTEXT_PROFILE_ES : SDL_GL_CONTEXT_PROFILE_CORE | SDL_GL_CONTEXT_PROFILE_COMPATIBILITY);
+ 
+-  SDL_Window *window = SDL_CreateWindow(conf.windowTitle.c_str(), SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, conf.defScreenW, conf.defScreenH, winFlags);
++  int surfaceW = conf.defScreenW, surfaceH = conf.defScreenH;
++#ifdef __SWITCH__
++  // The SDL window owns the physical surface. RGSS retains its logical size.
++  SDL_DisplayMode display{};
++  if (SDL_GetCurrentDisplayMode(0, &display) == 0 && display.w > 0 && display.h > 0) {
++    surfaceW = display.w; surfaceH = display.h;
++  } else { surfaceW = 1280; surfaceH = 720; }
++#endif
++  SDL_Window *window = SDL_CreateWindow(conf.windowTitle.c_str(), SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, surfaceW, surfaceH, winFlags);
+   if (window == nullptr) {
+     SDL_QuitSubSystem(SDL_INIT_VIDEO);
+   }
+@@ -785,7 +794,7 @@
+       return 0;
+     }
+ #ifdef __SWITCH__
+-    nxrpg_boot("[boot] window created %dx%d", conf.defScreenW, conf.defScreenH);
++    nxrpg_boot("[boot] window created, RGSS defaults %dx%d", conf.defScreenW, conf.defScreenH);
+ #endif
+ 
+     if (!EventThread::allocUserEvents()) {
+@@ -1147,7 +1156,9 @@
+   printGLInfo();
+ 
+   bool vsync = conf.vsync || conf.syncToRefreshrate;
+-  SDL_GL_SetSwapInterval(vsync ? 1 : 0);
++  const int swapResult = SDL_GL_SetSwapInterval(vsync ? 1 : 0);
++  nxrpg_boot("[video] requestedVsync=%d result=%d effectiveInterval=%d", vsync, swapResult, SDL_GL_GetSwapInterval());
++  if (swapResult != 0 || SDL_GL_GetSwapInterval() != 1) conf.syncToRefreshrate = false;
+ 
+   // GLDebugLogger dLogger;
+   return glCtx;
+diff --git a/src/nx_diagnostics.h b/src/nx_diagnostics.h
+new file mode 100644
+--- /dev/null
++++ b/src/nx_diagnostics.h
+@@ -0,0 +1,28 @@
++#pragma once
++#include <cstdio>
++#include <string>
++namespace nxdiag {
++extern int version;
++extern bool mounted;
++inline const char *pool() {
++    switch (version) {
++        case 1: return "rtp/rmxp";
++        case 2: return "rtp/rmvx";
++        case 3: return "rtp/rmvxa";
++        default: return "unknown";
++    }
++}
++inline std::string hint() {
++    return std::string("RGSS") + std::to_string(version) + " " + pool() +
++        (mounted ? " mounted" : " not mounted (optional)");
++}
++inline void missing(const char *file) {
++    static thread_local unsigned reports = 0;
++    if (reports >= 16) return;
++    ++reports;
++    std::string path(file);
++    if (path.size() > 240) path.resize(240);
++    for (auto &c : path) if (static_cast<unsigned char>(c) < 32) c = '?';
++    std::fprintf(stderr, "[RESOURCE] %s missing=%s (check game files and matching RTP)\n", hint().c_str(), path.c_str());
++}
++}
+diff --git a/src/nx_perf.h b/src/nx_perf.h
+new file mode 100644
+--- /dev/null
++++ b/src/nx_perf.h
+@@ -0,0 +1,42 @@
++#pragma once
++#include <atomic>
++#include <chrono>
++#include <cstdio>
++#include <cstdint>
++
++namespace nxperf {
++using Clock = std::chrono::steady_clock;
++struct Metric {
++    std::atomic<uint64_t> calls{0}, us{0}, peak{0};
++    void add(Clock::duration elapsed) {
++        auto delta = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count());
++        calls.fetch_add(1, std::memory_order_relaxed);
++        us.fetch_add(delta, std::memory_order_relaxed);
++        auto old = peak.load(std::memory_order_relaxed);
++        while (old < delta && !peak.compare_exchange_weak(old, delta, std::memory_order_relaxed)) {}
++    }
++};
++struct Timer {
++    Metric &metric;
++    Clock::time_point start = Clock::now();
++    ~Timer() { metric.add(Clock::now() - start); }
++};
++extern Metric logic, render, limiter, swap, read, audio, tiles, atlas, upload, text;
++extern std::atomic<unsigned> hits, misses, bypass, evictions, skipped, poolBytes;
++extern std::atomic<size_t> gcCount, gcMs, liveSlots;
++inline void report() {
++    char data[1024];
++    int pos = 0;
++    auto field = [&](const char *name, Metric &m) {
++        if (pos < 0 || size_t(pos) >= sizeof(data)) return;
++        pos += std::snprintf(data + pos, sizeof(data) - pos, " %s=%llu/%.2f/%.2f", name,
++            (unsigned long long)m.calls.exchange(0), m.us.exchange(0) / 1000., m.peak.exchange(0) / 1000.);
++    };
++    field("betweenUpdates", logic); field("composite", render); field("limiter", limiter);
++    field("swap", swap); field("read", read); field("audioPlay", audio); field("tileBuffers", tiles);
++    field("atlas", atlas); field("bitmapUpload", upload); field("drawText", text);
++    std::fprintf(stderr, "[RGSS-PERF] calls/totalMs/maxMs%s texHits=%u texMisses=%u bypass=%u evicted=%u poolBytes=%u skipped=%u gcTotal=%zu gcTotalMs=%zu liveSlots=%zu\n",
++        data, hits.exchange(0), misses.exchange(0), bypass.exchange(0), evictions.exchange(0), poolBytes.load(),
++        skipped.exchange(0), gcCount.load(), gcMs.load(), liveSlots.load());
++}
++}
+diff --git a/src/nx_view.h b/src/nx_view.h
+new file mode 100644
+--- /dev/null
++++ b/src/nx_view.h
+@@ -0,0 +1,32 @@
++#pragma once
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++
++namespace nxview {
++struct Rect { int x, y, w, h; };
++inline Rect layout(int w, int h, int sw, int sh, bool native, bool fixed, bool integer) {
++    int dw = w, dh = h;
++    if (native && sw <= w && sh <= h) {
++        dw = sw; dh = sh;
++    } else if (fixed || native) {
++        const int factor = std::min(w / sw, h / sh);
++        if (integer && factor >= 1) {
++            dw = factor * sw; dh = factor * sh;
++        } else if (int64_t(w) * sh > int64_t(h) * sw) {
++            dw = std::max(1, int(std::lround(double(h) * sw / sh)));
++        } else {
++            dh = std::max(1, int(std::lround(double(w) * sh / sw)));
++        }
++    }
++    return {(w - dw) / 2, (h - dh) / 2, dw, dh};
++}
++struct Axis {
++    int window = 1, surface = 1, offset = 0, extent = 1, logical = 1;
++    int map(int point) const {
++        const double physical = double(point) * surface / window;
++        return int(std::floor((physical - offset) * logical / extent));
++    }
++    bool inside(int point) const { const int v = map(point); return v >= 0 && v < logical; }
++};
++}
+diff --git a/src/sharedstate.cpp b/src/sharedstate.cpp
+--- a/src/sharedstate.cpp
++++ b/src/sharedstate.cpp
+@@ -1,3 +1,8 @@
++#include "nx_diagnostics.h"
++namespace nxdiag {
++int version = 0;
++bool mounted = false;
++}
+ /*
+ ** sharedstate.cpp
+ **
+@@ -164,14 +169,18 @@
+ 		/* nx.rpg: a missing/unmountable RTP directory must not kill the core 
+ 		 * (FullPackageFlag games ship everything; shared RTP is optional).
+ 		 * addPath throws PhysFSError on failure; degrade to a warning. */
++        nxdiag::version = config.rgssVersion;
++        nxdiag::mounted = false;
+ 		for (size_t i = 0; i < config.rtps.size(); ++i) {
+ 			try {
+ 				fileSystem.addPath(config.rtps[i].c_str());
++                nxdiag::mounted = true;
+ 			} catch (const Exception &e) {
+ 				Debug() << "RTP mount failed (continuing without):" << e.msg.c_str();
+ 			}
+ 		}
+ 
++        std::fprintf(stderr, "[RTP] %s paths=%zu\n", nxdiag::hint().c_str(), config.rtps.size());
+ 		if (config.pathCache)
+ 			fileSystem.createPathCache();
+ 
+diff --git a/src/audio/audio.cpp b/src/audio/audio.cpp
+--- a/src/audio/audio.cpp
++++ b/src/audio/audio.cpp
+@@ -1,3 +1,4 @@
++#include "nx_perf.h"
+ /*
+ ** audio.cpp
+ **
+@@ -295,6 +296,7 @@
+                     double pos,
+                     int track)
+ {
++    nxperf::Timer timer{nxperf::audio};
+     if (track == -127) {
+         for (int i = 0; i < (int)p->bgmTracks.size(); i++) {
+             if (i == 0) {
+@@ -358,6 +360,7 @@
+                     int pitch,
+                     double pos)
+ {
++    nxperf::Timer timer{nxperf::audio};
+ 	p->bgs.play(filename, volume, pitch, pos);
+ }
+ 
+@@ -376,6 +379,7 @@
+                    int volume,
+                    int pitch)
+ {
++    nxperf::Timer timer{nxperf::audio};
+ 	p->me.play(filename, volume, pitch);
+ }
+ 
+@@ -394,6 +398,7 @@
+                    int volume,
+                    int pitch)
+ {
++    nxperf::Timer timer{nxperf::audio};
+ 	p->se.play(filename, volume, pitch);
+ }
+ 
+diff --git a/src/display/bitmap.cpp b/src/display/bitmap.cpp
+--- a/src/display/bitmap.cpp
++++ b/src/display/bitmap.cpp
+@@ -1,3 +1,4 @@
++#include "nx_perf.h"
+ /*
+  ** bitmap.cpp
+  **
+@@ -809,7 +810,9 @@
+         p->gl = tex;
+         
+         TEX::bind(p->gl.tex);
+-        TEX::uploadImage(p->gl.width, p->gl.height, surface->pixels, GL_RGBA);
++        // TexPool already allocated matching RGBA storage.
++        nxperf::Timer uploadTimer{nxperf::upload};
++        TEX::uploadSubImage(0, 0, p->gl.width, p->gl.height, surface->pixels, GL_RGBA);
+         
+         SDL_FreeSurface(surface);
+     }
+@@ -1014,7 +1017,9 @@
+         }
+         
+         TEX::bind(p->gl.tex);
+-        TEX::uploadImage(p->gl.width, p->gl.height, imgSurf->pixels, GL_RGBA);
++        // TexPool already allocated matching RGBA storage.
++        nxperf::Timer uploadTimer{nxperf::upload};
++        TEX::uploadSubImage(0, 0, p->gl.width, p->gl.height, imgSurf->pixels, GL_RGBA);
+         
+         SDL_FreeSurface(imgSurf);
+     }
+@@ -3207,6 +3212,7 @@
+ 
+ void Bitmap::drawText(const IntRect &rect, const char *str, int align)
+ {
++    nxperf::Timer timer{nxperf::text};
+     guardDisposed();
+     
+     GUARD_ANIMATED;
+diff --git a/src/display/graphics.cpp b/src/display/graphics.cpp
+--- a/src/display/graphics.cpp
++++ b/src/display/graphics.cpp
+@@ -1,3 +1,9 @@
++#include "nx_perf.h"
++namespace nxperf {
++Metric logic, render, limiter, swap, read, audio, tiles, atlas, upload, text;
++std::atomic<unsigned> hits{0}, misses{0}, bypass{0}, evictions{0}, skipped{0}, poolBytes{0};
++std::atomic<size_t> gcCount{0}, gcMs{0}, liveSlots{0};
++}
+ /*
+  ** graphics.cpp
+  **
+@@ -51,6 +57,7 @@
+ #include <cstdio>
+ #include <cstdint>
+ #include <switch.h>
++#include <EGL/egl.h>
+ extern void nxrpg_boot(const char *fmt, ...);
+ #endif
+ 
+@@ -739,7 +746,11 @@
+         adj.resetFlag = false;
+     }
+     
+-    void setDesiredFPS(uint16_t value) { tpf = tickFreq / value; }
++    bool vsync60 = false;
++    void setDesiredFPS(int value) {
++        tpf = std::max<int64_t>(1, tickFreq / std::max(1, value));
++        vsync60 = value == 60 && SDL_GL_GetSwapInterval() == 1;
++    }
+     
+     void delay() {
+         if (disabled)
+@@ -752,10 +763,10 @@
+          * to the ideal timestep */
+         toDelay -= adj.idealDiff;
+         
+-        if (toDelay < 0)
+-            toDelay = 0;
+-        
+-        delayTicks(toDelay);
++        // Reserve time for the final blit before vblank. The phase error
++        // still enforces the script rate if the driver stops blocking.
++        if (vsync60) toDelay -= std::min<int64_t>(tpf / 8, tickFreqMS * 2);
++        if (toDelay > 0) delayTicks(toDelay);
+         
+         uint64_t now = lastTickCount = SDL_GetPerformanceCounter();
+         int64_t diff = now - adj.last;
+@@ -765,7 +776,7 @@
+          * relative to the ideal timestep */
+         adj.idealDiff = diff - tpf + adj.idealDiff;
+         
+-        if (adj.resetFlag) {
++        if (adj.resetFlag || diff > 4 * tpf) {
+             adj.idealDiff = 0;
+             adj.resetFlag = false;
+         }
+@@ -821,8 +832,12 @@
+     static size_t peakBytes = 0;
+     static bool firstWindow = true;
+     const uint64_t now = SDL_GetPerformanceCounter();
+-    const size_t used = static_cast<unsigned int>(mallinfo().uordblks);
+-    if (used > peakBytes) peakBytes = used;
++    // mallinfo walks the heap. Sample every 30 frames instead of every swap.
++    static size_t used = 0;
++    if (frames % 30 == 0) {
++        used = static_cast<unsigned int>(mallinfo().uordblks);
++        if (used > peakBytes) peakBytes = used;
++    }
+     if (!previous) { previous = windowStart = now; return; }
+     const uint64_t elapsed = now - previous;
+     previous = now;
+@@ -838,6 +853,7 @@
+     std::fprintf(stderr, "[PERF] core=mkxp-z frames=%llu over25ms=%llu avgMs=%.3f worstMs=%.0f nativeMiB=%.1f/%s peakNativeMiB=%.1f\n",
+                  frames, over25, 1000.0 * durationSum / frequency / frames,
+                  1000.0 * worst / frequency, used / mib, total, peakBytes / mib);
++    nxperf::report();
+     std::fflush(stderr);
+     windowStart = now;
+     durationSum = worst = frames = over25 = 0;
+@@ -889,6 +905,7 @@
+     Quad screenQuad;
+     
+     float backingScaleFactor;
++    Vec2i sdlSize;
+     
+     Vec2i integerScaleFactor;
+     TEXFBO integerScaleBuffer;
+@@ -919,13 +936,14 @@
+     last_update(0), last_avg_update(0), backingScaleFactor(1), integerScaleFactor(0, 0),
+     integerScaleActive(rtData->config.integerScaling.active),
+     integerLastMileScaling(rtData->config.integerScaling.lastMileScaling) {
++        sdlSize = winSize;
+         avgFPSData = std::vector<double>();
+         avgFPSLock = SDL_CreateMutex();
+         glResourceLock = SDL_CreateMutex();
+         
+         if (integerScaleActive) {
+-            integerScaleFactor = Vec2i(0, 0);
+-            rebuildIntegerScaleBuffer();
++            findHighestIntegerScale();
++            if (integerLastMileScaling) rebuildIntegerScaleBuffer();
+         }
+         
+         recalculateScreenSize(rtData->config.fixedAspectRatio);
+@@ -949,49 +967,30 @@
+     }
+     
+     void updateScreenResoRatio(RGSSThreadData *rtData) {
+-        Vec2 &ratio = rtData->sizeResoRatio;
+-        ratio.x = (float)scRes.x / scSize.x * backingScaleFactor;
+-        ratio.y = (float)scRes.y / scSize.y * backingScaleFactor;
+-        
+-        rtData->screenOffset = scOffset / backingScaleFactor;
+-    }
+-    
+-    /* Enforces fixed aspect ratio, if desired */
++        rtData->pointerX = {sdlSize.x, winSize.x, scOffset.x, scSize.x, scResLores.x};
++        rtData->pointerY = {sdlSize.y, winSize.y, scOffset.y, scSize.y, scResLores.y};
++        rtData->sizeResoRatio = Vec2(float(scRes.x) / scSize.x * winSize.x / sdlSize.x,
++                                     float(scRes.y) / scSize.y * winSize.y / sdlSize.y);
++        rtData->screenOffset = Vec2i(scOffset.x * sdlSize.x / winSize.x, scOffset.y * sdlSize.y / winSize.y);
++        const int left = int(std::ceil(double(scOffset.x) * sdlSize.x / winSize.x));
++        const int top = int(std::ceil(double(scOffset.y) * sdlSize.y / winSize.y));
++        const int right = int(std::ceil(double(scOffset.x + scSize.x) * sdlSize.x / winSize.x));
++        const int bottom = int(std::ceil(double(scOffset.y + scSize.y) * sdlSize.y / winSize.y));
++        SDL_Rect region = {left, top, right - left, bottom - top};
++        rtData->ethread->notifyGameScreenChange(region);
++        nxrpg_boot("[video] mode=%s logical=%dx%d sdl=%dx%d surface=%dx%d rect=%d,%d,%d,%d integer=%d",
++            rtData->config.nxrpg.nativeSize ? "native" : rtData->config.fixedAspectRatio ? "fit" : "stretch",
++            scResLores.x, scResLores.y, sdlSize.x, sdlSize.y, winSize.x, winSize.y,
++            scOffset.x, scOffset.y, scSize.x, scSize.y, integerScaleActive);
++    }
++
+     void recalculateScreenSize(bool fixedAspectRatio) {
+-        if (threadData->config.nxrpg.nativeSize && scRes.x <= winSize.x && scRes.y <= winSize.y) {
+-            scSize = scRes;
+-            scOffset = Vec2i((winSize.x - scRes.x) / 2, (winSize.y - scRes.y) / 2);
+-            return;
+-        }
+-        scSize = winSize;
+-        
+-        if (!fixedAspectRatio) {
+-            if (!integerScaleActive || (integerScaleActive && integerLastMileScaling)) {
+-                scOffset = Vec2i(0, 0);
+-                return;
+-            }
+-        }
+-        
+-        if (integerScaleActive && !integerLastMileScaling) {
+-            scOffset.x = ((winSize.x / 2) - (scRes.x / 2) * integerScaleFactor.x);
+-            scOffset.y = ((winSize.y / 2) - (scRes.y / 2) * integerScaleFactor.y);
+-            
+-            scSize = Vec2i(scRes.x * integerScaleFactor.x, scRes.y * integerScaleFactor.y);
+-            return;
+-        }
+-        
+-        float resRatio = (float)scRes.x / scRes.y;
+-        float winRatio = (float)winSize.x / winSize.y;
+-        
+-        if (resRatio > winRatio)
+-            scSize.y = scSize.x / resRatio;
+-        else if (resRatio < winRatio)
+-            scSize.x = scSize.y * resRatio;
+-        
+-        scOffset.x = (winSize.x - scSize.x) / 2.f;
+-        scOffset.y = (winSize.y - scSize.y) / 2.f;
+-    }
+-    
++        const auto rect = nxview::layout(winSize.x, winSize.y, scRes.x, scRes.y,
++            threadData->config.nxrpg.nativeSize, fixedAspectRatio, integerScaleActive && !integerLastMileScaling);
++        scSize = Vec2i(rect.w, rect.h);
++        scOffset = Vec2i(rect.x, rect.y);
++    }
++
+     static int findHighestFittingScale(int base, int target) {
+         int scale = 1;
+         
+@@ -1022,6 +1021,13 @@
+     
+     void rebuildIntegerScaleBuffer()
+     {
++        if (!integerScaleActive || !integerLastMileScaling) {
++            if (integerScaleBuffer.tex != TEX::ID(0)) {
++                TEXFBO::fini(integerScaleBuffer);
++                integerScaleBuffer = TEXFBO();
++            }
++            return;
++        }
+         TEXFBO::fini(integerScaleBuffer);
+         TEXFBO::init(integerScaleBuffer);
+         TEXFBO::allocEmpty(integerScaleBuffer, scRes.x * integerScaleFactor.x,
+@@ -1041,14 +1047,21 @@
+     }
+     
+     void checkResize(bool skipIntScaleBuffer = false) {
+-        if (threadData->windowSizeMsg.poll(winSize)) {
+-            /* Query the actual size in pixels, not units */
+-            Vec2i drawableSize(winSize);
++        Vec2i logical;
++        if (threadData->windowSizeMsg.poll(logical) && logical.x > 0 && logical.y > 0) {
++            sdlSize = logical;
++            Vec2i drawableSize(logical);
+             threadData->drawableSizeMsg.poll(drawableSize);
+-            
+-            backingScaleFactor = drawableSize.x / winSize.x;
++            EGLDisplay display = eglGetCurrentDisplay();
++            EGLSurface surface = eglGetCurrentSurface(EGL_DRAW);
++            EGLint w = 0, h = 0;
++            if (surface != EGL_NO_SURFACE && display != EGL_NO_DISPLAY &&
++                eglQuerySurface(display, surface, EGL_WIDTH, &w) && eglQuerySurface(display, surface, EGL_HEIGHT, &h) && w > 0 && h > 0)
++                drawableSize = Vec2i(w, h);
++            if (drawableSize.x <= 0 || drawableSize.y <= 0) drawableSize = logical;
++            backingScaleFactor = float(drawableSize.x) / logical.x;
+             winSize = drawableSize;
+-            
++
+             /* Make sure integer buffers are rebuilt before screen offsets are
+              * calculated so we have the final allocated buffer size ready */
+             if (integerScaleActive && findHighestIntegerScale() && !skipIntScaleBuffer)
+@@ -1059,8 +1072,7 @@
+             recalculateScreenSize(threadData->config.fixedAspectRatio);
+             updateScreenResoRatio(threadData);
+             
+-            SDL_Rect screen = {scOffset.x, scOffset.y, scSize.x, scSize.y};
+-            threadData->ethread->notifyGameScreenChange(screen);
++
+         }
+     }
+     
+@@ -1100,7 +1112,7 @@
+ 
+ private:
+     template <typename... Args> void swapGLBufferImpl(const Vec2i &screenSize, TEXFBO &source, int scaleIsSpecial, Args... args) {
+-        fpsLimiter.delay();
++        { nxperf::Timer t{nxperf::limiter}; fpsLimiter.delay(); }
+ 
+         GLMeta::blitBeginScreen(screenSize, scaleIsSpecial);
+         GLMeta::blitSource(source, scaleIsSpecial);
+@@ -1113,7 +1125,7 @@
+             FBO::clear();
+             metaBlitBufferFlippedScaled(args...);
+             drawFpsOverlay();
+-            SDL_GL_SwapWindow(threadData->window);
++            { nxperf::Timer t{nxperf::swap}; SDL_GL_SwapWindow(threadData->window); }
+ #ifdef __SWITCH__
+             nxrpgPerfFrame();
+ #endif
+@@ -1152,7 +1164,7 @@
+     }
+ 
+     void compositeToBufferScaled(TEXFBO &buffer, int destWidth, int destHeight) {
+-        screen.composite();
++        { nxperf::Timer t{nxperf::render}; screen.composite(); }
+         
+         int scaleIsSpecial = GLMeta::blitScaleIsSpecial(buffer, false, IntRect(0, 0, destWidth, destHeight), screen.getPP().frontBuffer(), IntRect(0, 0, scRes.x, scRes.y));
+ 
+@@ -1180,7 +1192,7 @@
+     }
+     
+     void redrawScreen() {
+-        screen.composite();
++        { nxperf::Timer t{nxperf::render}; screen.composite(); }
+         
+         // maybe unspaghetti this later
+         if (integerScaleStepApplicable() && !integerLastMileScaling)
+@@ -1327,7 +1339,7 @@
+     
+     if (p->fpsLimiter.frameSkipRequired()) {
+         if (p->useFrameSkip) {
+-            /* Skip frame */
++            ++nxperf::skipped;
+             p->fpsLimiter.delay();
+             ++p->frameCount;
+             p->threadData->ethread->notifyFrame();
+@@ -1581,7 +1593,7 @@
+ 
+ void Graphics::resizeScreen(int width, int height) {
+     p->threadData->rqWindowAdjust.wait();
+-    p->checkResize(true);
++    p->checkResize();
+     
+     Vec2i sizeLores(width, height);
+ 
+@@ -1619,8 +1631,7 @@
+     // A logical resize won't generate SDL_WINDOWEVENT_SIZE_CHANGED here.
+     p->recalculateScreenSize(p->threadData->config.fixedAspectRatio);
+     p->updateScreenResoRatio(p->threadData);
+-    SDL_Rect screen = {p->scOffset.x, p->scOffset.y, p->scSize.x, p->scSize.y};
+-    p->threadData->ethread->notifyGameScreenChange(screen);
++
+     Debug() << "[video] RGSS logical resize; keeping EGL surface:" << width << height;
+ #else
+     shState->eThread().requestWindowResize(width, height);
+@@ -1762,7 +1773,7 @@
+ {
+     shState->config().fixedAspectRatio = value;
+     p->recalculateScreenSize(p->threadData->config.fixedAspectRatio);
+-    p->findHighestIntegerScale();
++    if (p->findHighestIntegerScale()) p->rebuildIntegerScaleBuffer();
+     p->recalculateScreenSize(p->threadData->config.fixedAspectRatio);
+     p->updateScreenResoRatio(p->threadData);
+ }
+@@ -1801,6 +1812,7 @@
+ void Graphics::setLastMileScaling(bool value)
+ {
+     p->integerLastMileScaling = value;
++    p->rebuildIntegerScaleBuffer();
+     p->recalculateScreenSize(p->threadData->config.fixedAspectRatio);
+     p->updateScreenResoRatio(p->threadData);
+ }
+diff --git a/src/display/tilemap.cpp b/src/display/tilemap.cpp
+--- a/src/display/tilemap.cpp
++++ b/src/display/tilemap.cpp
+@@ -1,3 +1,4 @@
++#include "nx_perf.h"
+ /*
+ ** tilemap.cpp
+ **
+@@ -283,6 +284,7 @@
+ 	/* Base quad indices of each zlayer
+ 	 * in the shared buffer */
+ 	size_t zlayerBases[zlayersMax+1];
++    size_t allocatedQuads = 0;
+ 
+ 	/* Shared buffers for all tiles */
+ 	struct
+@@ -861,9 +863,12 @@
+ 		zlayerBases[zlayersMax] = quadCount;
+ 
+ 		VBO::bind(tiles.vbo);
+-		VBO::allocEmpty(quadDataSize(quadCount));
+-
+-		VBO::uploadSubData(0, quadDataSize(groundQuadCount), dataPtr(groundVert));
++		if (quadCount > allocatedQuads) {
++            allocatedQuads = (quadCount + 255) & ~size_t(255);
++            VBO::allocEmpty(quadDataSize(allocatedQuads), GL_DYNAMIC_DRAW);
++        }
++
++		if (groundQuadCount) VBO::uploadSubData(0, quadDataSize(groundQuadCount), dataPtr(groundVert));
+ 
+ 		for (size_t i = 0; i < zlayersMax; ++i)
+ 		{
+@@ -1028,6 +1033,7 @@
+ 
+ 	void prepare()
+ 	{
++        if (!visible) return;
+ 		if (!verifyResources())
+ 		{
+ 			if (tilemapReady)
+@@ -1045,6 +1051,7 @@
+ 
+ 		if (atlasDirty)
+ 		{
++            nxperf::Timer timer{nxperf::atlas};
+ 			buildAtlas();
+ 			atlasDirty = false;
+ 		}
+@@ -1057,6 +1064,7 @@
+ 
+ 		if (buffersDirty)
+ 		{
++            nxperf::Timer timer{nxperf::tiles};
+ 			buildQuadArray();
+ 			uploadBuffers();
+ 			updateSceneElements();
+diff --git a/src/display/tilemapvx.cpp b/src/display/tilemapvx.cpp
+--- a/src/display/tilemapvx.cpp
++++ b/src/display/tilemapvx.cpp
+@@ -1,3 +1,4 @@
++#include "nx_perf.h"
+ /*
+ ** tilemapvx.cpp
+ **
+@@ -199,6 +200,7 @@
+ 
+ 	void rebuildAtlas()
+ 	{
++    nxperf::Timer timer{nxperf::atlas};
+ 		TileAtlasVX::build(atlas, bitmaps);
+ 
+ 		if (shState->config().dumpAtlas)
+@@ -253,6 +255,7 @@
+ 
+ 	void rebuildBuffers()
+ 	{
++    nxperf::Timer timer{nxperf::tiles};
+ 		if (!mapData)
+ 			return;
+ 
+@@ -270,12 +273,12 @@
+ 
+ 		if (totalQuads > allocQuads)
+ 		{
+-			VBO::allocEmpty(quadBytes(totalQuads), GL_DYNAMIC_DRAW);
+-			allocQuads = totalQuads;
+-		}
+-
+-		VBO::uploadSubData(0, quadBytes(groundQuads), dataPtr(groundVert));
+-		VBO::uploadSubData(quadBytes(groundQuads), quadBytes(aboveQuads), dataPtr(aboveVert));
++			allocQuads = (totalQuads + 255) & ~size_t(255);
++			VBO::allocEmpty(quadBytes(allocQuads), GL_DYNAMIC_DRAW);
++		}
++
++		if (groundQuads) VBO::uploadSubData(0, quadBytes(groundQuads), dataPtr(groundVert));
++		if (aboveQuads) VBO::uploadSubData(quadBytes(groundQuads), quadBytes(aboveQuads), dataPtr(aboveVert));
+ 
+ 		VBO::unbind();
+ 
+@@ -284,7 +287,7 @@
+ 
+ 	void prepare()
+ 	{
+-		if (!mapData)
++		if (!getVisible() || !mapData)
+ 			return;
+ 
+ 		if (atlasDirty)
+diff --git a/src/filesystem/filesystem.cpp b/src/filesystem/filesystem.cpp
+--- a/src/filesystem/filesystem.cpp
++++ b/src/filesystem/filesystem.cpp
+@@ -1,3 +1,5 @@
++#include "nx_perf.h"
++#include "nx_diagnostics.h"
+ /*
+ ** filesystem.cpp
+ **
+@@ -170,6 +172,7 @@
+ 
+ static size_t SDL_RWopsRead(SDL_RWops *ops, void *buffer, size_t size,
+                             size_t maxnum) {
++    nxperf::Timer timer{nxperf::read};
+   PHYSFS_File *f = sdlPHYS(ops);
+ 
+   if (!f)
+@@ -679,8 +682,10 @@
+   if (data.physfsError)
+     throw Exception(Exception::PHYSFSError, "PhysFS: %s", data.physfsError);
+ 
+-  if (data.matchCount == 0)
++  if (data.matchCount == 0) {
++    nxdiag::missing(filename);
+     throw Exception(Exception::NoFileError, "%s", filename);
++  }
+ }
+ 
+ void FileSystem::openReadRaw(SDL_RWops &ops, const char *filename,
+@@ -688,8 +693,10 @@
+ 
+   PHYSFS_File *handle = PHYSFS_openRead(nxInstalled.resolve(normalize(filename, 0, 0)).c_str());
+ 
+-  if (!handle)
++  if (!handle) {
++    nxdiag::missing(filename);
+     throw Exception(Exception::NoFileError, "%s", filename);
++  }
+ 
+   initReadOps(handle, ops, freeOnClose);
+     return;
+diff --git a/src/input/input.cpp b/src/input/input.cpp
+--- a/src/input/input.cpp
++++ b/src/input/input.cpp
+@@ -593,7 +593,9 @@
+     
+     bool sourceActive() const
+     {
+-        return EventThread::mouseState.buttons[index];
++        const auto &rt = shState->rtData();
++        const auto &mouse = EventThread::mouseState;
++        return mouse.buttons[index] && rt.pointerX.inside(mouse.x) && rt.pointerY.inside(mouse.y);
+     }
+     
+     bool sourceRepeatable() const
+@@ -1223,7 +1225,8 @@
+     // Record mouse positions
+     p->mousePos[0] = shState->eThread().mouseState.x;
+     p->mousePos[1] = shState->eThread().mouseState.y;
+-    p->mouseInWindow = shState->eThread().mouseState.inWindow;
++    p->mouseInWindow = shState->eThread().mouseState.inWindow &&
++        shState->rtData().pointerX.inside(p->mousePos[0]) && shState->rtData().pointerY.inside(p->mousePos[1]);
+     
+     /* Fetch new cumulative scroll distance and reset counter */
+     p->vScrollDistance = SDL_AtomicSet(&EventThread::verticalScrollDistance, 0);
+@@ -1445,28 +1448,14 @@
+ {
+     RGSSThreadData &rtData = shState->rtData();
+ 
+-    int hiresResult = (p->mousePos[0] - rtData.screenOffset.x) * rtData.sizeResoRatio.x;
+-
+-    if (shState->config().enableHires) {
+-        double framebufferScalingFactor = shState->config().framebufferScalingFactor;
+-        return (int)lround(hiresResult / framebufferScalingFactor);
+-    }
+-
+-    return hiresResult;
++    return rtData.pointerX.map(p->mousePos[0]);
+ }
+ 
+ int Input::mouseY()
+ {
+     RGSSThreadData &rtData = shState->rtData();
+ 
+-    int hiresResult = (p->mousePos[1] - rtData.screenOffset.y) * rtData.sizeResoRatio.y;
+-
+-    if (shState->config().enableHires) {
+-        double framebufferScalingFactor = shState->config().framebufferScalingFactor;
+-        return (int)lround(hiresResult / framebufferScalingFactor);
+-    }
+-
+-    return hiresResult;
++    return rtData.pointerY.map(p->mousePos[1]);
+ }
+ 
+ int Input::scrollV()
+diff --git a/src/display/gl/texpool.cpp b/src/display/gl/texpool.cpp
+--- a/src/display/gl/texpool.cpp
++++ b/src/display/gl/texpool.cpp
+@@ -1,3 +1,4 @@
++#include "nx_perf.h"
+ /*
+ ** texpool.cpp
+ **
+@@ -33,9 +34,9 @@
+ 
+ typedef std::pair<uint16_t, uint16_t> Size;
+ 
+-static uint32_t byteCount(Size &s)
+-{
+-	return s.first * s.second * 4;
++static uint64_t byteCount(const Size &s)
++{
++	return uint64_t(s.first) * s.second * 4;
+ }
+ 
+ struct CacheNode
+@@ -108,21 +109,23 @@
+ 	Size size(width, height);
+ 
+ 	/* See if we can statisfy request from cache */
+-	CNodeList &bucket = p->poolHash[size];
+-
+-	if (!bucket.empty())
+-	{
+-		/* Found one! */
++	if (p->poolHash.contains(size))
++	{
++		CNodeList &bucket = p->poolHash[size];
++		++nxperf::hits;
+ 		cnode = bucket.back();
+ 		bucket.pop_back();
++        if (bucket.empty()) p->poolHash.remove(size);
+ 
+ 		p->priorityQueue.erase(cnode.prioIter);
+ 
+ 		p->memSize -= byteCount(size);
++        nxperf::poolBytes = p->memSize;
+ 		--p->objCount;
+ 
+ //		Debug() << "TexPool: <?+> (" << width << height << ")";
+ 
++		cnode.obj.selfHires = nullptr;
+ 		return cnode.obj;
+ 	}
+ 
+@@ -132,7 +135,7 @@
+ 		                "Texture dimensions [%d, %d] exceed hardware capabilities",
+ 		                width, height);
+ 
+-	/* Nope, create it instead */
++	++nxperf::misses;
+ 	TEXFBO::init(cnode.obj);
+ 	TEXFBO::allocEmpty(cnode.obj, width, height);
+ 	TEXFBO::linkFBO(cnode.obj);
+@@ -150,9 +153,10 @@
+ 		return;
+ 	}
+ 
+-	if (p->disabled)
+-	{
+-		/* If we're disabled, delete without caching */
++	if (p->disabled || obj.width <= 0 || obj.height <= 0 ||
++        uint64_t(obj.width) * obj.height * 4 > p->maxMemSize)
++	{
++		++nxperf::bypass;
+ //		Debug() << "TexPool: <!#> (" << obj.width << obj.height << ")";
+ 		TEXFBO::fini(obj);
+ 		return;
+@@ -160,11 +164,11 @@
+ 
+ 	Size size(obj.width, obj.height);
+ 
+-	uint32_t newMemSize = p->memSize + byteCount(size);
++	uint64_t newMemSize = p->memSize + byteCount(size);
+ 
+ 	/* If caching this object would spill over the allowed memory budget,
+ 	 * delete least used objects until we're good again */
+-	while (newMemSize > p->maxMemSize)
++	while (newMemSize > p->maxMemSize || p->objCount >= 256)
+ 	{
+ 		if (p->objCount == 0)
+ 			break;
+@@ -182,10 +186,12 @@
+ 		        std::find(bucket.begin(), bucket.end(), last);
+ 		assert(toRemove != bucket.end());
+ 		bucket.erase(toRemove);
++        if (bucket.empty()) p->poolHash.remove(removedSize);
+ 
+ 		p->priorityQueue.pop_back();
+ 
+ 		TEXFBO::fini(last.obj);
++        ++nxperf::evictions;
+ 
+ 		newMemSize -= byteCount(removedSize);
+ 		--p->objCount;
+@@ -194,6 +200,7 @@
+ 	}
+ 
+ 	p->memSize = newMemSize;
++    nxperf::poolBytes = p->memSize;
+ 
+ 	/* Retain object */
+ 	p->priorityQueue.push_front(obj);
