@@ -27,7 +27,9 @@ ZIP、RAR、7Z 共用原有的安装记录格式和目录。Launcher 独占创�
 
 ### 手柄配置
 
-MV/MZ 的可选 `input.keyboard` 为手柄按钮到键盘键值的对象，值为 `A` 至 `Z`、`0` 至 `9` 或 `Tab`。按按钮合并全局、单游戏和运行清单设置。核心最后读取可选的 `config/games/<id>.keys.json`（最多 4096 字节，沿用 game-config schema 的 `schemaVersion: 1` 和 `input.keyboard`，仅此映射生效）。保留原操作、ZL 和退出组合键。多个按钮映射同一键时最后一个松开才发送 keyup。示例为 `{"schemaVersion":1,"input":{"keyboard":{"ZR":"K","RSTICK":"Tab"}}}`。
+MV/MZ 的可选布尔值 `input.analogDash` 默认关闭。全局配置、单游戏配置、运行清单和 `<id>.keys.json` 依次覆盖，显式 `false` 可关闭。开启后只调整标准 `isDashButtonPressed`，沿用地图禁跑、载具和事件限制。左摇杆任一轴超过 0.30 才移动，径向幅度达到 0.80 冲刺，低于 0.70 退出冲刺。十字键和手动 Shift 走原游戏规则。
+
+MV/MZ 的可选 `input.keyboard` 为手柄按钮到键盘键值的对象，值为 `A` 至 `Z`、`0` 至 `9` 或 `Tab`。按按钮合并全局、单游戏和运行清单设置。核心最后读取可选的 `config/games/<id>.keys.json`（最多 4096 字节，沿用 game-config schema 的 `schemaVersion: 1` 和 `input.keyboard`，只读取键盘映射和可选的 analogDash）。保留原操作、ZL 和退出组合键。多个按钮映射同一键时最后一个松开才发送 keyup。示例为 `{"schemaVersion":1,"input":{"keyboard":{"ZR":"K","RSTICK":"Tab"}}}`。
 
 `input.menu`、`input.pageUp`、`input.pageDown`、`input.auxiliary` 分别控制游戏菜单、上一页、下一页和辅助动作（如 `Shift` 加速），内置默认值依次为 `X`、`L`、`R`、`Y`。默认物理 `A` 确认、`B` 返回；原有的 `input.swapConfirmCancel` 仍可交换这两个动作。
 
@@ -150,3 +152,10 @@ mkxp-z 在 SDL 事件循环结束时先登记回跳。Switch 上由 RGSS 线程�
 共享 RTP 支持多一层包装目录，匹配到多个候选时不自动选择。默认路径无可识别资源时还会查找游戏内容目录下的 `RTP/`。缺少可选 RTP 仍可尝试运行。外部字体优先使用有效配置路径，否则从 `fonts/` 中优先选取 `NotoSansCJK-Regular.ttc`，其次按路径排序选择非空 TTF、TTC 或 OTF。文件名和大小无法保证字体包含全部字形。
 
 启动时仅清理 `runtime/` 和 `cache/` 下的 `.json.tmp`，保留存档和配置的恢复文件。无法准备日志、运行或存档目录，或无法写入会话记录时，中止本次调度。返回游戏库后，异常提示附带截短的错误原因。
+
+
+### 七代引擎兼容安装目录
+
+`game.gamePath` 仍为安装目录，`game.contentRoot` 为该目录本身或其 `www`，不新增启动参数或全局配置。三种核心均可使用 [mvz-paths.schema.json](../common/schemas/mvz-paths.schema.json) 定义的 `gamePath/.nxrpg-paths.json`（UTF-8，上限 8 MiB）。`title` 保存安装确认名。普通安装通过 `.nxrpg-title` 原子保存同一信息（UTF-8，最多 240 字节）。显示顺序为 `displayTitle`、安装确认名、内部标题、原始目录名；原有游戏没有确认记录时不猜测或改写。`entries` 中每一对值分别为以游戏目录为基准的原始相对路径（用 `/` 分隔，含适用的 `www/`）和 `.nxrpg-data/` 下的短名。`d` 加数字表示目录，`f` 加数字表示文件，可保留安全扩展名。未列入的资源沿用原路径。安装器在移除未完成标记前原子写入并回读映射。
+
+VFS 仅将内容根内的条目加入索引。目录枚举返回原名，读取使用短名。旧存档只作回退，新存档仍写入 `savePath`。安装目录名决定游戏 ID，已有游戏不迁移。转移游戏时需保留映射和隐藏的资源目录，配套更新启动器与使用映射的核心。mkxp-z 在初始化路径缓存前加载映射，PhysFS 和 Ruby 预载共享校验过的别名。EasyRPG 的原生文件系统仅在游戏内容根内映射输入流和目录，RTP、存档与输出路径保持原行为。
