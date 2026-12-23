@@ -1,0 +1,71 @@
+diff --git a/packages/runtime/src/navigator.ts b/packages/runtime/src/navigator.ts
+index db63307..0c7a008 100644
+--- a/packages/runtime/src/navigator.ts
++++ b/packages/runtime/src/navigator.ts
+@@ -83,9 +83,15 @@ export class Navigator {
+ 				version = '0.0.0';
+ 			}
+ 			const rv = [$.version.hos];
+-			const ams = $.version.ams;
+-			if (ams) {
+-				rv.push(`AMS ${ams}`, $.version.emummc ? 'E' : 'S');
++			try {
++				const ams = $.version.ams;
++				if (ams) {
++					rv.push(`AMS ${ams}`);
++					const emummc = $.version.emummc;
++					if (typeof emummc === 'boolean') rv.push(emummc ? 'E' : 'S');
++				}
++			} catch (error) {
++				$.printErr(`[nxjs] Optional User-Agent metadata unavailable: ${error}\n`);
+ 			}
+ 			state.ua = `${name}/${version} (Switch; en-us; rv:${rv.join(
+ 				'|',
+diff --git a/source/main.cc b/source/main.cc
+index 8f60fa9..1a51f14 100644
+--- a/source/main.cc
++++ b/source/main.cc
+@@ -962,17 +962,25 @@ static bool delete_if_empty(const char *filename) {
+ // initialize on first access and tear down at exit).
+ // ---------------------------------------------------------------------------
+ 
++static bool nx_version_init_spl(Isolate *iso) {
++	nx_context_t *ctx = nx_ctx(iso);
++	if (ctx->spl_initialized) return true;
++	Result rc = splInitialize();
++	if (R_FAILED(rc)) {
++		nx_throw_libnx_error(iso, rc, "splInitialize");
++		return false;
++	}
++	ctx->spl_initialized = true;
++	return true;
++}
++
+ static void nx_version_get_ams(Local<Name>, const PropertyCallbackInfo<Value> &info) {
+ 	Isolate *iso = info.GetIsolate();
+ 	if (!hosversionIsAtmosphere()) {
+ 		info.GetReturnValue().SetUndefined();
+ 		return;
+ 	}
+-	nx_context_t *ctx = nx_ctx(iso);
+-	if (!ctx->spl_initialized) {
+-		ctx->spl_initialized = true;
+-		splInitialize();
+-	}
++	if (!nx_version_init_spl(iso)) return;
+ 	u64 packed_version;
+ 	Result rc = splGetConfig((SplConfigItem)65000, &packed_version);
+ 	if (R_FAILED(rc)) {
+@@ -993,11 +1001,7 @@ static void nx_version_get_emummc(Local<Name>, const PropertyCallbackInfo<Value>
+ 		info.GetReturnValue().SetUndefined();
+ 		return;
+ 	}
+-	nx_context_t *ctx = nx_ctx(iso);
+-	if (!ctx->spl_initialized) {
+-		ctx->spl_initialized = true;
+-		splInitialize();
+-	}
++	if (!nx_version_init_spl(iso)) return;
+ 	u64 is_emummc;
+ 	Result rc = splGetConfig((SplConfigItem)65007, &is_emummc);
+ 	if (R_FAILED(rc)) {

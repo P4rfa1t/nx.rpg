@@ -1,0 +1,218 @@
+diff --git a/packages/runtime/src/canvas/offscreen-canvas-rendering-context-2d.ts b/packages/runtime/src/canvas/offscreen-canvas-rendering-context-2d.ts
+index 0caa769..7f98b4a 100644
+--- a/packages/runtime/src/canvas/offscreen-canvas-rendering-context-2d.ts
++++ b/packages/runtime/src/canvas/offscreen-canvas-rendering-context-2d.ts
+@@ -5,6 +5,7 @@ import { $ } from '../$';
+ import { CanvasGradient } from './canvas-gradient';
+ import { INTERNAL_SYMBOL } from '../internal';
+ import { ImageData } from './image-data';
++import { DOMException } from '../dom-exception';
+ import {
+ 	createInternal,
+ 	assertInternalConstructor,
+@@ -711,12 +712,24 @@ export class OffscreenCanvasRenderingContext2D {
+ 		sh: number,
+ 		settings?: ImageDataSettings | undefined,
+ 	): ImageData {
++		if (arguments.length < 4) {
++			throw new TypeError('getImageData requires four arguments');
++		}
++		// Apply the Canvas API's signed 32-bit conversion before determining
++		// the ImageData dimensions, so the wrapper and native buffer agree.
++		sx |= 0;
++		sy |= 0;
++		sw |= 0;
++		sh |= 0;
++		if (sw === 0 || sh === 0) {
++			throw new DOMException('The source width and height must be nonzero', 'IndexSizeError');
++		}
+ 		return new ImageData(
+ 			new Uint8ClampedArray(
+ 				$.canvasContext2dGetImageData(this, sx, sy, sw, sh),
+ 			),
+-			sw,
+-			sh,
++			Math.abs(sw),
++			Math.abs(sh),
+ 			settings,
+ 		);
+ 	}
+diff --git a/packages/runtime/test/fixtures/canvas-image-data-bounds.ts b/packages/runtime/test/fixtures/canvas-image-data-bounds.ts
+new file mode 100644
+index 0000000..4b93611
+--- /dev/null
++++ b/packages/runtime/test/fixtures/canvas-image-data-bounds.ts
+@@ -0,0 +1,37 @@
++import { test } from '../src/tap';
++
++const c = new OffscreenCanvas(2, 2).getContext('2d')!;
++c.fillStyle = 'red';
++c.fillRect(0, 0, 1, 1);
++c.fillStyle = 'blue';
++c.fillRect(1, 1, 1, 1);
++const red = [255, 0, 0, 255];
++const blue = [0, 0, 255, 255];
++const clear = [0, 0, 0, 0];
++
++function snapshot(data: ImageData) {
++	return [data.width, data.height, ...data.data];
++}
++
++test('getImageData clips the read and keeps the requested pixel grid', (t) => {
++	t.deepEqual(snapshot(c.getImageData(0, 0, 2, 2)), [2, 2, ...red, ...clear, ...clear, ...blue]);
++	t.deepEqual(snapshot(c.getImageData(-1, -1, 2, 2)), [2, 2, ...clear, ...clear, ...clear, ...red]);
++	t.deepEqual(snapshot(c.getImageData(1, 1, 2, 2)), [2, 2, ...blue, ...clear, ...clear, ...clear]);
++	for (const [x, y] of [[-18, 0], [2, 0], [0, -18], [0, 2], [0x7fffffff, 0], [-0x80000000, 0]]) {
++		t.deepEqual(snapshot(c.getImageData(x, y, 1, 1)), [1, 1, ...clear], `outside at ${x}, ${y}`);
++	}
++	t.deepEqual(snapshot(c.getImageData(2, 2, -2, -2)), [2, 2, ...red, ...clear, ...clear, ...blue]);
++	t.deepEqual(snapshot(c.getImageData(0.9, 0.9, 1.9, 1.9)), [1, 1, ...red]);
++});
++
++test('getImageData rejects zero extents', (t) => {
++	for (const [w, h] of [[0, 1], [1, -0.9]]) {
++		let name;
++		try {
++			c.getImageData(0, 0, w, h);
++		} catch (error) {
++			name = (error as Error).name;
++		}
++		t.equal(name, 'IndexSizeError');
++	}
++});
+diff --git a/source/canvas.cc b/source/canvas.cc
+index ae1dd50..4510a4d 100644
+--- a/source/canvas.cc
++++ b/source/canvas.cc
+@@ -54,6 +54,7 @@
+ #include "include/encode/SkPngEncoder.h"
+ 
+ #include <harfbuzz/hb.h>
++#include <algorithm>
+ #include <memory>
+ #include <utility>
+ #include <vector>
+@@ -2467,64 +2468,73 @@ void nx_canvas_context_2d_get_image_data(
+     const FunctionCallbackInfo<Value> &info) {
+ 	ENTER_ARGV0;
+ 	Local<Context> jsctx = iso->GetCurrentContext();
+-	uint32_t width = context->canvas->width;
+-	uint32_t height = context->canvas->height;
+-	int sx, sy, sw, sh;
++	int32_t sx, sy, sw, sh;
+ 	if (!info[1]->Int32Value(jsctx).To(&sx) ||
+ 	    !info[2]->Int32Value(jsctx).To(&sy) ||
+ 	    !info[3]->Int32Value(jsctx).To(&sw) ||
+ 	    !info[4]->Int32Value(jsctx).To(&sh))
+ 		return;
+-	if (sw < 0) { sx += sw; sw = -sw; }
+-	if (sh < 0) { sy += sh; sh = -sh; }
+-	if (sx + sw > (int)width) sw = width - sx;
+-	if (sy + sh > (int)height) sh = height - sy;
+-	if (sw <= 0) sw = 1;
+-	if (sh <= 0) sh = 1;
+-	if (sx < 0) { sw += sx; sx = 0; }
+-	if (sy < 0) { sh += sy; sy = 0; }
+-	int srcStride = width * 4;
+-	int bpp = 4;
+-	size_t size = (size_t)sw * sh * bpp;
+-	int dstStride = sw * bpp;
+-	bool src_owned = false;
+-	uint8_t *src = canvas_readable_pixels(context->canvas, &src_owned);
+-	if (!src)
+-		return;
+-	// Checked allocation (NOT ArrayBuffer::New(iso, size), which fatally
+-	// aborts on failure) — getImageData sizes are app-controlled and the
+-	// applet regime can be near memory exhaustion.
+-	uint8_t *dst = (uint8_t *)nx_alloc(iso, size);
+-	if (dst == NULL) {
+-		if (src_owned)
+-			free(src);
+-		return;
+-	}
+-	std::unique_ptr<BackingStore> ab_bs = ArrayBuffer::NewBackingStore(
+-	    dst, size, [](void *p, size_t, void *) { free(p); }, nullptr);
+-	Local<ArrayBuffer> ab = ArrayBuffer::New(iso, std::move(ab_bs));
+-	for (int y = 0; y < sh; ++y) {
+-		uint32_t *row = (uint32_t *)(src + srcStride * (y + sy));
+-		for (int x = 0; x < sw; ++x) {
+-			int bx = x * 4;
+-			uint32_t *pixel = row + x + sx;
+-			uint8_t a = *pixel >> 24, r = *pixel >> 16, g = *pixel >> 8,
+-			        b = *pixel;
+-			dst[bx + 3] = a;
+-			if (a == 0 || a == 255) {
+-				dst[bx + 0] = r; dst[bx + 1] = g; dst[bx + 2] = b;
+-			} else {
+-				float alphaR = (float)255 / a;
+-				dst[bx + 0] = (int)((float)r * alphaR);
+-				dst[bx + 1] = (int)((float)g * alphaR);
+-				dst[bx + 2] = (int)((float)b * alphaR);
++	if (sw == 0 || sh == 0) {
++		nx_throw(iso, "getImageData requires nonzero dimensions");
++		return;
++	}
++
++	// Keep the requested output size. Only the source read is clipped.
++	// Widen before adding or negating so INT32_MIN is representable.
++	const int64_t left = int64_t(sx) + (sw < 0 ? sw : 0);
++	const int64_t top = int64_t(sy) + (sh < 0 ? sh : 0);
++	const int64_t out_width = sw < 0 ? -int64_t(sw) : sw;
++	const int64_t out_height = sh < 0 ? -int64_t(sh) : sh;
++	constexpr size_t bpp = 4;
++	if (uint64_t(out_width) > ArrayBuffer::kMaxByteLength / bpp / out_height) {
++		iso->ThrowException(Exception::RangeError(
++		    nx_str(iso, "getImageData rectangle is too large")));
++		return;
++	}
++	const size_t dst_stride = size_t(out_width) * bpp;
++	const size_t size = dst_stride * size_t(out_height);
++	const auto *canvas = context->canvas;
++	const int64_t x0 = std::max<int64_t>(left, 0);
++	const int64_t y0 = std::max<int64_t>(top, 0);
++	const int64_t x1 = std::min<int64_t>(left + out_width, canvas->width);
++	const int64_t y1 = std::min<int64_t>(top + out_height, canvas->height);
++
++	// Checked allocation: the allocating ArrayBuffer constructor can abort.
++	std::unique_ptr<uint8_t, decltype(&free)> dst(
++	    static_cast<uint8_t *>(nx_alloc(iso, size)), free);
++	if (!dst) return;
++	if (x1 - x0 != out_width || y1 - y0 != out_height) {
++		memset(dst.get(), 0, size);
++	}
++	if (x0 < x1 && y0 < y1) {
++		bool src_owned = false;
++		uint8_t *src = canvas_readable_pixels(context->canvas, &src_owned);
++		if (!src) {
++			nx_throw(iso, "getImageData could not read canvas pixels");
++			return;
++		}
++		const size_t src_stride = size_t(canvas->width) * bpp;
++		for (int64_t y = y0; y < y1; ++y) {
++			const uint8_t *pixel = src + size_t(y) * src_stride + size_t(x0) * bpp;
++			uint8_t *out = dst.get() + size_t(y - top) * dst_stride + size_t(x0 - left) * bpp;
++			for (int64_t x = x0; x < x1; ++x, pixel += bpp, out += bpp) {
++				const uint8_t a = pixel[3];
++				out[3] = a;
++				if (a == 0 || a == 255) {
++					out[0] = pixel[2]; out[1] = pixel[1]; out[2] = pixel[0];
++				} else {
++					const float scale = 255.0f / a;
++					out[0] = int(pixel[2] * scale);
++					out[1] = int(pixel[1] * scale);
++					out[2] = int(pixel[0] * scale);
++				}
+ 			}
+ 		}
+-		dst += dstStride;
++		if (src_owned) free(src);
+ 	}
+-	if (src_owned)
+-		free(src);
+-	info.GetReturnValue().Set(ab);
++	std::unique_ptr<BackingStore> backing = ArrayBuffer::NewBackingStore(
++	    dst.release(), size, [](void *p, size_t, void *) { free(p); }, nullptr);
++	info.GetReturnValue().Set(ArrayBuffer::New(iso, std::move(backing)));
+ }
+ 
+ // ---- drawImage ----

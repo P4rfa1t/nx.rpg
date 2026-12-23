@@ -1,6 +1,6 @@
 # nx.rpg maintainer handoff
 
-This guide describes the **v0.2.1 code baseline**. Check [GitHub Releases](https://github.com/P4rfa1t/nx.rpg/releases) for publication status rather than inferring it from the version in CMake. The repository is public; `main` is the default branch.
+This guide describes the **v0.2.2 code baseline**. Check [GitHub Releases](https://github.com/P4rfa1t/nx.rpg/releases) for publication status rather than inferring it from the version in CMake. The repository is public; `main` is the default branch.
 
 Start with [AGENTS.md](../AGENTS.md) for repository rules and build commands. The [English README](../README.md) and [Simplified Chinese README](../README.zh-CN.md) are the player guides. Keep both synchronized. Older planning documents and the [LVGL test-build notes](HANDOFF_LVGL_HOME.md) describe earlier milestones; do not ship the binaries or reuse the checksums named there.
 

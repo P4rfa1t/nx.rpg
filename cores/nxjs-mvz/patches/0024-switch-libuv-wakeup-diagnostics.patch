@@ -1,0 +1,114 @@
+diff --git a/Makefile b/Makefile
+index c7213e1..7819f37 100644
+--- a/Makefile
++++ b/Makefile
+@@ -91,7 +91,7 @@ CXXFLAGS	:=	$(CFLAGS) $(SKIA_CFLAGS) -fno-rtti -fno-exceptions -std=c++20 \
+ 
+ ASFLAGS	:=	-g $(ARCH)
+ LDFLAGS	=	-specs=${DEVKITPRO}/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
+-LDFLAGS += -Wl,--wrap=open,--wrap=fopen
++LDFLAGS += -Wl,--wrap=open,--wrap=fopen,--wrap=write
+ 
+ # V8 static libs must be linked in a --start-group (circular refs). The patched
+ # archive in $(BUILD) (libc-horizon symbols weakened) takes precedence via -L.
+diff --git a/source/async.cc b/source/async.cc
+index 882b63a..577758e 100644
+--- a/source/async.cc
++++ b/source/async.cc
+@@ -148,7 +148,11 @@ Local<Promise> nx_queue_async(Isolate *iso, nx_work_t *req, nx_work_cb work_cb,
+ 	req->failed = false;
+ 
+ 	nx_context_t *ctx = nx_ctx(iso);
+-	uv_queue_work(ctx->loop, &req->req, nx_uv_work_cb, nx_uv_after_work_cb);
++	const int rc = uv_queue_work(ctx->loop, &req->req, nx_uv_work_cb, nx_uv_after_work_cb);
++	if (rc < 0) {
++		fprintf(stderr, "[libuv] uv_queue_work failed rc=%d (%s)\n", rc, uv_err_name(rc));
++		fflush(stderr);
++	}
+ 
+ 	return resolver->GetPromise();
+ }
+diff --git a/source/main.cc b/source/main.cc
+index 1a51f14..b982a13 100644
+--- a/source/main.cc
++++ b/source/main.cc
+@@ -7,6 +7,7 @@
+ #include <strings.h>
+ #include <unistd.h>
+ #include <sys/stat.h>
++#include <atomic>
+ 
+ #include <ada.h>
+ #include <ft2build.h>
+@@ -202,6 +203,29 @@ static bool g_mman_teardown_done = false;
+ static bool g_emergency_teardown_started = false;
+ static FILE *g_debug_fd = NULL;
+ 
++// The Switch libuv port wakes its loop with a one-byte socket write and
++// aborts on an unexpected result. Preserve that result and errno verbatim.
++static std::atomic<int> g_uv_wake_fd{-1};
++static std::atomic<const char *> g_uv_phase{"startup"};
++
++extern "C" ssize_t __real_write(int fd, const void *buf, size_t size);
++extern "C" ssize_t __wrap_write(int fd, const void *buf, size_t size) {
++	const ssize_t result = __real_write(fd, buf, size);
++	if (size == 1 && result != 1 && fd >= 0 &&
++	    fd == g_uv_wake_fd.load(std::memory_order_relaxed)) {
++		const int saved_errno = errno;
++		if (result != -1 || (saved_errno != EINTR && saved_errno != EAGAIN &&
++		                     saved_errno != EWOULDBLOCK)) {
++			fprintf(stderr, "[libuv] wake write fd=%d returned=%zd errno=%d phase=%s\n",
++			        fd, result, result < 0 ? saved_errno : 0,
++			        g_uv_phase.load(std::memory_order_relaxed));
++			fflush(stderr);
++		}
++		errno = saved_errno;
++	}
++	return result;
++}
++
+ static void nx_display_parachute_release(void) {
+ 	if (g_display_parachute != NULL) {
+ 		free(g_display_parachute);
+@@ -268,6 +292,7 @@ static void nx_emergency_teardown(void) {
+ 	g_emergency_teardown_started = true;
+ 	is_running = 0;
+ 
++	g_uv_phase.store("emergency-teardown", std::memory_order_relaxed);
+ 	fprintf(stderr, "[fatal] emergency native teardown before exit\n");
+ 	fflush(stderr);
+ 
+@@ -1624,7 +1649,15 @@ int main(int argc, char *argv[]) {
+ 
+ 	// libuv loop.
+ 	uv_loop_t loop;
+-	uv_loop_init(&loop);
++	const int loop_init_rc = uv_loop_init(&loop);
++	if (loop_init_rc == 0) {
++		g_uv_wake_fd.store(loop.async_wfd, std::memory_order_relaxed);
++		g_uv_phase.store("running", std::memory_order_relaxed);
++	} else {
++		fprintf(stderr, "[libuv] uv_loop_init failed rc=%d (%s)\n",
++		        loop_init_rc, uv_err_name(loop_init_rc));
++		fflush(stderr);
++	}
+ 	nx_ctx->loop = &loop;
+ 	g_loop = &loop;
+ 	g_loop_initialized = true;
+@@ -2180,8 +2213,15 @@ int main(int argc, char *argv[]) {
+ 	// live sessions still open, which faults the bsdsocket sysmodule (User
+ 	// Break) and corrupts the next launch. Then run the loop until all close
+ 	// callbacks fire so uv_loop_close() succeeds (it returns EBUSY otherwise).
++	g_uv_phase.store("loop-drain", std::memory_order_relaxed);
+ 	nx_close_uv_handles(&loop, true);
+-	uv_loop_close(&loop);
++	const int loop_close_rc = uv_loop_close(&loop);
++	if (loop_close_rc < 0) {
++		fprintf(stderr, "[libuv] uv_loop_close failed rc=%d (%s)\n",
++		        loop_close_rc, uv_err_name(loop_close_rc));
++		fflush(stderr);
++	}
++	g_uv_phase.store("post-loop-close", std::memory_order_relaxed);
+ 	g_loop_initialized = false;
+ 	g_loop = NULL;
+ 

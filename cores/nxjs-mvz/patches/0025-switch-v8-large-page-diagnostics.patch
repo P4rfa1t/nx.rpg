@@ -1,0 +1,84 @@
+diff --git a/Makefile b/Makefile
+index 7819f37..4cd2d3b 100644
+--- a/Makefile
++++ b/Makefile
+@@ -92,6 +92,9 @@ CXXFLAGS	:=	$(CFLAGS) $(SKIA_CFLAGS) -fno-rtti -fno-exceptions -std=c++20 \
+ ASFLAGS	:=	-g $(ARCH)
+ LDFLAGS	=	-specs=${DEVKITPRO}/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
+ LDFLAGS += -Wl,--wrap=open,--wrap=fopen,--wrap=write
++# Allocation diagnostics for the pinned Switch V8 archive (see nxrpg_v8_page_diag.cc).
++LDFLAGS += -Wl,--wrap=_ZN2v88internal15MemoryAllocator17AllocateLargePageEPNS0_16LargeObjectSpaceEmNS0_13ExecutabilityENS0_14AllocationHintE
++LDFLAGS += -Wl,--wrap=_ZN2v88internal11MemoryChunkC1ENS_4base5FlagsINS1_4FlagEmmEEPNS0_8BasePageE
+ 
+ # V8 static libs must be linked in a --start-group (circular refs). The patched
+ # archive in $(BUILD) (libc-horizon symbols weakened) takes precedence via -L.
+diff --git a/source/nxrpg_v8_page_diag.cc b/source/nxrpg_v8_page_diag.cc
+new file mode 100644
+index 0000000..c37bfe4
+--- /dev/null
++++ b/source/nxrpg_v8_page_diag.cc
+@@ -0,0 +1,64 @@
++#include <atomic>
++#include <cstdint>
++#include <cstdio>
++#include <switch.h>
++
++// Only the pinned Switch V8 archive uses these wrappers. The signatures match
++// its AArch64 ABI: implicit this, pointers, size_t, 32-bit enums and a one-word
++// Flags value. Keep the link-time names in sync with the Makefile.
++#define LARGE_PAGE_SYMBOL \
++	"_ZN2v88internal15MemoryAllocator17AllocateLargePageEPNS0_16LargeObjectSpaceEmNS0_13ExecutabilityENS0_14AllocationHintE"
++#define CHUNK_CTOR_SYMBOL \
++	"_ZN2v88internal11MemoryChunkC1ENS_4base5FlagsINS1_4FlagEmmEEPNS0_8BasePageE"
++
++extern "C" void *real_allocate_large_page(void *, void *, size_t, uint32_t, uint32_t)
++	asm("__real_" LARGE_PAGE_SYMBOL);
++extern "C" void *trace_allocate_large_page(void *, void *, size_t, uint32_t, uint32_t)
++	asm("__wrap_" LARGE_PAGE_SYMBOL);
++extern "C" void real_memory_chunk_ctor(void *, unsigned long, void *)
++	asm("__real_" CHUNK_CTOR_SYMBOL);
++extern "C" void trace_memory_chunk_ctor(void *, unsigned long, void *)
++	asm("__wrap_" CHUNK_CTOR_SYMBOL);
++
++struct LargePageRequest {
++	size_t bytes;
++	uint32_t executability;
++	uint32_t hint;
++};
++static thread_local const LargePageRequest *active_request = nullptr;
++static std::atomic<unsigned> null_reports{0};
++
++void *trace_allocate_large_page(void *allocator, void *space, size_t bytes,
++                                uint32_t executability, uint32_t hint) {
++	const LargePageRequest request{bytes, executability, hint};
++	const LargePageRequest *previous = active_request;
++	active_request = &request;
++	void *page = real_allocate_large_page(allocator, space, bytes, executability, hint);
++	active_request = previous;
++	if (!page && null_reports.load(std::memory_order_relaxed) < 8 &&
++	    null_reports.fetch_add(1, std::memory_order_relaxed) < 8) {
++		fprintf(stderr, "[v8-page] allocation returned null bytes=%zu exec=%u hint=%u\n",
++		        bytes, executability, hint);
++		fflush(stderr);
++	}
++	return page;
++}
++
++void trace_memory_chunk_ctor(void *chunk, unsigned long flags, void *metadata) {
++	if (const LargePageRequest *request = active_request) {
++		const auto address = reinterpret_cast<uintptr_t>(chunk);
++		MemoryInfo info{};
++		u32 page_info = 0;
++		const Result rc = svcQueryMemory(&info, &page_info, address);
++		if (R_FAILED(rc) || !(info.perm & Perm_W)) {
++			fprintf(stderr,
++			        "[v8-page] chunk header write addr=%p bytes=%zu exec=%u hint=%u "
++			        "flags=0x%lx query=0x%x base=0x%llx size=0x%llx type=0x%x perm=0x%x\n",
++			        chunk, request->bytes, request->executability, request->hint, flags,
++			        unsigned(rc), static_cast<unsigned long long>(info.addr),
++			        static_cast<unsigned long long>(info.size), info.type, info.perm);
++			fflush(stderr);
++		}
++	}
++	real_memory_chunk_ctor(chunk, flags, metadata);
++}

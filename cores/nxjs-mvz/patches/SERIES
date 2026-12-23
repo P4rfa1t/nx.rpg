@@ -20,3 +20,7 @@
 0019-switch-v8-log-paths.patch
 0020-switch-form-and-json.patch
 0021-switch-present-snapshot.patch
+0022-switch-optional-user-agent-metadata.patch
+0023-switch-canvas-image-data-bounds.patch
+0024-switch-libuv-wakeup-diagnostics.patch
+0025-switch-v8-large-page-diagnostics.patch

@@ -8,6 +8,8 @@
 
 项目不提供游戏、官方 RTP 或专有字体。请只使用有权使用的内容。
 
+v0.2.2 修复了 Atmosphère 版本查询失败导致的 MV/MZ 启动中断，以及画布越界读取问题。详见[更新说明](CHANGELOG.md)。
+
 ## 安装与更新
 
 1. 下载 `nx.rpg-vX.Y.Z.zip`，其中包含启动器和三个核心。[GitHub Releases](https://github.com/P4rfa1t/nx.rpg/releases)

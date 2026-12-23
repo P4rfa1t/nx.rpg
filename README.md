@@ -6,6 +6,8 @@ Run RPG Maker **2000, 2003, XP, VX, VX Ace, MV and MZ** projects on Nintendo Swi
 
 You need a Switch that can run homebrew in **full-memory mode** and your own authorized game files. The distribution does not include games, official runtime packages (RTP) or proprietary fonts.
 
+v0.2.2 fixes MV/MZ startup when Atmosphère version information is unavailable and corrects pixel reads outside a canvas. See the [release notes](CHANGELOG.md).
+
 ## Install or update
 
 1. Download **`nx.rpg-vX.Y.Z.zip`** from [Releases](https://github.com/P4rfa1t/nx.rpg/releases). The source archives are for developers.

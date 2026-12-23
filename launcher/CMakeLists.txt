@@ -20,7 +20,7 @@ elseif(NOT PLATFORM_SWITCH AND (NXRPG_DESKTOP_PREVIEW OR PLATFORM_DESKTOP))
   include("${BOREALIS_LIBRARY}/cmake/toolchain.cmake")
 endif()
 
-project(nxrpg_launcher VERSION 0.2.1 LANGUAGES C CXX)
+project(nxrpg_launcher VERSION 0.2.2 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
