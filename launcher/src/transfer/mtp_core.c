@@ -1,6 +1,7 @@
 #define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include "mtp_core.h"
+#include "../sd_io.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -383,18 +384,32 @@ static bool remove_at(int parent, const char *name, bool directory, unsigned dep
 }
 #endif
 
+static uint16_t fs_error(MtpCore *c, const char *op, const char *path, int error, unsigned rc)
+{
+    sd_report("mtp", op, path, error, rc);
+    if (error == ENOENT || error == EIO || error == EILSEQ) sd_compare(path, true);
+    snprintf(c->error, sizeof c->error, "%s errno=%d rc=0x%x: %s", op, error, rc, strerror(error));
+    switch (error) {
+        case ENOENT: case ENOTDIR: return 0x2009; // invalid object handle
+        case EBUSY: case EAGAIN: return 0x2019;
+        case EROFS: return 0x200e;
+        case EACCES: case EPERM: return 0x200f;
+        case ENOSPC: return 0x200c;
+        case ENOTEMPTY: return 0x2012; // partial deletion
+        case EINVAL: case ENAMETOOLONG: case EILSEQ: return 0x201d;
+        default: return 0x2002;
+    }
+}
+
 static bool delete_object(const MtpCore *c, const char *path, bool directory)
 {
     size_t root_len = strlen(c->root);
-    if (strncmp(path, c->root, root_len) || path[root_len] != '/' || !path[root_len + 1]) return false;
+    if (strncmp(path, c->root, root_len) || path[root_len] != '/' || !path[root_len + 1]) {
+        errno = EACCES;
+        return false;
+    }
 #ifdef __SWITCH__
-    if (!directory) return unlink(path) == 0;
-    // Horizon's SD filesystem has no symlinks. Let FS delete the selected
-    // directory tree without one directory handle per nesting level.
-    FsFileSystem *fs = NULL;
-    char translated[FS_MAX_PATH];
-    if (fsdevTranslatePath(path, &fs, translated) != 0 || !fs) return false;
-    return R_SUCCEEDED(fsFsDeleteDirectoryRecursively(fs, translated));
+    return sd_remove(path, directory, directory) == 0;
 #else
     char relative[PATH_LIMIT];
     int n = snprintf(relative, sizeof relative, "%s", path + root_len + 1);
@@ -429,33 +444,25 @@ static void reset(MtpCore *c)
     c->session = c->pending = 0;
 }
 
-static bool scan(MtpCore *c, uint32_t parent, bool recurse, unsigned depth,
+static bool scan_one(MtpCore *c, uint32_t parent, uint32_t **children, size_t *used,
                  uint16_t format, struct packet *p, uint32_t *count)
 {
     const char *base = parent_of(c, parent);
-    if (!base || depth > 64) return false;
-    DIR *dir = opendir(base);
-    if (!dir) return false;
+    if (!base) return false;
+    struct SdDir *dir = sd_dir_open(base);
+    if (!dir) { sd_report("mtp", "enumerate", base, errno, sd_result()); return false; }
     bool ok = true;
-    struct dirent *entry;
-    while (ok && !p->failed && (entry = readdir(dir))) {
-        const char *name = entry->d_name;
-        if (!strcmp(name, ".") || !strcmp(name, "..") || !strncmp(name, ".nxrpg-mtp-", sizeof ".nxrpg-mtp-" - 1)) continue;
+    // Recurse only after closing the current directory. Avoid keeping 64
+    // native SD handles and UTF-8 path buffers live on the USB worker stack.
+    size_t capacity = 0;
+    struct SdEntry entry;
+    int next = 0;
+    while (ok && !p->failed && (next = sd_dir_next(dir, &entry)) > 0) {
+        const char *name = entry.name;
+        if (!strncmp(name, ".nxrpg-mtp-", 11) || !strncmp(name, ".nxrpg-transfer-", 16)) continue;
         char path[PATH_LIMIT];
-        if (!joined(path, base, name)) continue;
-        bool directory;
-#if defined(DT_DIR) && defined(DT_REG) && defined(DT_UNKNOWN)
-        if (entry->d_type == DT_DIR || entry->d_type == DT_REG) {
-            directory = entry->d_type == DT_DIR;
-        } else if (entry->d_type != DT_UNKNOWN) {
-            continue;
-        } else
-#endif
-        {
-            struct stat st;
-            if (!exists(path, &st)) continue;
-            directory = S_ISDIR(st.st_mode);
-        }
+        if (!joined(path, base, name)) { sd_report("mtp", "join", base, ENAMETOOLONG, 0); continue; }
+        bool directory = entry.directory;
         uint32_t id = remember(c, path, parent, directory);
         if (!id) {
             ok = false;
@@ -464,10 +471,32 @@ static bool scan(MtpCore *c, uint32_t parent, bool recurse, unsigned depth,
                 ++*count;
                 integer(p, id);
             }
-            if (directory && recurse) ok = scan(c, id, true, depth + 1, format, p, count);
+            if (directory && children) {
+                if (*used == capacity) {
+                    capacity = capacity ? capacity * 2 : 8;
+                    uint32_t *more = realloc(*children, capacity * sizeof *more);
+                    if (!more) { ok = false; break; }
+                    *children = more;
+                }
+                (*children)[(*used)++] = id;
+            }
         }
     }
-    closedir(dir);
+    if (next < 0) { sd_report("mtp", "enumerate", base, errno, sd_result()); ok = false; }
+    sd_dir_close(dir);
+    return ok;
+}
+
+static bool scan(MtpCore *c, uint32_t parent, bool recurse, unsigned depth,
+                 uint16_t format, struct packet *p, uint32_t *count)
+{
+    if (depth > 64) return false;
+    size_t used = 0;
+    uint32_t *children = NULL;
+    bool ok = scan_one(c, parent, recurse ? &children : NULL, &used, format, p, count);
+    for (size_t i = 0; ok && !p->failed && i < used; ++i)
+        ok = scan(c, children[i], true, depth + 1, format, p, count);
+    free(children);
     return ok;
 }
 
@@ -547,7 +576,7 @@ static uint16_t object_info(MtpCore *c, struct packet *p, struct object *entry, 
 static uint16_t download(MtpCore *c, const char *path, uint64_t size)
 {
     if (size > UINT32_MAX - 12u) return 0x200a;
-    int fd = open(path, O_RDONLY);
+    int fd = sd_open(path, O_RDONLY);
     if (fd < 0) return 0x2002;
     uint64_t left = size;
     if (c->progress) c->progress(c->context, path, 0, size, false, true, false);
@@ -583,12 +612,14 @@ static uint16_t prepare_upload(MtpCore *c, uint32_t parent, uint32_t *params, si
     if (!joined(path, parent_of(c, parent), name)) return 0x201a;
     struct stat st;
     if (lstat(path, &st) == 0) return 0x200f;
+    if (errno != ENOENT) return fs_error(c, "upload-stat", path, errno, 0);
     bool dir = get16(c->data + 4) == FOLDER_FORMAT;
     uint32_t id = remember(c, path, parent, dir);
     if (!id) return 0x2002;
-    if (dir && mkdir(path, 0777) < 0) {
+    if (dir && sd_mkdir(path) < 0) {
+        const uint16_t failure = fs_error(c, "mkdir", path, errno, sd_result());
         forget_tree(c, path);
-        return errno == ENOSPC ? 0x200c : 0x2002;
+        return failure;
     }
     c->size = get32(c->data + 8);
     c->pending = dir ? 0 : id;
@@ -652,7 +683,7 @@ static int open_temp(MtpCore *c, const char *parent, char *temporary)
     for (int tries = 0; tries < 16; ++tries) {
         if (snprintf(temporary, PATH_LIMIT, "%s/.nxrpg-mtp-%08x", parent, ++c->temp_seq) >= PATH_LIMIT)
             return -1;
-        int fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL, 0666);
+        int fd = sd_open(temporary, O_WRONLY | O_CREAT | O_EXCL);
         if (fd >= 0) return fd;
         if (errno != EEXIST) return -1;
     }
@@ -743,11 +774,12 @@ static uint16_t upload(MtpCore *c)
         if (ok && fsync(fd) != 0) { failure = "sync"; saved = errno; ok = false; }
         if (close(fd) != 0 && ok) { failure = "close"; saved = errno; ok = false; }
     }
-    if (ok && rename(temporary, entry->path) != 0) { failure = "rename"; saved = errno; ok = false; }
+    if (ok && sd_rename(temporary, entry->path) != 0) { failure = "rename"; saved = errno; ok = false; }
     if (!ok) {
         snprintf(c->error, sizeof c->error, "%s errno=%d written=%u rx=%u total=%u meta=%u",
                  failure, saved, (unsigned)c->written, (unsigned)(total-left), (unsigned)total, (unsigned)c->size);
-        if (fd >= 0) unlink(temporary);
+        sd_report("mtp", failure, entry ? entry->path : "", saved, !strcmp(failure, "rename") ? sd_result() : 0);
+        if (fd >= 0) sd_remove(temporary, false, false);
     }
     if (c->progress) c->progress(c->context, entry ? entry->path : "", total - left, total, true, ok, true);
     if (!ok && entry) forget_tree(c, entry->path);
@@ -764,10 +796,13 @@ static uint16_t move_object(MtpCore *c, uint32_t id, struct object *entry, uint3
     size_t len = strlen(entry->path);
     if (entry->directory && !strncmp(entry->path, target, len) && target[len] == '/') return 0x201d;
     if (lstat(target, &st) == 0) return 0x200f;
+    if (errno != ENOENT) return fs_error(c, "rename-stat", target, errno, 0);
     char *next = strdup(target);
-    if (!next || rename(entry->path, target)) {
+    if (!next) return 0x2002;
+    if (sd_rename(entry->path, target)) {
+        const uint16_t failure = fs_error(c, "rename", target, errno, sd_result());
         free(next);
-        return 0x2002;
+        return failure;
     }
     char *old = entry->path;
     unindex_object(c, id);
@@ -803,7 +838,7 @@ static uint16_t handle(MtpCore *c, uint32_t *args, uint32_t *response, size_t *c
     struct object *entry = object(c, args[0]);
     struct stat st;
     // Storage IDs and property codes can numerically coincide with handles.
-    bool needs_object = c->operation == 0x1008 || c->operation == 0x1009 || c->operation == 0x100b ||
+    bool needs_object = c->operation == 0x1008 || c->operation == 0x1009 ||
                         c->operation == 0x1019 || (c->operation >= 0x9803 && c->operation <= 0x9805);
     bool present = needs_object && entry && exists(entry->path, &st);
     uint16_t prop = (uint16_t)args[1];
@@ -840,8 +875,12 @@ static uint16_t handle(MtpCore *c, uint32_t *args, uint32_t *response, size_t *c
     case 0x1008: return present ? object_info(c, &p, entry, &st) : 0x2009;
     case 0x1009: return present && !entry->directory ? download(c, entry->path, (uint64_t)st.st_size) : 0x2009;
     case 0x100b: {
-        if (!present) return 0x2009;
-        if (!delete_object(c, entry->path, S_ISDIR(st.st_mode))) return 0x200f;
+        if (!entry) return fs_error(c, "delete-handle", "", ENOENT, 0);
+        const int kind = sd_kind(entry->path);
+        if (kind < 0) return fs_error(c, "delete-stat", entry->path, errno, sd_result());
+        if (kind != (int)entry->directory) return fs_error(c, "delete-changed", entry->path, EBUSY, 0);
+        if (!delete_object(c, entry->path, entry->directory))
+            return fs_error(c, "delete", entry->path, errno, sd_result());
         forget_tree(c, entry->path);
         return 0x2001;
     }
@@ -952,7 +991,7 @@ bool mtp_core_step(MtpCore *c)
     for (size_t i = 0; i < (length - 12) / 4; ++i) args[i] = get32(bytes + i * 4);
     size_t count = 0;
     uint16_t code = handle(c, args, result, &count);
-    if (c->operation == 0x100c && code != 0x2001)
+    if (c->operation == 0x100c && code != 0x2001 && !c->error[0])
         snprintf(c->error, sizeof c->error, "metadata MTP=0x%04x", (unsigned)code);
     return !c->failed && reply(c, code, result, count);
 }

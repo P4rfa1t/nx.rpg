@@ -182,6 +182,15 @@ void LvglHome::Screen::draw_zip_status() {
     button({912, 117, 306, 46}, tr("zip.open_library"), {Kind::OpenInstalled}, false, true);
     return;
   }
+  if (!install_status_.cleanup_error.empty() || !install_status_.primary_error.empty()) {
+    const auto first = install_status_.archive + "  ·  " + install_status_.stage + "  " + install_status_.primary_error +
+                       "  " + install_status_.file;
+    ellipsize(text(first, kMargin, 110, kContentWidth, fonts_.small), fonts_.small->line_height);
+    const auto second = install_status_.cleanup_error.empty() ? message :
+        tr("zip.cleanup_failed") + "  " + install_status_.cleanup_error;
+    ellipsize(text(second, kMargin, 143, kContentWidth, fonts_.small, kMuted), fonts_.small->line_height);
+    return;
+  }
   text(message, kMargin, 123, kContentWidth, fonts_.body);
   if (result == ZipResult::IoError && !install_status_.stage.empty()) {
     ellipsize(text(install_status_.stage + "   " + install_status_.file, kMargin, 151, kContentWidth,
@@ -262,12 +271,26 @@ void LvglHome::Screen::poll_services() {
 }
 
 void LvglHome::Screen::select_archive(const ZipInstallService::Archive& archive) {
-  if (archive.name_conflict) {
-    notice(tr(archive.incomplete ? "zip.interrupted" : "zip.duplicate"));
-    return;
-  }
   if (!archive.installed) {
-    confirm_install(archive.name);
+    if (probe_.valid() || installer_.status().result == ZipResult::Installing) {
+      notice(tr("zip.busy"));
+      return;
+    }
+    if (!archive.retry_token.empty()) {
+      proposal_ = {};
+      confirm_install(archive);
+      return;
+    }
+    naming_archive_ = archive;
+    cancel_probe_.store(false);
+    try {
+      probe_ = std::async(std::launch::async, [this, name = archive.name] {
+        return installer_.propose(name, cancel_probe_);
+      });
+      notice(tr("zip.read_title"));
+    } catch (const std::system_error&) {
+      notice(tr("zip.io_error"));
+    }
     return;
   }
   show_choices({archive.installed->title, {tr("zip.open_library"), tr("zip.remove_source")}, 0,
@@ -277,32 +300,70 @@ void LvglHome::Screen::select_archive(const ZipInstallService::Archive& archive)
                 }});
 }
 
-void LvglHome::Screen::confirm_install(std::string archive) {
+void LvglHome::Screen::set_install_folder(std::string name) {
+  if (!naming_archive_ || !dialog_ || !dialog_->editable) return;
+  auto folder = installer_.unique_folder(name);
+  if (folder.empty()) {
+    dismiss_overlay();
+    show_dialog({tr("zip.rename"), tr("zip.invalid_folder"), tr("zip.rename"), [this] {
+      confirm_install(*naming_archive_);
+      request_ = {HomeAction::InstallFolder, std::nullopt, proposal_.folder};
+    }});
+    return;
+  }
+  proposal_.copy = proposal_.copy || folder != name;
+  proposal_.folder = std::move(folder);
+  dismiss_overlay();
+  confirm_install(*naming_archive_);
+}
+
+void LvglHome::Screen::confirm_install(ZipInstallService::Archive archive) {
   if (installer_.status().result == ZipResult::Installing) {
     notice(tr("zip.busy"));
     return;
   }
-  auto message = archive + "\n\n" + tr("zip.cleanup_after_install");
+  const bool retry = !archive.retry_token.empty();
+  const bool separate = archive.name_conflict || proposal_.copy;
+  std::string message;
+  if (retry) {
+    message = archive.name;
+    if (!archive.separate_folder.empty()) message += "  →  " + archive.separate_folder;
+    message += "\n\n" + tr("zip.retry_warning");
+  } else {
+    message = tr(separate ? "zip.separate_warning" : "zip.cleanup_after_install");
+  }
   const bool stop_transfer = transfer_.any_active();
-  if (stop_transfer) message += "\n\n" + tr("zip.stop_transfer");
-  show_dialog({tr("zip.confirm_install"), std::move(message), tr(stop_transfer ? "zip.stop_and_install" : "zip.install"),
-               [this, archive = std::move(archive)] { start_install(archive); }});
+  if (stop_transfer) message += "\n" + tr("zip.stop_transfer");
+  const auto action = retry ? "zip.retry" : separate ? "zip.separate" : stop_transfer ? "zip.stop_and_install" : "zip.install";
+  show_dialog({tr(retry ? "zip.retry_title" : "zip.confirm_install"), std::move(message), tr(action),
+               [this, archive = std::move(archive), proposal = proposal_] { start_install(archive, proposal); }, retry, !retry});
 }
 
-void LvglHome::Screen::start_install(const std::string& archive) {
-  // Check the current archive after confirmation and after transfer workers have stopped.
+void LvglHome::Screen::start_install(const ZipInstallService::Archive& selected, ZipInstallService::Proposal proposal) {
   transfer_.stop_all();
   scan_archives();
-  const auto entry = std::ranges::find(archives_, archive, &ZipInstallService::Archive::name);
-  if (entry == archives_.end() || entry->installed) {
+  const auto entry = std::ranges::find(archives_, selected.name, &ZipInstallService::Archive::name);
+  using Mode = ZipInstallService::Mode;
+  const bool retry = !selected.retry_token.empty();
+  if (transfer_.any_active() || entry == archives_.end() || entry->installed ||
+      (retry && *entry != selected) || (!retry && !installer_.unchanged(selected.name, proposal.source_stamp))) {
     notice(tr("zip.not_pending"));
     return;
   }
-  if (entry->name_conflict) {
-    notice(tr(entry->incomplete ? "zip.interrupted" : "zip.duplicate"));
+  if (!retry && !installer_.available_folder(proposal.folder)) {
+    // A newly occupied path must be shown again before it is accepted.
+    proposal.folder = installer_.unique_folder(proposal.folder);
+    if (proposal.folder.empty()) { notice(tr("zip.invalid_folder")); return; }
+    proposal.copy = true;
+    proposal_ = proposal;
+    naming_archive_ = *entry;
+    confirm_install(*entry);
     return;
   }
-  if (!installer_.start(archive)) notice(tr("zip.io_error"));
+  const auto mode = retry ? (selected.separate_folder.empty() ? Mode::Retry : Mode::RetrySeparate)
+                          : (selected.name_conflict || proposal.copy ? Mode::Separate : Mode::Normal);
+  if (!installer_.start(selected.name, mode, selected.retry_token, retry ? selected.separate_folder : proposal.folder))
+    notice(tr("zip.io_error"));
   next_poll_ = {};
 }
 

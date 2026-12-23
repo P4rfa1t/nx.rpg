@@ -24,6 +24,9 @@ inline std::string format_bytes(std::uint64_t bytes) {
 
 inline std::string describe_archive_state(const I18nService& i18n, const ZipInstallService::Archive& archive) {
   if (archive.installed) return i18n.translate("zip.installed_badge", "Installed");
+  if (!archive.retry_token.empty()) return i18n.translate("zip.retry_badge", "Recoverable");
+  if (archive.existing_game) return i18n.translate("zip.game_badge", "Game exists");
+  if (!archive.separate_folder.empty()) return i18n.translate("zip.separate_badge", "Install copy");
   if (archive.incomplete) return i18n.translate("zip.interrupted_badge", "Incomplete");
   if (archive.name_conflict) return i18n.translate("zip.conflict_badge", "Name conflict");
   return i18n.translate("zip.pending_badge", "Pending");
@@ -46,6 +49,7 @@ inline std::string describe_zip_result(const I18nService& i18n, ZipInstallServic
     case Result::UnsupportedGame: return i18n.translate("zip.no_game", "No supported RPG Maker game found in the archive.");
     case Result::NoSpace: return i18n.translate("zip.no_space", "Insufficient SD card space.");
     case Result::DestinationExists: return i18n.translate("zip.duplicate", "This game name is already in use. Rename the archive to install separately.");
+    case Result::IncompatiblePath: return i18n.translate("zip.incompatible_path", "SD path check failed. Cannot map this archive layout.");
     case Result::IoError: return i18n.translate("zip.io_error", "Could not read the archive or write to the SD card.");
   }
   return {};

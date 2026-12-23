@@ -51,7 +51,7 @@ target_link_libraries(test_zip_install PRIVATE nxrpg_launcher_core archive_stati
 target_include_directories(test_zip_install PRIVATE "${NXRPG_MINIZIP_INCLUDE}")
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_compile_definitions(test_zip_install PRIVATE NXRPG_TEST_FILE_FAILURES)
-  target_link_options(test_zip_install PRIVATE "LINKER:--wrap=unlink" "LINKER:--wrap=fsync")
+  target_link_options(test_zip_install PRIVATE "LINKER:--wrap=unlink" "LINKER:--wrap=fsync" "LINKER:--wrap=fopen" "LINKER:--wrap=readdir")
 endif()
 add_test(NAME test_zip_install COMMAND test_zip_install)
 

@@ -3,6 +3,11 @@
 
 #if defined(__SWITCH__) || defined(NINTENDO_SWITCH)
 #include "nxrpg/logger.hpp"
+#include "../sd_io.h"
+
+extern "C" void nxrpg_fs_log(const char* tag, const char* message) {
+  NXLOG_WARN(tag, "%s", message);
+}
 #include <arpa/inet.h>
 #include <switch.h>
 #include <sys/socket.h>
@@ -71,7 +76,7 @@ void TransferService::stop(Mode mode) {
     NXLOG_INFO("mtp", "received=%llu recvMs=%llu sent=%llu sendMs=%llu",
                static_cast<unsigned long long>(stats.received), static_cast<unsigned long long>(stats.recv_ns / 1000000),
                static_cast<unsigned long long>(stats.sent), static_cast<unsigned long long>(stats.send_ns / 1000000));
-    if (stats.last_error[0]) NXLOG_ERROR("mtp", "Upload failed %s", stats.last_error);
+    if (stats.last_error[0]) NXLOG_ERROR("mtp", "Last operation failed: %s", stats.last_error);
     mtp_active_ = false;
     mtp_speed_.reset(0);
   } else if (mode == Mode::Ftp && ftp_active_) {

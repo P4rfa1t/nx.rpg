@@ -123,7 +123,8 @@ void LvglHome::Screen::draw_diagnostics() {
   ellipsize(text(paths::utf8(path), 360, 398, 876, fonts_.small, kMuted), 52);
   block(root_, {kMargin, 455, kContentWidth, 1}, kLine);
   const auto message = log.has_fatal ? log.fatal_line : tr(log.exists ? "diagnostics.no_fatal" : "diagnostics.no_log");
-  ellipsize(text(message, kMargin, 485, kContentWidth, fonts_.body), 145);
+  ellipsize(text(message, kMargin, 478, kContentWidth, fonts_.body), 68);
+  button({kMargin, 563, 464, 64}, tr("diagnostics.sd_check"), {Kind::StorageCheck});
 }
 
 void LvglHome::Screen::draw_overview(const LibraryEntry& entry) {
@@ -137,7 +138,7 @@ void LvglHome::Screen::draw_overview(const LibraryEntry& entry) {
   ellipsize(text(game.exec_name, 314, 330, 315, fonts_.body), fonts_.body->line_height);
   if (!entry.display_title.empty()) {
     text(tr("home.original"), 660, 302, 550, fonts_.small, kMuted);
-    ellipsize(text(game.title, 660, 330, 560, fonts_.body), fonts_.body->line_height);
+    ellipsize(text(entry.default_title(), 660, 330, 560, fonts_.body), fonts_.body->line_height);
     button({980, 382, 256, 56}, tr("home.restore_title"), {Kind::RestoreTitle});
   }
   button({kMargin, 382, 235, 56}, tr("actions.launch"), {Kind::Play}, false, true);
@@ -255,7 +256,7 @@ void LvglHome::Screen::set_display_title(std::string name) {
   const auto first = name.find_first_not_of(" \t\r\n");
   if (first == std::string::npos) name.clear();
   else name = name.substr(first, name.find_last_not_of(" \t\r\n") - first + 1);
-  if (name == item->game.title) name.clear();
+  if (name == item->default_title()) name.clear();
   if (name != game_config_.display_title && !save_game([&](PerGameConfig& cfg) { cfg.display_title = name; })) return;
   for (auto& row : entries_) if (row.game.id == detail_id_) row.display_title = name;
   render(Target{Kind::Rename});

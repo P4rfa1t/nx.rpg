@@ -232,7 +232,7 @@ void GameGridTab::rebuild_rows() {
     std::string pt = format_duration_short(entry.play_time_seconds);
     if (!pt.empty()) subtitle += " | " + pt;
 
-    cell->setText(entry.game.title);
+    cell->setText(entry.title());
     cell->setDetailText(subtitle);
 
     DetectedGame game_copy = entry.game;

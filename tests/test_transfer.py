@@ -179,7 +179,7 @@ class TransferTests(unittest.TestCase):
         subprocess.run([os.environ.get('CC', 'cc'), '-O2', '-Wall', '-Wextra',
                         '-std=gnu11', '-pthread', '-I', str(TRANSFER),
                         str(source), str(TRANSFER / 'ftpd.c'),
-                        str(TRANSFER / 'mtp_core.c'), '-o', str(cls.executable)],
+                        str(TRANSFER / 'mtp_core.c'), str(TRANSFER.parent / 'sd_io.c'), '-o', str(cls.executable)],
                        check=True, timeout=30)
 
     def _poll_ftp(self, proc):
@@ -235,6 +235,15 @@ class TransferTests(unittest.TestCase):
                         self.assertIn(mixed, ftp.nlst())
                         self.assertEqual((root / 'games' / mixed).read_bytes(), b'utf8')
                         ftp.delete(mixed)
+                        with self.assertRaisesRegex(ftplib.error_perm, 'errno=2,'):
+                            ftp.delete(mixed)
+                        ftp.mkd('中文目录')
+                        ftp.storbinary('STOR 中文目录/コピー.png', io.BytesIO(b'png'))
+                        with self.assertRaisesRegex(ftplib.error_perm, 'not empty'):
+                            ftp.rmd('中文目录')
+                        self.assertEqual((root / 'games/中文目录/コピー.png').read_bytes(), b'png')
+                        ftp.delete('中文目录/コピー.png')
+                        ftp.rmd('中文目录')
                         ftp.mkd('Example')
                         ftp.storbinary('STOR Example/Game.ini', io.BytesIO(b'fixture'))
                         with self.assertRaises(ftplib.error_perm):
@@ -455,6 +464,11 @@ class TransferTests(unittest.TestCase):
                 _, payload = command(0x1007, 0x10001, 0, objects['cache'])
                 self.assertEqual(struct.unpack_from('<I', payload)[0], 2)
                 cached_children = struct.unpack_from('<2I', payload, 4)
+                # Full rescans must still walk previously indexed child handles.
+                _, full = command(0x1007, 0x10001, 0, 0)
+                _, repeated = command(0x1007, 0x10001, 0, 0)
+                self.assertEqual(full, repeated)
+                self.assertGreater(struct.unpack_from('<I', full)[0], 6)
 
                 # An explicit folder handle deletes all descendants, even ones
                 # the client has not enumerated. All-objects deletes stay unsupported.
@@ -466,6 +480,13 @@ class TransferTests(unittest.TestCase):
                 self.assertEqual((root / 'cache-backup/keep.txt').read_text(), 'keep')
                 for handle in (objects['cache'], *cached_children):
                     self.assertEqual(command(0x1008, handle)[0], 0x2009)
+                (root / 'empty').rmdir()
+                self.assertEqual(command(0x100B, objects['empty'])[0], 0x2009)
+                (root / 'empty').write_bytes(b'changed')
+                self.assertEqual(command(0x100B, objects['empty'])[0], 0x2019)
+                self.assertEqual((root / 'empty').read_bytes(), b'changed')
+                (root / 'empty').unlink()
+                (root / 'empty').mkdir()
                 self.assertEqual(command(0x100B, objects['empty'])[0], 0x2001)
                 self.assertEqual(command(0x100B, objects['delete.txt'])[0], 0x2001)
                 self.assertEqual(list(root.iterdir()), [root / 'cache-backup'])

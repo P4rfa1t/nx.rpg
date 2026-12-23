@@ -1,3 +1,4 @@
+#include "nxrpg/installed_paths.hpp"
 #include "nxrpg/engine_detector.hpp"
 
 #include <algorithm>
@@ -418,16 +419,40 @@ std::optional<DetectedGame> inspect_direct(
   // Collect root .ini and .rgss* archives once for Priorities 3..7
   std::vector<RootIniFile> root_inis;
   std::vector<RootArchiveFile> root_archives;
+  auto inspect_root = [&](const fs::path& logical, const fs::path& physical) {
+    auto ext = to_lower_ascii(paths::utf8(logical.extension()));
+    auto stem = paths::utf8(logical.stem());
+    if (ext == ".rgss3a" || ext == ".rgss2a" || ext == ".rgssad") {
+      root_archives.push_back({physical, stem, ext});
+    } else if (ext == ".ini") {
+      if (auto bytes = read_file_bytes(physical, 64u * 1024u))
+        root_inis.push_back({physical, stem, parse_ini(encoding::decode_bom_text(*bytes))});
+    }
+  };
   for (fs::directory_iterator it(game_dir, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
     if (!it->is_regular_file(ec)) continue;
-    std::string ext = to_lower_ascii(nxrpg::paths::utf8(it->path().extension()));
-    std::string stem = nxrpg::paths::utf8(it->path().stem());
-    if (ext == ".rgss3a" || ext == ".rgss2a" || ext == ".rgssad") {
-      root_archives.push_back({it->path(), stem, ext});
-    } else if (ext == ".ini") {
-      if (auto bytes = read_file_bytes(it->path(), 64u * 1024u)) {
-        root_inis.push_back({it->path(), stem, parse_ini(encoding::decode_bom_text(*bytes))});
-      }
+    if (it->path().filename() != ".nxrpg-paths.json") {
+      inspect_root(it->path(), it->path());
+      continue;
+    }
+    // A renamed RGSS entry archive and its INI retain the same virtual stem.
+    std::error_code error;
+    if (!fs::is_regular_file(it->symlink_status(error)) ||
+        !fs::is_directory(fs::symlink_status(game_dir / ".nxrpg-data", error))) continue;
+    auto bytes = read_file_bytes(it->path(), 8 * 1024 * 1024);
+    if (!bytes) continue;
+    auto doc = JsonValue::parse(*bytes);
+    const auto* rows = doc ? doc->find("entries") : nullptr;
+    if (!rows || !rows->as_array() || !doc->find("schemaVersion") || doc->find("schemaVersion")->as_int64() != 1) continue;
+    InstalledPaths mapped;
+    for (const auto& row : *rows->as_array()) {
+      const auto* pair = row.as_array();
+      if (!pair || pair->size() != 2 || !(*pair)[0].as_string() || !(*pair)[1].as_string()) return std::nullopt;
+      const auto& name = *(*pair)[0].as_string();
+      if (name.find('/') != name.npos) continue;
+      if (!mapped.add(name, *(*pair)[1].as_string())) return std::nullopt;
+      auto physical = game_dir / paths::from_utf8(mapped.resolve(name));
+      if (fs::is_regular_file(fs::symlink_status(physical, error))) inspect_root(paths::from_utf8(name), physical);
     }
   }
   std::sort(root_archives.begin(), root_archives.end(), [](const auto& a, const auto& b) {

@@ -1,4 +1,5 @@
 #include "launcher/services/library_service.hpp"
+#include "game_title.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -269,6 +270,12 @@ std::vector<LibraryEntry> LibraryService::load_or_refresh_entries(bool force_ful
           cached_by_id,
           fresh);
     }
+  }
+
+  // Also upgrade cached folder-name fallbacks without changing IDs or overrides.
+  for (auto& entry : fresh) {
+    game_title::supplement(entry.game);
+    entry.installed_title = game_title::confirmed(paths::from_utf8(entry.game.game_path));
   }
 
   // Enumerate existing overrides once instead of probing every game on the SD card.

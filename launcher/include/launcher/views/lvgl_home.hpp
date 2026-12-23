@@ -24,7 +24,7 @@ enum class HomeKey {
   Up, Down, Left, Right, Confirm, Back, Refresh, GameSettings, Settings, Favorite,
   PreviousTab, NextTab, PreviousEngine, NextEngine,
 };
-enum class HomeAction { Quit, Launch, Keyboard, Rename, CreateHomeShortcut };
+enum class HomeAction { Quit, Launch, Keyboard, Rename, InstallFolder, CreateHomeShortcut };
 
 struct HomeState {
   HomePage page = HomePage::Library;
@@ -62,6 +62,7 @@ class LvglHome {
   [[nodiscard]] std::optional<HomeRequest> update();
   void set_query(std::string query);
   void set_display_title(std::string name);
+  void set_install_folder(std::string name);
   void show_notice(std::string message);
 
  private:

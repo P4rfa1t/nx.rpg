@@ -238,6 +238,17 @@ int main() {
     home.press(HomeKey::Settings);
     NXRPG_CHECK(state.page == HomePage::Settings && fb.find("Global Settings"));
     NXRPG_CHECK(!fb.tap(home, "Environment & Logs"));
+    NXRPG_CHECK(!fb.tap(home, "Test SD card paths"));
+    const auto check_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!fb.find(i18n.translate("diagnostics.sd_ok")) && std::chrono::steady_clock::now() < check_deadline) {
+      (void)home.update();
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    for (const auto* key : {"sd_basic", "sd_unicode", "sd_mapping", "sd_no_map"})
+      NXRPG_CHECK(fb.find(i18n.translate(std::string("diagnostics.") + key)));
+    NXRPG_CHECK(fb.find(i18n.translate("diagnostics.sd_ascii")) && fb.find(i18n.translate("diagnostics.sd_mixed")));
+    NXRPG_CHECK(fb.find(i18n.translate("diagnostics.sd_na")) && fb.find(i18n.translate("diagnostics.sd_ok")));
+    home.press(HomeKey::Back);
     NXRPG_CHECK(fb.find("cores/nxjs-mvz.nro") && fb.find("Present") && fb.find("Missing"));
     NXRPG_CHECK(!fb.tap(home, i18n.translate("settings.general")));
     NXRPG_CHECK(!fb.tap(home, "HOME Menu Shortcut"));
@@ -363,7 +374,7 @@ int main() {
     LvglHome home(fb.screen(), kFonts, ctx, i18n, NXRPG_I18N_DIR, transfer, installer, state);
     home.press(HomeKey::GameSettings);
     const auto rename = fb.tap(home, "Custom game name");
-    NXRPG_CHECK(rename && rename->action == HomeAction::Rename && rename->initial_text.empty());
+    NXRPG_CHECK(rename && rename->action == HomeAction::Rename && rename->initial_text == "Amber MV");
     home.set_display_title("  琥珀港  ");
     NXRPG_CHECK(fb.find("琥珀港") && fb.find("Amber MV"));
     NXRPG_CHECK(ConfigService::load_per_game(ctx.sd_path(), amber_id).display_title == "琥珀港");
@@ -432,6 +443,14 @@ int main() {
     NXRPG_CHECK(state.page == HomePage::Library && state.selected_id != id && !fb.find("My test game"));
   }
 
+  auto wait_title = [&](LvglHome& home) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (fb.find(i18n.translate("zip.read_title")) && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      (void)home.update();
+    }
+    NXRPG_CHECK(fb.find("Install this archive?"));
+  };
   // --- ZIP discovery → install → view in library, driven through the home UI ---
   {
     HomeState state;
@@ -440,7 +459,8 @@ int main() {
     write_zip(sandbox.path() / "games/Packaged.zip", "// synthetic MV archive");
     home.press(HomeKey::Refresh);
     home.press(HomeKey::Confirm);
-    NXRPG_CHECK(state.page == HomePage::Archives && fb.find("Install this archive?"));
+    wait_title(home);
+    NXRPG_CHECK(state.page == HomePage::Archives && fb.find("Zipped MV"));
     home.press(HomeKey::Back);
   }
   ZipInstallService::Status install_status;
@@ -455,12 +475,19 @@ int main() {
     // The archive row already has focus, so one tap opens the confirm dialog.
     const auto confirm = fb.tap(home, "Packaged.zip");
     NXRPG_CHECK(!confirm);
-    NXRPG_CHECK(fb.find("Install this archive?"));
-    NXRPG_CHECK(fb.find("Packaged.zip\n\n" + i18n.translate("zip.cleanup_after_install")));
+    wait_title(home);
+    NXRPG_CHECK(fb.find("Zipped MV") && fb.find(i18n.translate("zip.cleanup_after_install")));
     home.press(HomeKey::Back);
     NXRPG_CHECK(installer.status().result == ZipInstallService::Result::Idle);
     NXRPG_CHECK(std::filesystem::is_regular_file(sandbox.path() / "games/Packaged.zip"));
     NXRPG_CHECK(!fb.tap(home, "Packaged.zip"));
+    wait_title(home);
+    home.press(HomeKey::Up);
+    home.press(HomeKey::Confirm);
+    const auto edit = home.update();
+    NXRPG_CHECK(edit && edit->action == HomeAction::InstallFolder && edit->initial_text == "Zipped MV");
+    home.set_install_folder("Packaged");
+    NXRPG_CHECK(fb.find("Packaged"));
     const auto start = fb.tap(home, "Install");
     NXRPG_CHECK(!start);  // installation starts in the background
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
@@ -471,7 +498,7 @@ int main() {
     }
     install_status = installer.status();
     NXRPG_CHECK(install_status.result == ZipInstallService::Result::Installed);
-    NXRPG_CHECK(install_status.installed && install_status.installed->title == "Zipped MV");
+    NXRPG_CHECK(install_status.installed && install_status.installed->title == "Packaged");
     // The home loop polls on a 300 ms cadence; keep feeding it until the
     // archives page re-renders into the installed state.
     const auto settled = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -486,7 +513,7 @@ int main() {
     NXRPG_CHECK(!view);
     NXRPG_CHECK(state.page == HomePage::Library);
     NXRPG_CHECK(install_status.installed && state.selected_id == install_status.installed->id);
-    NXRPG_CHECK(fb.find("Zipped MV"));
+    NXRPG_CHECK(fb.find("Packaged"));
     NXRPG_CHECK(!fb.find("Archives to install (1)"));
     NXRPG_CHECK(!std::filesystem::exists(sandbox.path() / "games/Packaged.zip"));
     NXRPG_CHECK(std::filesystem::is_regular_file(sandbox.path() / "games/Packaged/www/js/rpg_core.js"));
@@ -503,9 +530,20 @@ int main() {
     test::write_bytes(save, "existing save");
     write_zip(sandbox.path() / "games/Packaged.zip", "// replacement MV archive");
     NXRPG_CHECK(!fb.tap(home, "Import Games") && !fb.tap(home, "Install Archives"));
-    NXRPG_CHECK(fb.find("Name conflict"));
+    NXRPG_CHECK(fb.find("Game exists"));
     NXRPG_CHECK(!fb.tap(home, "Packaged.zip"));
-    NXRPG_CHECK(fb.find(i18n.translate("zip.duplicate")));
+    wait_title(home);
+    NXRPG_CHECK(fb.find("Zipped MV") && fb.find("Install separately"));
+    auto keyboard = fb.tap(home, "Change install folder");
+    NXRPG_CHECK(keyboard && keyboard->action == HomeAction::InstallFolder && keyboard->initial_text == "Zipped MV");
+    home.set_install_folder("../invalid");
+    NXRPG_CHECK(fb.find(i18n.translate("zip.invalid_folder")));
+    keyboard = fb.tap(home, "Change install folder");
+    NXRPG_CHECK(keyboard && keyboard->action == HomeAction::InstallFolder);
+    home.set_install_folder("Second Copy");
+    NXRPG_CHECK(fb.find("Install separately"));
+    home.press(HomeKey::Confirm);
+    NXRPG_CHECK(!std::filesystem::exists(sandbox.path() / "games/Second Copy") && std::filesystem::exists(save));
     NXRPG_CHECK(!fb.find("Install this archive?") && !fb.find("Delete Source Archive"));
   }
   {
@@ -516,8 +554,8 @@ int main() {
     LvglHome home(fb.screen(), kFonts, ctx, i18n, NXRPG_I18N_DIR, transfer, installer, state);
     NXRPG_CHECK(fb.find("Incomplete"));
     NXRPG_CHECK(!fb.tap(home, "Packaged.zip"));
-    NXRPG_CHECK(fb.find(i18n.translate("zip.interrupted")));
-    NXRPG_CHECK(!fb.find("Install this archive?") && !fb.find("Delete Source Archive"));
+    wait_title(home);
+    NXRPG_CHECK(fb.find("Install separately") && !fb.find("Delete Source Archive"));
     std::filesystem::remove(partial);
   }
   {

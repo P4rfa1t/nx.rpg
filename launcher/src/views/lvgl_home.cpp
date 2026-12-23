@@ -39,9 +39,17 @@ LvglHome::Screen::Screen(lv_obj_t* screen, Fonts fonts, const BootContext& ctx, 
   if (!state_.message.empty()) notice(std::exchange(state_.message, {}));
 }
 
-LvglHome::Screen::~Screen() { lv_obj_delete(root_); }
+LvglHome::Screen::~Screen() { cancel_probe_.store(true); lv_obj_delete(root_); }
 
 std::optional<HomeRequest> LvglHome::Screen::update() {
+  if (storage_check_.valid()) {
+    tapped_.reset();
+    if (storage_check_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return std::nullopt;
+    dismiss_overlay();
+    try { storage_report_ = storage_check_.get(); } catch (...) { notice(tr("zip.io_error")); return std::nullopt; }
+    show_dialog({tr("diagnostics.sd_check"), tr(storage_report_->passed() ? "diagnostics.sd_ok" : "diagnostics.sd_failed"), {}, {}});
+    return std::nullopt;
+  }
   if (deletion_.valid()) {
     if (deletion_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return std::nullopt;
     const bool removed = deletion_.get();
@@ -59,6 +67,14 @@ std::optional<HomeRequest> LvglHome::Screen::update() {
     focus(*tap);
     // Touch selects the game. Launch and details are explicit touch targets.
     if (tap->kind != Kind::Game) activate(*tap);
+  }
+  if (probe_.valid() && probe_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+    try { proposal_ = probe_.get(); } catch (...) { proposal_ = {}; }
+    if (!cancel_probe_.load() && naming_archive_) {
+      dismiss_overlay();
+      if (proposal_.folder.empty()) notice(tr("zip.io_error"));
+      else confirm_install(*naming_archive_);
+    }
   }
   if (!request_ && !dialog_ && !choices_) poll_services();
   return std::exchange(request_, std::nullopt);
@@ -215,7 +231,7 @@ void LvglHome::Screen::move(int dx, int dy) {
 }
 
 void LvglHome::Screen::press(HomeKey key) {
-  if (request_ || deletion_.valid()) return;
+  if (request_ || deletion_.valid() || storage_check_.valid()) return;
   switch (key) {
     case HomeKey::Up: move(0, -1); return;
     case HomeKey::Down: move(0, 1); return;
@@ -279,7 +295,22 @@ void LvglHome::Screen::activate(Target target) {
       break;
     }
     case Kind::DeleteGame: confirm_delete_game(); break;
-    case Kind::Rename: request_ = {HomeAction::Rename, std::nullopt, game_config_.display_title}; break;
+    case Kind::Rename:
+      if (const auto* entry = detail_entry()) request_ = {HomeAction::Rename, std::nullopt, entry->title()};
+      break;
+    case Kind::StorageCheck:
+      if (installer_.status().result == ZipResult::Installing || transfer_.any_active() || probe_.valid()) {
+        notice(tr("diagnostics.sd_busy"));
+        break;
+      }
+      try {
+        storage_check_ = std::async(std::launch::async, [service = &installer_] { return service->check_storage(); });
+        notice(tr("diagnostics.sd_running"));
+      } catch (const std::system_error&) { notice(tr("zip.io_error")); }
+      break;
+    case Kind::InstallName:
+      request_ = {HomeAction::InstallFolder, std::nullopt, proposal_.folder};
+      break;
     case Kind::RestoreTitle: set_display_title({}); break;
     case Kind::Query: request_ = {HomeAction::Keyboard}; break;
     case Kind::Game: launch(entry(target.index).game); break;
@@ -674,17 +705,60 @@ void LvglHome::Screen::draw_dialog() {
   const auto& spec = *dialog_;
   buttons_.clear();
   lv_obj_set_clickable(block(root_, {0, 0, kHomeWidth, kHomeHeight}, kText, LV_OPA_60), true);
-  const int top = spec.destructive ? 98 : spec.text.empty() ? 492 : spec.title.empty() ? 302 : 226;
+  const bool show_game_details = spec.destructive && state_.page != HomePage::Archives && detail_entry();
+  const int top = storage_report_ ? 28 : show_game_details ? 98 : spec.text.empty() ? 492 : spec.title.empty() ? 302 : 226;
   block(root_, {0, top, kHomeWidth, kHomeHeight - top}, kPanel);
   block(root_, {kMargin, top + 32, 6, 42}, spec.destructive ? lv_color_hex(0xa22b24) : kAccent);
   if (!spec.title.empty()) ellipsize(text(spec.title, 78, top + 28, 1158, fonts_.heading), fonts_.heading->line_height);
-  if (spec.destructive && detail_entry()) {
+  if (storage_report_) {
+    const auto& report = *storage_report_;
+    const auto red = lv_color_hex(0xa22b24);
+    const auto status = [&](int x, const char* label, const char* key, lv_color_t color) {
+      text(tr(label), x, 105, 365, fonts_.small, kMuted);
+      ellipsize(text(tr(key), x, 133, 365, fonts_.body, color), fonts_.body->line_height);
+    };
+    status(78, "diagnostics.sd_basic", report.basic_ok() ? "diagnostics.sd_pass" : "diagnostics.sd_bad",
+           report.basic_ok() ? kAccent : red);
+    status(466, "diagnostics.sd_unicode", report.skipped_unicode ? "diagnostics.sd_skipped" :
+           report.rows.empty() ? "diagnostics.sd_na" : report.unicode_ok() ? "diagnostics.sd_pass" : "diagnostics.sd_bad",
+           report.skipped_unicode || report.rows.empty() ? kMuted : report.unicode_ok() ? kAccent : red);
+    status(856, "diagnostics.sd_mapping", report.invalid_maps ? "diagnostics.sd_map_bad" :
+           report.mapped_games ? "diagnostics.sd_map_ok" : report.rows.empty() ? "diagnostics.sd_na" : "diagnostics.sd_no_map",
+           report.invalid_maps ? red : report.mapped_games ? kAccent : kMuted);
+    text(tr("diagnostics.sd_case"), 78, 190, 410, fonts_.small, kMuted);
+    text(tr("diagnostics.sd_std"), 540, 190, 300, fonts_.small, kMuted);
+    text(tr("diagnostics.sd_native"), 880, 190, 335, fonts_.small, kMuted);
+    int y = 220;
+    const auto cell = [&](const std::string& error, int x, bool ran) {
+      const auto value = !ran ? tr("diagnostics.sd_na") : error.empty() ? tr("diagnostics.sd_pass") : error;
+      ellipsize(text(value, x, y, 325, fonts_.small, !ran ? kMuted : error.empty() ? kAccent : red), 26);
+    };
+    for (const auto& row : report.rows) {
+      text(tr("diagnostics.sd_" + row.key), 78, y, 450, fonts_.small);
+      cell(row.standard, 540, true);
+      cell(row.native, 880, report.has_native);
+      y += 27;
+    }
+    text(tr("diagnostics.sd_scope"), 78, 521, 1124, fonts_.small, kMuted);
+    const auto summary = tr(report.executed_ok() ? "diagnostics.sd_ok" : "diagnostics.sd_failed") +
+        (report.setup.empty() ? "" : "  " + report.setup) +
+        (report.cleanup.empty() ? "" : " cleanup: " + report.cleanup);
+    ellipsize(text(summary, 78, 550, 1124, fonts_.small, kMuted), 28);
+  } else if (show_game_details) {
     const auto& entry = *detail_entry();
     ellipsize(text(spec.text, 78, top + 101, 1120, fonts_.body), 146);
     ellipsize(text(entry.title(), 78, top + 264, 1120, fonts_.body), fonts_.body->line_height);
     auto* folder = text(entry.game.game_path, 78, top + 319, 1120, fonts_.body, kMuted);
     lv_obj_set_height(folder, fonts_.body->line_height);
     lv_label_set_long_mode(folder, LV_LABEL_LONG_MODE_SCROLL);
+  } else if (spec.editable && naming_archive_) {
+    ellipsize(text(naming_archive_->name, 78, top + 93, 1120, fonts_.body, kMuted), fonts_.body->line_height);
+    auto* field = button({78, top + 145, 1124, 68}, proposal_.folder, {Kind::InstallName}, false, false, true, 300);
+    lv_obj_set_style_border_width(field, 1, 0);
+    lv_obj_set_style_border_color(field, kLine, 0);
+    auto* edit = label(field, tr("zip.rename"), fonts_.body, kAccent);
+    lv_obj_align(edit, LV_ALIGN_RIGHT_MID, -18, 0);
+    ellipsize(text(spec.text, 78, top + 235, 1124, fonts_.body), 122);
   } else if (!spec.text.empty()) {
     const int body_top = top + (spec.title.empty() ? 34 : 99);
     ellipsize(text(spec.text, 78, body_top, 1120, fonts_.body), 578 - body_top);
@@ -736,6 +810,8 @@ void LvglHome::Screen::show_choices(Choices spec) {
 }
 
 void LvglHome::Screen::dismiss_overlay() {
+  storage_report_.reset();
+  if (probe_.valid()) cancel_probe_.store(true);
   dialog_.reset();
   choices_.reset();
   render(std::exchange(overlay_return_, std::nullopt));
@@ -785,6 +861,7 @@ LvglHome::~LvglHome() = default;
 void LvglHome::press(HomeKey key) { screen_->press(key); }
 std::optional<HomeRequest> LvglHome::update() { return screen_->update(); }
 void LvglHome::set_query(std::string query) { screen_->set_query(std::move(query)); }
+void LvglHome::set_install_folder(std::string name) { screen_->set_install_folder(std::move(name)); }
 void LvglHome::set_display_title(std::string name) { screen_->set_display_title(std::move(name)); }
 void LvglHome::show_notice(std::string message) { screen_->notice(std::move(message)); }
 

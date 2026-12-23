@@ -26,6 +26,7 @@ class LvglHome::Screen {
   std::optional<HomeRequest> update();
   void set_query(std::string query);
   void set_display_title(std::string name);
+  void set_install_folder(std::string name);
   void notice(std::string text);
 
  private:
@@ -33,7 +34,7 @@ class LvglHome::Screen {
     Library, Search, Import, Settings, Back, Collection, Engine, ClearFilters, Refresh, Query,
     Game, Play, Details, Rename, RestoreTitle, DeleteGame, Favorite, Page, Transfer, TransferHelp, Archives, Archive, ArchivePage,
     CancelInstall, OpenInstalled, Section, Setting, ChordButton, SaveChord, InheritChord,
-    Cancel, Accept, Choice,
+    Cancel, Accept, Choice, InstallName, StorageCheck,
   };
   enum class Section { Overview, Display, Controls, Compatibility, Diagnostics };
 
@@ -54,6 +55,7 @@ class LvglHome::Screen {
     std::string accept_label;
     std::function<void()> accept;
     bool destructive = false;
+    bool editable = false;
   };
   struct Choices {
     std::string title;
@@ -128,8 +130,8 @@ class LvglHome::Screen {
   std::size_t pending_count() const;
   std::string archive_count() const;
   void select_archive(const ZipInstallService::Archive& archive);
-  void confirm_install(std::string archive);
-  void start_install(const std::string& archive);
+  void confirm_install(ZipInstallService::Archive archive);
+  void start_install(const ZipInstallService::Archive& selected, ZipInstallService::Proposal proposal);
   void confirm_remove_archive(std::string archive);
   void show_installed(std::string id);
   void draw_dialog();
@@ -184,6 +186,10 @@ class LvglHome::Screen {
   std::vector<std::size_t> matches_;
   ZipInstallService::Status install_status_;
   std::vector<ZipInstallService::Archive> archives_;
+  std::optional<ZipInstallService::Archive> naming_archive_;
+  ZipInstallService::Proposal proposal_;
+  std::atomic<bool> cancel_probe_{false};
+  std::future<ZipInstallService::Proposal> probe_;
   TransferService::Status transfer_status_;
   TransferLabels mtp_labels_, ftp_labels_;
   Clock::time_point next_poll_{};
@@ -208,6 +214,8 @@ class LvglHome::Screen {
   Section section_ = Section::Display;
   std::string detail_id_;
   std::future<bool> deletion_;
+  std::future<ZipInstallService::StorageReport> storage_check_;
+  std::optional<ZipInstallService::StorageReport> storage_report_;
   std::size_t save_file_count_ = 0;
   GlobalConfig global_;
   PerGameConfig game_config_;

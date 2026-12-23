@@ -45,11 +45,13 @@ endif()
 add_subdirectory(archive)
 
 add_library(nxrpg_launcher_core STATIC
+  $<$<NOT:$<PLATFORM_ID:Windows>>:src/sd_io.c>
   src/boot_context.cpp
   src/services/config_service.cpp
   src/services/i18n_service.cpp
   src/services/library_service.cpp
   src/services/zip_install_service.cpp
+  src/services/storage_probe.cpp
   src/services/core_dispatcher.cpp
   src/services/environment_doctor.cpp
   src/services/transfer_service.cpp

@@ -1,4 +1,5 @@
 #include "ftpd.h"
+#include "../sd_io.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -172,11 +173,11 @@ static bool resolve(const struct client *c, const char *arg, char *out, size_t n
     if (!end) end = out + len;
     for (;;) {
         char path[1024];
-        struct stat st;
         if (snprintf(path, sizeof path, "%s%.*s", srv.root, (int)(end - out), out) >= (int)sizeof path)
             return false;
-        if (lstat(path, &st) != 0) return errno == ENOENT && !*end;
-        if (!S_ISDIR(st.st_mode) && (*end || !S_ISREG(st.st_mode))) return false;
+        const int kind = sd_kind(path);
+        if (kind < 0) return errno == ENOENT && !*end;
+        if (*end && !kind) { errno = ENOTDIR; return false; }
         if (!*end) return true;
         end = strchr(end + 1, '/');
         if (!end) end = out + len;
@@ -279,6 +280,16 @@ static int open_data(struct client *c)
     return fd;
 }
 
+static void fs_failure(struct client *c, const char *op, const char *path, int error, unsigned rc)
+{
+    sd_report("ftp", op, path, error, rc);
+    if ((error == ENOENT || error == EIO || error == EILSEQ) &&
+        !strncmp(path, srv.root, strlen(srv.root)) && path[strlen(srv.root)] == '/') sd_compare(path, true);
+    const char *why = error == ENOTEMPTY ? "Folder not empty; remove its contents first" : strerror(error);
+    reply(c, "%d %s: %s (errno=%d, rc=0x%x).", error == EBUSY ? 450 : error == EIO ? 451 : 550,
+          op, why, error, rc);
+}
+
 static void list(struct client *c, const char *cmd, const char *arg)
 {
     char path[1024], fs[1024], p[2048], line[1152];
@@ -286,9 +297,9 @@ static void list(struct client *c, const char *cmd, const char *arg)
         const char *sp = strchr(arg, ' ');
         arg = sp ? sp + 1 : "";
     }
-    DIR *d = NULL;
+    struct SdDir *d = NULL;
     if (resolve(c, arg, path, sizeof path) && fs_path(path, fs, sizeof fs)) {
-        d = opendir(fs);
+        d = sd_dir_open(fs);
     }
     if (!d) {
         drop_pasv(c);
@@ -297,21 +308,21 @@ static void list(struct client *c, const char *cmd, const char *arg)
     }
     int fd = open_data(c);
     if (fd < 0) {
-        closedir(d);
+        sd_dir_close(d);
         return;
     }
     bool ok = true;
     size_t used = 0;
-    for (struct dirent *e; ok && (e = readdir(d));) {
-        struct stat st;
-        snprintf(p, sizeof p, "%s/%s", fs, e->d_name);
-        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") ||
-            !strncmp(e->d_name, ".nxrpg-transfer-", sizeof ".nxrpg-transfer-" - 1) || lstat(p, &st) ||
-            (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode)))
-            continue;
-        bool dir = S_ISDIR(st.st_mode);
-        int n = list_line(line, sizeof line, cmd, e->d_name, (int)strlen(e->d_name), dir,
-                          dir ? 0 : (long long)st.st_size, st.st_mtime);
+    struct SdEntry e;
+    int next = 0;
+    while (ok && (next = sd_dir_next(d, &e)) > 0) {
+        struct stat st = {0};
+        if (!strncmp(e.name, ".nxrpg-transfer-", 16) || !strncmp(e.name, ".nxrpg-mtp-", 11)) continue;
+        if (snprintf(p, sizeof p, "%s/%s", fs, e.name) >= (int)sizeof p) { ok = false; break; }
+        // A failing stat must not hide a directory entry from the client.
+        if (lstat(p, &st)) sd_report("ftp", "LIST stat", p, errno, 0);
+        int n = list_line(line, sizeof line, cmd, e.name, (int)strlen(e.name), e.directory,
+                          e.directory ? 0 : (long long)e.size, st.st_mtime);
         if (n < 0)
             continue;
         if (used + (size_t)n > BLOCK) {
@@ -321,8 +332,9 @@ static void list(struct client *c, const char *cmd, const char *arg)
         memcpy(c->buf + used, line, (size_t)n);
         used += (size_t)n;
     }
+    if (next < 0) { sd_report("ftp", "LIST", fs, errno, sd_result()); ok = false; }
     ok = ok && send_all(fd, c->buf, used);
-    closedir(d);
+    sd_dir_close(d);
     close(fd);
     reply(c, ok ? "226 Listed." : "426 Listing cut off.");
 }
@@ -331,7 +343,11 @@ static void retr(struct client *c, const char *path, const char *fs)
 {
     struct stat st;
     FILE *f = NULL;
-    if (stat(fs, &st) || !S_ISREG(st.st_mode) || !(f = fopen(fs, "rb"))) {
+    int input = -1;
+    if (stat(fs, &st) || !S_ISREG(st.st_mode) || (input = sd_open(fs, O_RDONLY)) < 0 || !(f = fdopen(input, "rb"))) {
+        const int saved = errno;
+        if (input >= 0) close(input);
+        sd_report("ftp", "RETR", fs, saved, input < 0 ? sd_result() : 0);
         drop_pasv(c);
         reply(c, "550 No such file.");
         return;
@@ -371,16 +387,17 @@ static void stor(struct client *c, const char *path, const char *fs)
         const char *slash = strrchr(fs, '/');
         if (snprintf(tmp, sizeof tmp, "%.*s/.nxrpg-transfer-%08x", (int)(slash - fs), fs, ++temp_seq) >= (int)sizeof tmp)
             break;
-        int file_fd = open(tmp, O_CREAT | O_EXCL | O_WRONLY, 0666);
+        int file_fd = sd_open(tmp, O_CREAT | O_EXCL | O_WRONLY);
         if (file_fd < 0 && errno == EEXIST) continue;
         if (file_fd >= 0 && !(f = fdopen(file_fd, "wb"))) {
             close(file_fd);
-            unlink(tmp);
+            sd_remove(tmp, false, false);
         }
         break;
     }
     if (!f) {
         drop_pasv(c);
+        sd_report("ftp", "STOR create", fs, errno, sd_result());
         reply(c, "553 Cannot create a temporary file.");
         return;
     }
@@ -388,7 +405,7 @@ static void stor(struct client *c, const char *path, const char *fs)
     int fd = open_data(c);
     if (fd < 0) {
         fclose(f);
-        unlink(tmp);
+        sd_remove(tmp, false, false);
         return;
     }
     LOCKED(snprintf(srv.st.file, sizeof srv.st.file, "%s", path));
@@ -415,8 +432,16 @@ static void stor(struct client *c, const char *path, const char *fs)
     ok = ok && fflush(f) == 0 && fsync(fileno(f)) == 0;
     ok = fclose(f) == 0 && ok && !atomic_load(&srv.stop);
     close(fd);
-    ok = ok && lstat(fs, &st) != 0 && errno == ENOENT && rename(tmp, fs) == 0;
-    if (!ok) unlink(tmp);
+    if (ok && lstat(fs, &st) == 0) { errno = EEXIST; ok = false; }
+    else if (ok && errno != ENOENT) ok = false;
+    if (ok && sd_rename(tmp, fs)) {
+        sd_report("ftp", "STOR rename", fs, errno, sd_result());
+        ok = false;
+    }
+    if (!ok) {
+        sd_report("ftp", "STOR", fs, errno, 0);
+        sd_remove(tmp, false, false);
+    }
     clock_gettime(CLOCK_MONOTONIC, &t1);
     int64_t ms = (int64_t)(t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
     LOCKED(srv.st.files += ok; srv.st.recv_ms += (uint64_t)(ms > 0 ? ms : 0));
@@ -447,6 +472,7 @@ static void session(int ctl, struct in_addr peer)
             bool path_cmd = false;
             for (size_t i = 0; i < sizeof path_cmds / sizeof path_cmds[0]; i++)
                 path_cmd |= !strcmp(line, path_cmds[i]);
+            errno = 0;
             bool named = in && (path_cmd || !strcmp(line, "CWD")) && resolve(&c, arg, path, sizeof path);
             if (!named) path[0] = '\0';
             if (!fs_path(path, fs, sizeof fs)) {
@@ -501,7 +527,9 @@ static void session(int ctl, struct in_addr peer)
                 reply(&c, "502 Not supported.");
             } else if (!named || !strcmp(path, "/")) {
                 drop_pasv(&c);
-                reply(&c, "550 Path unavailable within the shared directory.");
+                if (in && (!strcmp(line, "DELE") || !strcmp(line, "RMD")))
+                    fs_failure(&c, line, "<invalid shared path>", named ? EACCES : (errno ? errno : EINVAL), 0);
+                else reply(&c, "550 Path unavailable within the shared directory.");
             } else if (!strcmp(line, "RETR")) {
                 retr(&c, path, fs);
             } else if (!strcmp(line, "STOR")) {
@@ -512,15 +540,18 @@ static void session(int ctl, struct in_addr peer)
                 else
                     reply(&c, "550 No such file.");
             } else if (!strcmp(line, "MKD")) {
-                if (mkdir(fs, 0777))
-                    reply(&c, "550 %s.", strerror(errno));
+                if (sd_mkdir(fs))
+                    fs_failure(&c, line, fs, errno, sd_result());
                 else
                     reply(&c, "257 \"%s\" created.", path);
             } else if (!strcmp(line, "RMD") || !strcmp(line, "DELE")) {
-                if (line[0] == 'R' ? rmdir(fs) : unlink(fs))
-                    reply(&c, "550 %s.", strerror(errno));
-                else
-                    reply(&c, "250 Removed.");
+                // RMD never implicitly deletes descendants (RFC 959).
+                const bool folder = line[0] == 'R';
+                int kind = sd_kind(fs);
+                if (kind < 0) fs_failure(&c, line, fs, errno, sd_result());
+                else if (kind != (int)folder) fs_failure(&c, line, fs, folder ? ENOTDIR : EISDIR, 0);
+                else if (sd_remove(fs, folder, false)) fs_failure(&c, line, fs, errno, sd_result());
+                else reply(&c, "250 Removed.");
             } else if (!strcmp(line, "RNFR")) {
                 if (stat(fs, &st)) {
                     reply(&c, "550 No such file or folder.");
@@ -536,8 +567,8 @@ static void session(int ctl, struct in_addr peer)
                     reply(&c, "503 Send RNFR first.");
                 } else if (lstat(fs, &st) == 0 || errno != ENOENT) {
                     reply(&c, "550 Destination exists or cannot be accessed.");
-                } else if (rename(from, fs)) {
-                    reply(&c, "550 %s.", strerror(errno));
+                } else if (sd_rename(from, fs)) {
+                    fs_failure(&c, line, fs, errno, sd_result());
                 } else {
                     if (!strncmp(strrchr(c.from, '/') + 1, ".uploading-", 11))   /* a game moved into place */
                         LOCKED(snprintf(srv.st.done, sizeof srv.st.done, "%s", strrchr(path, '/') + 1);

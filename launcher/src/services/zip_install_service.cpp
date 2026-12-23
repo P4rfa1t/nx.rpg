@@ -1,5 +1,11 @@
 #include "launcher/services/zip_install_service.hpp"
 #include "nxrpg/encoding.hpp"
+#include "game_title.hpp"
+#include "mvz_paths.hpp"
+#include "storage_probe.hpp"
+#ifndef _WIN32
+#include "../sd_io.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -11,6 +17,7 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <map>
 #include <set>
 #include <string_view>
 #include <unordered_set>
@@ -56,9 +63,7 @@ std::string ascii_lower(std::string text) {
   return text;
 }
 
-bool valid_component(std::string_view name) {
-  if (name.empty() || name.back() == '.' || name.back() == ' ') return false;
-#ifdef _WIN32
+bool reserved_device(std::string_view name) {
   // A DOS device name is not a regular file even when it has an extension.
   auto base = name.substr(0, name.find('.'));
   while (!base.empty() && base.back() == ' ') base.remove_suffix(1);
@@ -66,8 +71,15 @@ bool valid_component(std::string_view name) {
   if (lower == "con" || lower == "prn" || lower == "aux" || lower == "nul" ||
       (lower.size() == 4 && (lower.starts_with("com") || lower.starts_with("lpt")) &&
        lower[3] >= '1' && lower[3] <= '9')) {
-    return false;
+    return true;
   }
+  return false;
+}
+
+bool valid_component(std::string_view name) {
+  if (name.empty() || name.back() == '.' || name.back() == ' ') return false;
+#ifdef _WIN32
+  if (reserved_device(name)) return false;
 #endif
   return std::none_of(name.begin(), name.end(), [](unsigned char ch) {
     return ch < 32 || std::string_view("<>:\"/\\|?*").find(ch) != std::string_view::npos;
@@ -107,11 +119,10 @@ bool unlink_file(const fs::path& path) {
 #ifdef _WIN32
   return _wunlink(path.c_str()) == 0;
 #else
-  return unlink(path.c_str()) == 0;
+  return sd_remove(path.c_str(), false, false) == 0;
 #endif
 }
 
-#ifndef __SWITCH__
 bool flush_file(std::FILE* file) {
   if (std::fflush(file) != 0) return false;
 #ifdef _WIN32
@@ -120,8 +131,6 @@ bool flush_file(std::FILE* file) {
   return fsync(fileno(file)) == 0;
 #endif
 }
-
-#endif
 
 #if !defined(_WIN32) && !defined(__SWITCH__)
 bool sync_directory(const fs::path& path) {
@@ -137,7 +146,7 @@ bool commit_installed_game(const fs::path& directory) {
 #ifdef __SWITCH__
   FsFileSystem* device = nullptr;
   char path[FS_MAX_PATH];
-  if (fsdevTranslatePath(directory.c_str(), &device, path) != 0 || !device) return false;
+  if (sd_translate(directory.c_str(), &device, path) != 0 || !device) return false;
   const auto result = fsFsCommit(device);
   if (R_FAILED(result)) {
     NXLOG_WARN("zip", "SD commit before archive cleanup failed: 0x%x", static_cast<unsigned>(result));
@@ -163,13 +172,13 @@ fs::path receipt_path(const fs::path& root, const std::string& game_id) {
 }
 
 std::optional<ZipInstallService::InstalledGame> installed_game(
-    const fs::path& root, const fs::path& name) {
+    const fs::path& root, const fs::path& name, const fs::path& installed_folder) {
   const fs::path games = root / "games";
-  const auto folder = nxrpg::paths::utf8(name.stem());
+  const auto folder = nxrpg::paths::utf8(installed_folder);
   const auto id = EngineDetector::compute_game_id(folder);
   std::error_code ec;
-  if (!fs::is_directory(fs::symlink_status(games / name.stem(), ec)) ||
-      EngineDetector::install_in_progress(games / name.stem())) return std::nullopt;
+  if (!fs::is_directory(fs::symlink_status(games / installed_folder, ec)) ||
+      EngineDetector::install_in_progress(games / installed_folder)) return std::nullopt;
   const auto record = receipt_path(root, id);
   if (!fs::is_regular_file(fs::symlink_status(record, ec)) ||
       fs::file_size(record, ec) > 16 * 1024 || ec) return std::nullopt;
@@ -204,7 +213,10 @@ std::optional<fs::path> relative_entry_path(std::string name, bool directory) {
   while (true) {
     const auto slash = remaining.find('/');
     const auto component = remaining.substr(0, slash);
-    if (!valid_component(component) || ascii_lower(std::string(component)) == EngineDetector::install_marker) return std::nullopt;
+    const auto key = ascii_lower(std::string(component));
+    if (!valid_component(component) || key == EngineDetector::install_marker || key == ".nxrpg-write" ||
+        key == ".nxrpg-title" || key == ".nxrpg-title.tmp" || key == MvzPaths::metadata || key == MvzPaths::store || key == ".nxrpg-paths.json.tmp" || key == ".nxrpg-extras")
+      return std::nullopt;
     path /= nxrpg::paths::from_utf8(component);
     if (slash == std::string_view::npos) return path;
     remaining.remove_prefix(slash + 1);
@@ -218,12 +230,52 @@ std::optional<std::uint64_t> free_space_at(const fs::path& path) {
   return space.available;
 }
 
+bool make_dir(const fs::path& path, std::error_code& ec) {
+#ifdef _WIN32
+  return fs::create_directory(path, ec);
+#else
+  ec.clear();
+  if (sd_mkdir(path.c_str())) {
+    ec = {errno, std::generic_category()};
+    return false;
+  }
+  return true;
+#endif
+}
+
+bool remove_dir(const fs::path& path, std::error_code& ec) {
+#ifdef _WIN32
+  return fs::remove(path, ec);
+#else
+  ec.clear();
+  if (sd_remove(path.c_str(), true, false)) {
+    ec = {errno, std::generic_category()};
+    return false;
+  }
+  return true;
+#endif
+}
+
+void move_entry(const fs::path& from, const fs::path& to, std::error_code& ec) {
+#ifdef _WIN32
+  fs::rename(from, to, ec);
+#else
+  ec.clear();
+  if (sd_rename(from.c_str(), to.c_str())) ec = {errno, std::generic_category()};
+#endif
+}
+
 Result path_occupancy(const fs::path& path) {
+#ifdef __SWITCH__
+  if (sd_kind(path.c_str()) >= 0) return Result::DestinationExists;
+  return errno == ENOENT ? Result::Idle : Result::IoError;
+#else
   std::error_code ec;
   const auto state = fs::symlink_status(path, ec);
   if (fs::exists(state)) return Result::DestinationExists;
   if (ec && ec != std::errc::no_such_file_or_directory) return Result::IoError;
   return Result::Idle;
+#endif
 }
 
 // Check both the filesystem's comparison and ASCII case on case-sensitive hosts.
@@ -237,24 +289,191 @@ Result destination_status(const fs::path& destination) {
   return ec ? Result::IoError : Result::Idle;
 }
 
-// Own only a directory that this install just created. Never remove an
-// existing game or follow a marker from a previous run as a deletion request.
+// Legacy failures may have lost their marker. Never adopt such a tree.
+// A separate install gets a new path-derived ID and cannot inherit old saves.
+bool safe_folder(std::string_view value) {
+  return !value.empty() && value != "__MACOSX" && value.size() <= 240 && value.front() != '.' && value.front() != ' ' &&
+         encoding::is_valid_utf8(value) && !reserved_device(value) && valid_component(value);
+}
+
+// swkbd limits text in UTF-16 units, the filesystem limits UTF-8 bytes.
+std::string limit_folder(std::string_view value, std::size_t units) {
+  std::size_t n = 0;
+  while (n < value.size()) {
+    const auto lead = static_cast<unsigned char>(value[n]);
+    const std::size_t width = lead < 128 ? 1 : lead < 224 ? 2 : lead < 240 ? 3 : 4;
+    const unsigned cost = width == 4 ? 2 : 1;
+    if (units < cost || n + width > 240) break;
+    units -= cost;
+    n += width;
+  }
+  return std::string(value.substr(0, n));
+}
+
+std::string clean_title(std::string title) {
+  if (!encoding::is_valid_utf8(title)) return {};
+  for (char& c : title) {
+    if (static_cast<unsigned char>(c) < 32 || std::string_view("<>:\"/\\|?*").find(c) != title.npos) c = ' ';
+  }
+  title.erase(0, title.find_first_not_of(" ."));
+  title = limit_folder(title, 63);
+  title.erase(title.find_last_not_of(" .") + 1);
+  if (title.empty()) return {};
+  if (reserved_device(title) || title == "__MACOSX") title = "_" + limit_folder(title, 62);
+  return title;
+}
+
+fs::path separate_folder(const fs::path& name, unsigned number = 2) {
+  auto stem = paths::utf8(name.stem());
+  // Keep the suggestion within the keyboard's 63 UTF-16 unit limit.
+  while (stem.size() > 56 || !encoding::is_valid_utf8(stem)) {
+    if (stem.empty()) break;
+    stem.pop_back();
+  }
+  return paths::from_utf8(stem + " (" + std::to_string(number) + ")");
+}
+
+// Only issue a retry token for the original archive and its exact destination.
+// Old empty markers and directories without a token never authorize removal.
+std::string install_token(const fs::path& name, const fs::path& folder, const FileStamp& stamp) {
+  return "nx.rpg-install-v1\n" + paths::utf8(name) + "\n" + paths::utf8(folder) + "\n" +
+         std::to_string(stamp.size) + "\n" + stamp.mtime + "\n";
+}
+
+std::string verified_token(const fs::path& source, const fs::path& destination) {
+  const auto stamp = archive_stamp(source);
+  std::error_code ec;
+  const auto marker = destination / EngineDetector::install_marker;
+  if (!stamp || !fs::is_directory(fs::symlink_status(destination, ec)) ||
+      !fs::is_regular_file(fs::symlink_status(marker, ec))) return {};
+  auto expected = install_token(source.filename(), destination.filename(), *stamp);
+  const auto length = fs::file_size(marker, ec);
+  if (ec) return {};
+  if (length != expected.size()) expected += "mapped-v1\n";
+  if (length != expected.size()) return {};
+  std::ifstream in(marker, std::ios::binary);
+  std::string actual(expected.size(), '\0');
+  if (!in.read(actual.data(), actual.size()) || actual != expected) return {};
+  const auto id = EngineDetector::compute_game_id(paths::utf8(destination.filename()));
+  const auto root = source.parent_path().parent_path();
+  if (path_occupancy(root / "saves" / id) != Result::Idle ||
+      path_occupancy(receipt_path(root, id)) != Result::Idle) return {};
+  return expected;
+}
+
+using ExpectedTree = std::map<fs::path, std::optional<std::uint64_t>>;
+
+// Enumerate before removing anything. Never follow links, including the root.
+// Keep the marker until all children are gone, even on a partial cleanup.
+bool clean_install(const fs::path& root, const std::string& token, std::string& error,
+                   const ExpectedTree* expected = nullptr) {
+  std::error_code ec;
+  const auto marker = root / EngineDetector::install_marker;
+  const auto fail = [&](const fs::path& path, int code) {
+    error = "errno=" + std::to_string(code);
+#ifdef __SWITCH__
+    const auto rc = code == EINVAL ? 0u : sd_result();
+    if (rc) {
+      char native[24];
+      std::snprintf(native, sizeof native, " rc=0x%x", rc);
+      error += native;
+    }
+    sd_report("zip", "cleanup", path.c_str(), code, rc);
+    sd_compare(path.c_str(), true);
+#endif
+    error += "  " + paths::utf8(path.lexically_relative(root.parent_path()));
+    return false;
+  };
+#ifdef __SWITCH__
+  const int root_kind = sd_kind(root.c_str());
+  if (root_kind != 1) return fail(root, root_kind < 0 ? errno : ENOTDIR);
+#else
+  if (!fs::is_directory(fs::symlink_status(root, ec))) return fail(root, ec ? ec.value() : ENOTDIR);
+#endif
+  std::vector<fs::path> dirs{root}, files;
+  bool marked = false;
+  auto accept = [&](const fs::path& path, bool directory, std::uint64_t size) {
+    if (path == marker) {
+      if (directory) return fail(path, EINVAL);
+      marked = true;
+      return true;
+    }
+    if (expected) {
+      const auto found = expected->find(path.lexically_relative(root));
+      if (found == expected->end() || directory == found->second.has_value() ||
+          (!directory && size > *found->second)) return fail(path, EINVAL);
+    }
+    (directory ? dirs : files).push_back(path);
+    return true;
+  };
+  for (std::size_t i = 0; i < dirs.size(); ++i) {
+    const auto parent = dirs[i]; // adding children may reallocate dirs
+#ifdef __SWITCH__
+    std::unique_ptr<SdDir, decltype(&sd_dir_close)> dir(sd_dir_open(parent.c_str()), sd_dir_close);
+    if (!dir) return fail(parent, errno);
+    SdEntry entry{};
+    int next;
+    while ((next = sd_dir_next(dir.get(), &entry)) > 0) {
+      if (!encoding::is_valid_utf8(entry.name)) return fail(parent, EILSEQ);
+      const auto path = parent / entry.name;
+      // Do not act on a name that the filesystem cannot resolve back to the same type.
+      if (!encoding::is_pure_ascii(entry.name)) {
+        const int type = sd_kind(path.c_str());
+        if (type != int(entry.directory)) return fail(path, type < 0 ? errno : EIO);
+      }
+      if (!accept(path, entry.directory, entry.size)) return false;
+    }
+    if (next < 0) return fail(parent, errno);
+#else
+    for (fs::directory_iterator it(parent, ec), end; !ec && it != end; it.increment(ec)) {
+      const auto type = it->symlink_status(ec);
+      if (ec) return fail(it->path(), ec.value());
+      if (!fs::is_directory(type) && !fs::is_regular_file(type)) return fail(it->path(), EINVAL);
+      const auto size = expected && fs::is_regular_file(type) ? it->file_size(ec) : 0;
+      if (ec) return fail(it->path(), ec.value());
+      if (!accept(it->path(), fs::is_directory(type), size)) return false;
+    }
+    if (ec) return fail(parent, ec.value());
+#endif
+  }
+  if (expected && !marked) return fail(marker, ENOENT);
+  for (const auto& path : files) if (!unlink_file(path)) return fail(path, errno);
+  for (auto it = dirs.rbegin(); it != dirs.rend() - 1; ++it)
+    if (!remove_dir(*it, ec)) return fail(*it, ec ? ec.value() : ENOENT);
+  if (marked && !unlink_file(marker)) return fail(marker, errno);
+  if (remove_dir(root, ec)) return true;
+  const int code = ec.value();
+  // An empty directory cannot be removed with the marker inside it.
+  // Restore the marker exclusively if the final rmdir failed.
+  if (marked && fs::is_directory(fs::symlink_status(root, ec))) {
+#ifdef _WIN32
+    auto* flag = _wfopen(marker.c_str(), L"wbx");
+#else
+    auto* flag = std::fopen(marker.c_str(), "wbx");
+#endif
+    if (flag) {
+      const bool wrote = std::fwrite(token.data(), 1, token.size(), flag) == token.size();
+      const bool synced = wrote && flush_file(flag);
+      if (std::fclose(flag) || !synced) return fail(marker, EIO);
+    } else return fail(marker, errno);
+  }
+  return fail(root, code);
+}
+
 struct InstallDirectory {
   const fs::path& path;
+  const std::string& token;
+  std::string& error;
   bool published = false;
   ~InstallDirectory() {
     if (published) return;
-#ifdef __SWITCH__
-    FsFileSystem* fs = nullptr;
-    char translated[FS_MAX_PATH];
-    if (fsdevTranslatePath(path.c_str(), &fs, translated) == 0 && fs &&
-        R_SUCCEEDED(fsFsDeleteDirectoryRecursively(fs, translated))) return;
-    NXLOG_ERROR("zip", "Cannot remove incomplete install %s", path.c_str());
-#else
-    std::error_code ec;
-    fs::remove_all(path, ec);
-    if (ec) NXLOG_ERROR("zip", "Cannot remove incomplete install: %s", ec.message().c_str());
-#endif
+    try {
+      if (clean_install(path, token, error)) return;
+      NXLOG_ERROR("zip", "Incomplete cleanup: %s", error.c_str());
+    } catch (...) {
+      NXLOG_ERROR("zip", "Cleanup interrupted");
+      error = "cleanup";
+    }
   }
 };
 
@@ -306,6 +525,7 @@ Result read_entry(unzFile archive, ArchiveEntry& entry) {
   }
   // Info-ZIP Unicode Path (0x7075). Even a legacy name that parses as
   // UTF-8 may decode to the wrong characters. Check the original bytes first.
+  bool unicode_field = false;
   if (!(info.flag & 0x800U) && info.size_file_extra) {
     std::vector<unsigned char> extra(info.size_file_extra);
     if (unzGetCurrentFileInfo64(archive, &info, nullptr, 0, extra.data(), extra.size(), nullptr, 0) != UNZ_OK)
@@ -319,13 +539,20 @@ Result read_entry(unzFile archive, ArchiveEntry& entry) {
       const auto* field = extra.data() + pos;
       pos += length;
       if (tag != 0x7075 || length <= 5 || field[0] != 1) continue;
+      unicode_field = true;
       const auto expected = word(field + 1) | (word(field + 3) << 16);
       if (crc32(0, reinterpret_cast<const Bytef*>(name.data()), static_cast<uInt>(name.size())) != expected) continue;
       name.assign(reinterpret_cast<const char*>(field + 5), length - 5);
       break;
     }
   }
-  if (!encoding::is_valid_utf8(name)) return Result::InvalidZip;
+  if (!encoding::is_valid_utf8(name)) {
+    // Never reinterpret a declared UTF-8 name or a corrupt Unicode override.
+    if ((info.flag & 0x800U) || unicode_field) return Result::InvalidZip;
+    name = encoding::decode_to_utf8(name, TextEncoding::Gbk);
+    if (name.find("\xef\xbf\xbd") != std::string::npos || !encoding::is_valid_utf8(name))
+      return Result::InvalidZip;
+  }
   const auto unix_type = (info.external_fa >> 16) & 0170000;
   if (unix_type && unix_type != 0100000 && unix_type != 0040000) return Result::UnsafeEntry;
   const bool directory = unix_type == 0040000 || (info.external_fa & 0x10) ||
@@ -403,9 +630,12 @@ Result visit_entries(const fs::path& source, bool extracting, const std::atomic<
       if (cancelled.load()) return Result::Cancelled;
       ArchiveEntry entry;
       if (auto rc = read_entry(zip.handle, entry); rc != Result::Idle) return rc;
-      const bool opened = extracting && !entry.directory;
-      if (opened && unzOpenCurrentFile(zip.handle) != UNZ_OK) return Result::InvalidZip;
-      const auto rc = visit(entry, [&](void* data, unsigned size) { return unzReadCurrentFile(zip.handle, data, size); });
+      bool opened = false;
+      const auto rc = visit(entry, [&](void* data, unsigned size) {
+        if (!opened && unzOpenCurrentFile(zip.handle) != UNZ_OK) return -1;
+        opened = true;
+        return unzReadCurrentFile(zip.handle, data, size);
+      });
       const int crc = opened ? unzCloseCurrentFile(zip.handle) : UNZ_OK;
       if (rc != Result::Idle) return rc;
       if (crc != UNZ_OK || (i + 1 < summary.number_entry && unzGoToNextFile(zip.handle) != UNZ_OK)) {
@@ -488,6 +718,84 @@ Result visit_entries(const fs::path& source, bool extracting, const std::atomic<
   return Result::Cancelled;
 }
 
+// Look for the same engine entry points that EngineDetector validates on disk.
+fs::path web_root(fs::path root) {
+  if (ascii_lower(paths::utf8(root.filename())) == "www") return root.parent_path();
+  return root;
+}
+
+std::optional<fs::path> engine_root(const fs::path& path) {
+  const auto file = ascii_lower(paths::utf8(path.filename()));
+  const auto parent = path.parent_path();
+  const auto dir = ascii_lower(paths::utf8(parent.filename()));
+  if (dir == "js" && (file == "rpg_core.js" || file == "rmmz_core.js"))
+    return web_root(parent.parent_path());
+  if (file == "rpg_rt.ldb" || file.ends_with(".rgssad") || file.ends_with(".rgss2a") || file.ends_with(".rgss3a"))
+    return parent;
+  if (dir == "data" && (file.starts_with("scripts.") || file.starts_with("system.")) &&
+      (file.ends_with(".rxdata") || file.ends_with(".rvdata") || file.ends_with(".rvdata2")))
+    return parent.parent_path();
+  return std::nullopt;
+}
+
+struct TitleProbe {
+  std::string title;
+  unsigned priority = 0;
+};
+
+enum class TitleFamily { Web, Rgss, Lcf };
+
+std::string probe_title(const fs::path& source, const std::atomic<bool>& cancel) {
+  // Match by both game root and engine family. An unrelated Game.ini beside
+  // an MV export must not outrank its System.json, regardless of entry order.
+  std::map<std::pair<fs::path, TitleFamily>, TitleProbe> candidates;
+  std::map<fs::path, TitleFamily> roots;
+  std::size_t budget = 4 * 1024 * 1024;
+  visit_entries(source, false, cancel, [&](const ArchiveEntry& entry, auto read) {
+    if (entry.directory) return Result::Idle;
+    if (auto path = engine_root(entry.path)) {
+      const auto ext = ascii_lower(paths::utf8(entry.path.extension()));
+      const auto family = ext == ".js" ? TitleFamily::Web : ext == ".ldb" ? TitleFamily::Lcf : TitleFamily::Rgss;
+      const auto [it, inserted] = roots.emplace(*path, family);
+      if (!inserted) it->second = std::min(it->second, family);
+    }
+    if (!entry.size || entry.size > budget || entry.size > 2 * 1024 * 1024 || !budget) return Result::Idle;
+    const auto file = ascii_lower(paths::utf8(entry.path.filename()));
+    auto root = entry.path.parent_path();
+    unsigned rank = 0;
+    TitleFamily family = TitleFamily::Web;
+    if (file == "system.json" && ascii_lower(paths::utf8(root.filename())) == "data") {
+      root = web_root(root.parent_path());
+      rank = 6;
+    } else if (file == "package.json" || file == "index.html") {
+      const auto base = web_root(root);
+      rank = file == "package.json" ? (root == base ? 4 : 3) : (root == base ? 1 : 2);
+      root = base;
+    } else if (file.ends_with(".ini") && entry.size <= 65536) {
+      family = file == "rpg_rt.ini" ? TitleFamily::Lcf : TitleFamily::Rgss;
+      rank = file == "game.ini" || file == "rpg_rt.ini" ? 6 : 5;
+    } else return Result::Idle;
+    auto& best = candidates[{root, family}];
+    if (best.priority >= rank) return Result::Idle;
+    budget -= entry.size;
+    std::string data(entry.size, '\0');
+    for (std::size_t pos = 0; pos < data.size();) {
+      if (cancel.load()) return Result::Cancelled;
+      const int n = read(reinterpret_cast<unsigned char*>(data.data() + pos),
+                         static_cast<unsigned>(data.size() - pos));
+      if (n <= 0) return Result::InvalidZip;
+      pos += n;
+    }
+    if (rank == 5 && ascii_lower(data).find("[game]") == std::string::npos) return Result::Idle;
+    auto title = rank < 5 ? game_title::alternate(file, data) : game_title::standard(file, data);
+    if (!title.empty()) best = {std::move(title), rank};
+    return Result::Idle;
+  });
+  if (roots.empty() || (roots.size() > 1 && !roots.contains(fs::path{}))) return {};
+  const auto& [root, family] = *roots.begin();
+  return std::move(candidates[{root, family}].title);
+}
+
 Result io_error(const std::error_code& ec) {
   return ec == std::errc::no_space_on_device ? Result::NoSpace : Result::IoError;
 }
@@ -505,12 +813,12 @@ Result preserve_wrapper_files(const fs::path& destination, const fs::path& game_
   // a fresh subdirectory, even if a sibling shares a name with a game file.
   auto extras = game_root / ".nxrpg-archive";
   unsigned suffix = 2;
-  while (!fs::create_directory(extras, ec)) {
+  while (!make_dir(extras, ec)) {
     if (ec && ec != std::errc::file_exists) return io_error(ec);
     extras = game_root / (".nxrpg-archive-" + std::to_string(suffix++));
   }
   for (const auto& sibling : siblings) {
-    fs::rename(sibling, extras / sibling.filename(), ec);
+    move_entry(sibling, extras / sibling.filename(), ec);
     if (ec) return io_error(ec);
   }
   return Result::Idle;
@@ -535,18 +843,18 @@ Result flatten_wrapper(const fs::path& destination, const fs::path& wrapper) {
     while (std::ranges::any_of(children, [&](const auto& child) {
       return ascii_lower(nxrpg::paths::utf8(child)) == ascii_lower(nxrpg::paths::utf8(from.filename()));
     })) from += "_";
-    fs::rename(wrapper, from, ec);
+    move_entry(wrapper, from, ec);
     if (ec) return io_error(ec);
     break;
   }
   for (const auto& name : children) {
-    fs::rename(from / name, destination / name, ec);
+    move_entry(from / name, destination / name, ec);
     if (ec) {
       NXLOG_ERROR("zip", "rename error=%d path=%s", ec.value(), nxrpg::paths::utf8(name).c_str());
       return io_error(ec);
     }
   }
-  if (!fs::remove(from, ec)) return Result::IoError;
+  if (!remove_dir(from, ec)) return Result::IoError;
   return Result::Idle;
 }
 
@@ -554,25 +862,43 @@ Result flatten_wrapper(const fs::path& destination, const fs::path& wrapper) {
 // durable flush into the final write rather than issuing a separate IPC.
 class InstallFile {
  public:
-  Result open(const fs::path& path, std::uint64_t size) {
+  Result open(const fs::path& target, std::uint64_t size) {
+    // Layout has already been selected. The marker hides incomplete files.
+    destination_ = target;
+    detail.clear();
+    verify_ = !encoding::is_pure_ascii(paths::utf8(target.filename()));
+    expected_ = size;
+    if (verify_) {
+      const auto state = path_occupancy(target);
+      if (state != Result::Idle) return state == Result::DestinationExists ? Result::UnsafeEntry : state;
+    }
+    const auto& path = target;
 #ifdef __SWITCH__
     FsFileSystem* device = nullptr;
-    char translated[FS_MAX_PATH];
-    if (fsdevTranslatePath(path.c_str(), &device, translated) != 0 || !device) {
-      NXLOG_ERROR("zip", "translate errno=%d path=%s", errno, path.c_str());
-      return Result::IoError;
+    char translated[FS_MAX_PATH]{};
+    // FS_MAX_PATH excludes the device name but includes the trailing NUL.
+    if (sd_translate(path.c_str(), &device, translated) != 0 || !device) {
+      return failed("translate", path, 0);
     }
     if (size > static_cast<std::uint64_t>(INT64_MAX)) return Result::NoSpace;
     const auto create = fsFsCreateFile(device, translated, static_cast<s64>(size), 0);
     if (R_FAILED(create)) {
-      NXLOG_ERROR("zip", "create rc=0x%x path=%s", (unsigned)create, translated);
+      failed("create", path, create);
       if (path_occupancy(path) == Result::DestinationExists) return Result::UnsafeEntry;
       auto free = free_space_at(path.parent_path());
       return free && *free < size ? Result::NoSpace : Result::IoError;
     }
-    const auto opened = fsFsOpenFile(device, translated, FsOpenMode_Write, &file_);
+    auto opened = fsFsOpenFile(device, translated, FsOpenMode_Write, &file_);
+    if (opened == 0x202) {
+      FsDirEntryType type{};
+      const auto probe = fsFsGetEntryType(device, translated, &type);
+      const auto commit = fsFsCommit(device);
+      NXLOG_WARN("zip", "open rc=0x202 probe=0x%x commit=0x%x retry path=%s",
+                 unsigned(probe), unsigned(commit), translated);
+      if (R_SUCCEEDED(commit)) opened = fsFsOpenFile(device, translated, FsOpenMode_Write, &file_);
+    }
     opened_ = R_SUCCEEDED(opened);
-    if (!opened_) NXLOG_ERROR("zip", "open rc=0x%x path=%s", (unsigned)opened, translated);
+    if (!opened_) return failed("open", path, opened);
     return opened_ ? Result::Idle : Result::IoError;
 #else
     (void)size;
@@ -581,7 +907,10 @@ class InstallFile {
 #else
     file_ = std::fopen(path.c_str(), "wbx");
 #endif
-    if (!file_) return errno == EEXIST ? Result::UnsafeEntry : io_error({errno, std::generic_category()});
+    if (!file_) {
+      const int saved = errno;
+      return saved == EEXIST ? Result::UnsafeEntry : io_error({saved, std::generic_category()});
+    }
     return Result::Idle;
 #endif
   }
@@ -591,7 +920,7 @@ class InstallFile {
                                 final ? FsWriteOption_Flush : FsWriteOption_None);
     if (R_FAILED(rc)) {
       NXLOG_ERROR("zip", "write rc=0x%x offset=%llu flush=%d", (unsigned)rc, (unsigned long long)offset, final);
-      return Result::IoError;
+      return failed("write", destination_, rc);
     }
 #else
     (void)offset;
@@ -605,8 +934,7 @@ class InstallFile {
     if (empty) {
       const auto rc = fsFileFlush(&file_);
       if (R_FAILED(rc)) {
-        NXLOG_ERROR("zip", "flush rc=0x%x", (unsigned)rc);
-        return Result::IoError;
+        return failed("flush", destination_, rc);
       }
     }
     fsFileClose(&file_);
@@ -617,8 +945,47 @@ class InstallFile {
       return io_error({errno, std::generic_category()});
     }
 #endif
+    if (!verify_) return Result::Idle;
+#ifdef __SWITCH__
+    FsFileSystem* fs = nullptr;
+    char to[FS_MAX_PATH]{};
+    if (sd_translate(destination_.c_str(), &fs, to)) return failed("translate", destination_, 0);
+    FsFile check{};
+    auto rc = fsFsOpenFile(fs, to, FsOpenMode_Read, &check);
+    if (rc == 0x202 && R_SUCCEEDED(fsFsCommit(fs))) rc = fsFsOpenFile(fs, to, FsOpenMode_Read, &check);
+    if (R_FAILED(rc)) {
+      FsDirEntryType kind{};
+      const auto probe = fsFsGetEntryType(fs, to, &kind);
+      NXLOG_ERROR("zip", "reopen rc=0x%x probe=0x%x path=%s", unsigned(rc), unsigned(probe), to);
+      return failed("reopen", destination_, rc);
+    }
+    s64 length = -1;
+    rc = fsFileGetSize(&check, &length);
+    fsFileClose(&check);
+    if (R_FAILED(rc) || length < 0 || std::uint64_t(length) != expected_) {
+      errno = EIO;
+      return failed("size", destination_, rc);
+    }
+#else
+    std::ifstream check(destination_, std::ios::binary | std::ios::ate);
+    if (!check || check.tellg() != std::streamoff(expected_)) return Result::IoError;
+#endif
     return Result::Idle;
   }
+  std::string detail;
+#ifdef __SWITCH__
+  Result failed(const char* op, const fs::path& path, unsigned rc) {
+    if (rc) sd_check(rc);
+    const int error = errno;
+    char code[64];
+    std::snprintf(code, sizeof code, "%s errno=%d rc=0x%x", op, error, rc);
+    detail = code;
+    sd_report("zip", op, path.c_str(), error, rc);
+    sd_compare(path.c_str(), true);
+    if (error == ENOENT) sd_compare(path.parent_path().c_str(), true);
+    return Result::IoError;
+  }
+#endif
   ~InstallFile() {
 #ifdef __SWITCH__
     if (opened_) fsFileClose(&file_);
@@ -627,6 +994,9 @@ class InstallFile {
 #endif
   }
  private:
+  bool verify_ = false;
+  std::uint64_t expected_ = 0;
+  fs::path destination_;
 #ifdef __SWITCH__
   FsFile file_{};
   bool opened_ = false;
@@ -661,6 +1031,8 @@ class InstallWriter {
     ++used_;
     changed_.notify_one();
   }
+  fs::path failed_path;
+  std::string detail;
   Result finish(bool drain) {
     {
       std::lock_guard lock(mutex_);
@@ -694,7 +1066,12 @@ class InstallWriter {
       } catch (const std::exception&) {
         rc = Result::IoError;
       }
-      if (rc != Result::Idle) NXLOG_ERROR("zip", "writer path=%s", nxrpg::paths::utf8(current).c_str());
+      if (rc != Result::Idle) {
+        const int saved = errno;
+        failed_path = current;
+        detail = file.detail.empty() ? "writer errno=" + std::to_string(saved) : file.detail;
+        NXLOG_ERROR("zip", "%s path=%s", detail.c_str(), paths::utf8(current).c_str());
+      }
       lock.lock();
       error_ = rc;
       head_ = (head_ + 1) % slots_.size();
@@ -714,6 +1091,36 @@ class InstallWriter {
 
 }  // namespace
 
+ZipInstallService::StorageReport ZipInstallService::check_storage() const {
+  StorageReport report;
+  if (status().result == Result::Installing) { report.setup = "busy"; return report; }
+  const bool skip_unicode = prior_name_failure(sd_root_);
+  const auto root = sd_root_ / (".nxrpg-check-" + std::to_string(Clock::now().time_since_epoch().count()));
+  std::error_code ec;
+  if (!make_dir(root, ec)) {
+    report.setup = "mkdir errno=" + std::to_string(ec.value());
+#ifdef __SWITCH__
+    sd_report("sd-check", "setup", root.c_str(), ec.value(), sd_result());
+#endif
+    NXLOG_ERROR("sd-check", "setup %s", report.setup.c_str());
+    return report;
+  }
+  {
+    const std::string token;
+    InstallDirectory owned{root, token, report.cleanup};
+    report = probe_storage(root, skip_unicode);
+    if (!skip_unicode && !report.unicode_ok()) {
+      if (!paths::write_file_atomic(sd_root_ / "cache/unicode-probe.failed", "v1\n"))
+        NXLOG_WARN("sd-check", "Could not remember Unicode failure");
+    }
+  }
+  NXLOG_INFO("sd-check", "basic=%d unicode=%s mappedMV=%u invalidMaps=%u", report.basic_ok(),
+             skip_unicode ? "skipped-prior-failure" : report.unicode_ok() ? "ok" : "failed", report.mapped_games, report.invalid_maps);
+  NXLOG_INFO("sd-check", "summary cases=%zu passed=%d cleanup=%s", report.rows.size(), report.passed(),
+             report.cleanup.empty() ? "OK" : report.cleanup.c_str());
+  return report;
+}
+
 ZipInstallService::ZipInstallService(fs::path sd_root) : sd_root_(std::move(sd_root)) {}
 
 ZipInstallService::~ZipInstallService() {
@@ -724,26 +1131,60 @@ ZipInstallService::~ZipInstallService() {
 std::vector<ZipInstallService::Archive> ZipInstallService::archives() const {
   const auto games = sd_root_ / "games";
   std::vector<Archive> found;
+  std::vector<fs::path> folders;
   std::unordered_set<std::string> names;
   std::error_code ec;
   for (fs::directory_iterator it(games, ec), end; !ec && it != end; it.increment(ec)) {
     std::error_code entry_ec;
     const auto name = it->path().filename();
     names.insert(ascii_lower(nxrpg::paths::utf8(name)));
+    if (fs::is_directory(it->symlink_status(entry_ec))) folders.push_back(name);
     if (valid_archive_name(name) && fs::is_regular_file(it->symlink_status(entry_ec))) {
       found.push_back({nxrpg::paths::utf8(name), std::nullopt});
+    }
+  }
+  // A title-derived or edited directory need not share the archive stem.
+  // Only inspect directories with a receipt or an incomplete marker.
+  std::vector<fs::path> receipts, interrupted;
+  if (!found.empty()) {
+    for (const auto& folder : folders) {
+      if (EngineDetector::install_in_progress(games / folder)) interrupted.push_back(folder);
+      else if (path_occupancy(receipt_path(sd_root_, EngineDetector::compute_game_id(paths::utf8(folder)))) ==
+               Result::DestinationExists) receipts.push_back(folder);
     }
   }
   for (auto& archive : found) {
     const fs::path name = nxrpg::paths::from_utf8(archive.name);
     const auto folder = name.stem();
     archive.folder_hint = folder_hint(games / name);
+    for (const auto& candidate : receipts) {
+      archive.installed = installed_game(sd_root_, name, candidate);
+      if (archive.installed) break;
+    }
+    if (archive.installed) continue;
+    for (const auto& candidate : interrupted) {
+      archive.retry_token = verified_token(games / name, games / candidate);
+      if (archive.retry_token.empty()) continue;
+      archive.incomplete = archive.name_conflict = true;
+      if (candidate != folder) archive.separate_folder = paths::utf8(candidate);
+      break;
+    }
+    if (!archive.retry_token.empty()) continue;
     if (path_occupancy(games / folder) == Result::DestinationExists) {
       std::error_code marker_ec;
       archive.incomplete = fs::is_directory(fs::symlink_status(games / folder, marker_ec)) &&
                            fs::is_regular_file(fs::symlink_status(games / folder / EngineDetector::install_marker, marker_ec));
-      if (!archive.incomplete) archive.installed = installed_game(sd_root_, name);
-      archive.name_conflict = !archive.installed;
+      archive.name_conflict = true;
+      if (archive.name_conflict && !archive.incomplete &&
+          fs::is_directory(fs::symlink_status(games / folder, marker_ec))) {
+        archive.existing_game = EngineDetector::inspect_directory(games / folder, {}).has_value();
+        const auto alternative = separate_folder(name);
+        const auto id = EngineDetector::compute_game_id(paths::utf8(alternative));
+        if (!archive.existing_game && path_occupancy(sd_root_ / "saves" / id) == Result::Idle) {
+          if (destination_status(games / alternative) == Result::Idle)
+            archive.separate_folder = paths::utf8(alternative);
+        }
+      }
       continue;
     }
     // Match the install checks without rescanning games/ for every archive.
@@ -771,8 +1212,12 @@ bool ZipInstallService::remove_installed_archive(const std::string& archive) {
   // Recheck the receipt after confirmation: a replaced archive or missing game
   // directory is not eligible. Never remove the installed game or its saves.
   const auto games = sd_root_ / "games";
-  const auto installed = installed_game(sd_root_, name);
-  if (!installed || !commit_installed_game(games / name.stem()) || !installed_game(sd_root_, name)) return false;
+  const auto listed = archives();
+  const auto it = std::ranges::find(listed, archive, &Archive::name);
+  if (it == listed.end() || !it->installed) return false;
+  const auto& installed = it->installed;
+  const auto folder = paths::from_utf8(installed->folder);
+  if (!commit_installed_game(games / folder) || installed_game(sd_root_, name, folder) != installed) return false;
   if (!unlink_file(games / name)) return false;
   unlink_file(receipt_path(sd_root_, installed->id));
   if (status_.result == Result::Installed && status_.archive == archive) status_.source_removed = true;
@@ -792,7 +1237,54 @@ ZipInstallService::Status ZipInstallService::status() const {
   return status_;
 }
 
-bool ZipInstallService::start(const std::string& archive) {
+bool ZipInstallService::available_folder(const std::string& folder) const {
+  if (!safe_folder(folder)) return false;
+  const auto id = EngineDetector::compute_game_id(folder);
+  return destination_status(sd_root_ / "games" / paths::from_utf8(folder)) == Result::Idle &&
+         path_occupancy(sd_root_ / "saves" / id) == Result::Idle &&
+         path_occupancy(sd_root_ / "config" / "games" / (id + ".json")) == Result::Idle &&
+         path_occupancy(sd_root_ / "config" / "games" / (id + ".keys.json")) == Result::Idle;
+}
+
+std::string ZipInstallService::unique_folder(const std::string& folder) const {
+  if (!safe_folder(folder) || limit_folder(folder, 63) != folder) return {};
+  if (available_folder(folder)) return folder;
+  // Enumerate once even for a long sequence of copies on a slow SD card.
+  std::unordered_set<std::string> names;
+  std::error_code ec;
+  for (fs::directory_iterator it(sd_root_ / "games", ec), end; !ec && it != end; it.increment(ec))
+    names.insert(ascii_lower(paths::utf8(it->path().filename())));
+  if (ec) return {};
+  for (unsigned i = 2; i < 100000; ++i) {
+    const auto suffix = " (" + std::to_string(i) + ")";
+    const auto candidate = limit_folder(folder, 63 - suffix.size()) + suffix;
+    if (!names.contains(ascii_lower(candidate)) && available_folder(candidate)) return candidate;
+  }
+  return {};
+}
+
+bool ZipInstallService::unchanged(const std::string& archive, const std::string& stamp) const {
+  const auto name = paths::from_utf8(archive);
+  if (!valid_archive_name(name)) return false;
+  const auto current = archive_stamp(sd_root_ / "games" / name);
+  return current && stamp == std::to_string(current->size) + ":" + current->mtime;
+}
+
+ZipInstallService::Proposal ZipInstallService::propose(const std::string& archive, const std::atomic<bool>& cancel) const {
+  const auto name = paths::from_utf8(archive);
+  if (!valid_archive_name(name)) return {};
+  const auto source = sd_root_ / "games" / name;
+  const auto stamp = archive_stamp(source);
+  if (!stamp) return {};
+  auto title = clean_title(probe_title(source, cancel));
+  if (cancel.load() || stamp != archive_stamp(source)) return {};
+  if (title.empty()) title = clean_title(paths::utf8(name.stem()));
+  if (title.empty()) title = "Game";
+  const auto folder = unique_folder(title);
+  return {folder, folder != title, std::to_string(stamp->size) + ":" + stamp->mtime};
+}
+
+bool ZipInstallService::start(const std::string& archive, Mode mode, std::string confirmation, std::string folder) {
   {
     std::scoped_lock lock(mutex_);
     if (status_.result == Result::Installing) return false;
@@ -805,10 +1297,11 @@ bool ZipInstallService::start(const std::string& archive) {
   }
   if (worker_.joinable()) worker_.join();
   try {
-    worker_ = std::thread([this, archive] {
+    worker_ = std::thread([this, archive, mode, confirmation = std::move(confirmation), folder = std::move(folder)] {
       Result result = Result::IoError;
+      std::string cleanup_error;
       try {
-        result = install(archive);
+        result = install(archive, mode, confirmation, folder, cleanup_error);
       } catch (const std::exception& error) {
         NXLOG_ERROR("zip", "Install failed: %s", error.what());
       }
@@ -816,6 +1309,13 @@ bool ZipInstallService::start(const std::string& archive) {
       if (result != Result::Installed && result != Result::Cancelled) {
         NXLOG_ERROR("zip", "result=%d stage=%s archive=%s file=%s", (int)result,
                     status_.stage.c_str(), archive.c_str(), status_.file.c_str());
+      }
+      if (!cleanup_error.empty()) {
+        if (status_.primary_error.empty()) status_.primary_error = "result=" + std::to_string(int(result));
+        NXLOG_ERROR("zip", "archive=%s primary=%s cleanup=%s", archive.c_str(),
+                    status_.primary_error.c_str(), cleanup_error.c_str());
+        status_.cleanup_error = std::move(cleanup_error);
+        result = Result::IoError;
       }
       status_.result = result;
       if (result == Result::Installed) ++status_.library_revision;
@@ -831,12 +1331,27 @@ bool ZipInstallService::start(const std::string& archive) {
 
 void ZipInstallService::cancel() { cancelled_.store(true); }
 
-ZipInstallService::Result ZipInstallService::install(const std::string& archive) {
+ZipInstallService::Result ZipInstallService::install(const std::string& archive, Mode mode, const std::string& confirmation,
+                                                      const std::string& folder, std::string& cleanup_error) {
   const fs::path name = nxrpg::paths::from_utf8(archive);
   if (!valid_archive_name(name)) return Result::UnsafeEntry;
   const auto games = sd_root_ / "games";
   const auto source = games / name;
-  const auto destination = games / name.stem();
+  const bool separate = mode == Mode::Separate || mode == Mode::RetrySeparate;
+  const bool retry = mode == Mode::Retry || mode == Mode::RetrySeparate;
+  if (!folder.empty() && !safe_folder(folder)) return Result::UnsafeEntry;
+  std::string chosen = folder;
+  if (mode == Mode::Automatic) {
+    if (folder.empty()) {
+      chosen = propose(archive, cancelled_).folder;
+    } else {
+      chosen = unique_folder(folder);
+    }
+    if (cancelled_.load()) return Result::Cancelled;
+    if (chosen.empty()) return Result::DestinationExists;
+  }
+  const auto target = !chosen.empty() ? paths::from_utf8(chosen) : separate ? separate_folder(name) : name.stem();
+  auto destination = games / target;
   auto stage = [this](const char* value) {
     std::scoped_lock lock(mutex_);
     status_.stage = value;
@@ -846,10 +1361,13 @@ ZipInstallService::Result ZipInstallService::install(const std::string& archive)
   if (!fs::is_regular_file(fs::symlink_status(source, ec))) return Result::IoError;
   const auto stamp = archive_stamp(source);
   stage("destination");
+  if (!retry && !available_folder(paths::utf8(target))) return Result::DestinationExists;
   const auto destination_check = destination_status(destination);
-  if (destination_check != Result::Idle) return destination_check;
+  if (retry) {
+    if (confirmation.empty() || verified_token(source, destination) != confirmation) return Result::DestinationExists;
+  } else if (destination_check != Result::Idle) return destination_check;
   // Do not attach a different game to an earlier installation's isolated saves.
-  const auto game_id = EngineDetector::compute_game_id(nxrpg::paths::utf8(destination.filename()));
+  auto game_id = EngineDetector::compute_game_id(nxrpg::paths::utf8(destination.filename()));
   if (fs::exists(fs::symlink_status(sd_root_ / "saves" / game_id, ec))) return Result::DestinationExists;
   if (ec && ec != std::errc::no_such_file_or_directory) return io_error(ec);
 
@@ -858,15 +1376,32 @@ ZipInstallService::Result ZipInstallService::install(const std::string& archive)
   std::uint64_t total = 0;
   std::size_t files = 0;
   std::set<fs::path> directories;
+  ExpectedTree expected;
+  std::set<fs::path> game_roots;
+  std::vector<fs::path> file_paths;
+  bool lcf = false, rgss = false;
+  std::set<fs::path> web_content;
   // Only unwrap a single, unambiguous RGSS game. Archives with siblings
   // must retain the normal detection and extras-preservation path.
-  fs::path wrapper;
+  fs::path wrapper, unicode_sample;
   bool single_root = true, has_ini = false, has_scripts = false;
   stage("scan");
   const auto scan = visit_entries(source, false, cancelled_, [&](const ArchiveEntry& entry, auto) {
     if (entry.size > std::numeric_limits<std::uint64_t>::max() - total) return Result::NoSpace;
     total += entry.size;
-    if (!entry.directory) ++files;
+    if (!entry.directory) {
+      ++files;
+      if (unicode_sample.empty() && !encoding::is_pure_ascii(paths::utf8(entry.path.filename())))
+        unicode_sample = entry.path;
+      file_paths.push_back(entry.path);
+      if (auto root = engine_root(entry.path)) {
+        game_roots.insert(*root);
+        const auto leaf = ascii_lower(paths::utf8(entry.path.filename()));
+        if (leaf == "rpg_core.js" || leaf == "rmmz_core.js") web_content.insert(entry.path.parent_path().parent_path());
+        else if (leaf == "rpg_rt.ldb") lcf = true;
+        else rgss = true;
+      }
+    }
     const auto parent = entry.directory ? entry.path : entry.path.parent_path();
     if (single_root) {
       const auto first = *entry.path.begin();
@@ -884,55 +1419,164 @@ ZipInstallService::Result ZipInstallService::install(const std::string& archive)
   });
   if (scan != Result::Idle) return scan;
   if (!single_root || !has_ini || !has_scripts) wrapper.clear();
+  const bool supports_mapping = game_roots.size() == 1 && web_content.size() <= 1 &&
+      int(lcf) + int(rgss) + int(!web_content.empty()) == 1;
+  // Use full device paths, including the install marker and implicit parents.
+  // 263 ASCII bytes failed on the test device. Keep this a conservative
+  // installation budget, independent of libnx's IPC buffer capacity.
+  stage("path-check");
+  std::string reason;
+  bool unicode = !encoding::is_pure_ascii(paths::utf8(target));
+  auto budget = [&](const fs::path& rel) {
+    const auto path = paths::utf8(destination / rel);
+    unicode |= !encoding::is_pure_ascii(path);
+    if (path.size() > 262 && reason.empty()) reason = "TooLongPath bytes=" + std::to_string(path.size());
+  };
+  budget(EngineDetector::install_marker);
+  for (const auto& dir : directories) budget(dir);
+  for (const auto& file : file_paths) budget(file);
+  if (mode != Mode::Compatible && !confirmation.ends_with("mapped-v1\n") && reason.empty() && unicode) {
+    if (unicode_failure_.empty() && prior_name_failure(sd_root_)) unicode_failure_ = "previous Unicode probe failed";
+    if (unicode_failure_.empty()) {
+      const auto probe = sd_root_ / (".nxp-" + std::to_string(Clock::now().time_since_epoch().count()));
+      const auto sample = paths::utf8(unicode_sample.filename());
+      if (!sample.empty() && paths::utf8(probe).size() + 6 + sample.size() > 262) reason = "TooLongPath probe";
+      else unicode_failure_ = probe_install_names(probe, sample);
+    }
+    if (reason.empty()) reason = unicode_failure_;
+    if (reason.empty()) NXLOG_INFO("zip", "path-check unicode=direct verified");
+  }
+  if (cancelled_.load()) return Result::Cancelled;
+  const bool mapped_retry = retry && confirmation.ends_with("mapped-v1\n");
+  const bool compatible = mapped_retry || mode == Mode::Compatible || !reason.empty();
+  if (compatible && !supports_mapping) {
+    if (mode == Mode::Compatible) return Result::UnsupportedGame;
+    std::scoped_lock lock(mutex_);
+    status_.primary_error = reason;
+    return Result::IncompatiblePath;
+  }
+  if (!reason.empty()) NXLOG_WARN("zip", "path-check %s, selecting mapped storage", reason.c_str());
+  std::optional<MvzPaths> mapped;
+  std::string map_json;
+  if (compatible) {
+    const auto short_name = mapped_retry ? paths::utf8(target) : unique_folder("g_" + game_id.substr(game_id.size() - 6));
+    if (short_name.empty()) return Result::DestinationExists;
+    destination = games / paths::from_utf8(short_name);
+    game_id = EngineDetector::compute_game_id(short_name);
+    mapped.emplace(*game_roots.begin());
+    for (const auto& dir : directories) if (!mapped->add(dir, true, destination)) return Result::UnsafeEntry;
+    for (const auto& file : file_paths) if (!mapped->add(file, false, destination)) return Result::UnsafeEntry;
+    auto label = retry ? clean_title(probe_title(source, cancelled_)) : paths::utf8(target);
+    if (mapped_retry) {
+      auto prior = game_title::confirmed(destination);
+      if (!prior.empty()) label = prior;
+    }
+    map_json = mapped->serialize(label);
+    if (map_json.size() > MvzPaths::limit || paths::utf8(destination).size() + 40 > 262) {
+      std::scoped_lock lock(mutex_);
+      status_.primary_error = "mapped layout exceeds path or index budget";
+      return Result::IncompatiblePath;
+    }
+    wrapper.clear();
+    unicode_sample.clear();
+  }
   const auto scanned = Clock::now();
   {
     std::scoped_lock lock(mutex_);
     status_.total = total;
     status_.free_space = available;
   }
-  if (available && total > *available) return Result::NoSpace;
+  if (available && (total > *available || map_json.size() > *available - total)) return Result::NoSpace;
   if (cancelled_.load()) return Result::Cancelled;
+  if (!stamp || stamp != archive_stamp(source)) return Result::IoError;
+  // A previously interrupted, unmapped install may contain invisible entries.
+  // Leave that tree alone when the new install uses a different short folder.
+  if (retry && (!mapped || mapped_retry)) {
+    stage("verify");
+    // Only allow names from this exact archive layout. A later manual copy,
+    // symlink, save or foreign directory must never be removed by retry.
+    for (const auto& dir : (mapped_retry ? mapped->directories : directories)) {
+      if (dir == wrapper) continue;
+      expected.emplace(wrapper.empty() ? dir : dir.lexically_relative(wrapper), std::nullopt);
+    }
+    if (!mapped_retry) {
+      expected.emplace(".nxrpg-title", 240);
+      expected.emplace(".nxrpg-title.tmp", 240);
+    }
+    if (mapped_retry) {
+      expected.emplace(MvzPaths::metadata, MvzPaths::limit);
+      expected.emplace(".nxrpg-paths.json.tmp", MvzPaths::limit);
+    }
+    const auto verified = visit_entries(source, false, cancelled_, [&](const ArchiveEntry& entry, auto) {
+      if (entry.directory) return Result::Idle;
+      const auto path = mapped_retry ? mapped->output(entry.path) : wrapper.empty() ? entry.path : entry.path.lexically_relative(wrapper);
+      if (!expected.emplace(path, entry.size).second) return Result::UnsafeEntry;
+      if (!encoding::is_pure_ascii(paths::utf8(path.filename()))) {
+        auto& limit = expected[path.parent_path() / ".nxrpg-write"];
+        limit = std::max(limit.value_or(0), entry.size);
+      }
+      return Result::Idle;
+    });
+    if (verified != Result::Idle) return verified;
+    if (cancelled_.load()) return Result::Cancelled;
+    if (verified_token(source, games / target) != confirmation) return Result::DestinationExists;
+    stage("cleanup");
+    if (!clean_install(games / target, confirmation, cleanup_error, &expected)) return Result::IoError;
+    if (cancelled_.load()) return Result::Cancelled;
+  }
+  if (!stamp || stamp != archive_stamp(source)) return Result::IoError;
+  auto token = install_token(name, destination.filename(), *stamp);
+  if (mapped) token += "mapped-v1\n";
+  auto remember_failure = [&](const fs::path& path, const std::string& detail) {
+    std::scoped_lock lock(mutex_);
+    status_.file = paths::utf8(path.lexically_relative(games));
+    status_.primary_error = detail;
+  };
+  auto directory_error = [&](const fs::path& path, int code) {
+    std::string detail = "mkdir errno=" + std::to_string(code);
+#ifdef __SWITCH__
+    const unsigned rc = sd_result();
+    char native[24];
+    std::snprintf(native, sizeof native, " rc=0x%x", rc);
+    detail += native;
+    sd_report("zip", "mkdir", path.c_str(), code, rc);
+    sd_compare(path.c_str(), true);
+#endif
+    remember_failure(path, detail);
+  };
   stage("mkdir");
-  if (!fs::create_directory(destination, ec)) {
+  if (!make_dir(destination, ec)) {
+    directory_error(destination, ec.value());
     if (!ec || ec == std::errc::file_exists) return Result::DestinationExists;
     return io_error(ec);
   }
   stage("marker");
-  InstallDirectory owned{destination};
+  InstallDirectory owned{destination, token, cleanup_error};
   const auto marker = destination / EngineDetector::install_marker;
   {
     InstallFile flag;
-    if (flag.open(marker, 0) != Result::Idle || flag.finish(true) != Result::Idle) return Result::IoError;
+    if (flag.open(marker, token.size()) != Result::Idle ||
+        (!token.empty() && flag.write(token.data(), token.size(), 0, true) != Result::Idle) ||
+        flag.finish(token.empty()) != Result::Idle) {
+      remember_failure(marker, flag.detail.empty() ? "marker errno=" + std::to_string(errno) : flag.detail);
+      return Result::IoError;
+    }
   }
   // Only distinct parent paths go to the filesystem. Validate paths again
   // during extraction and never overwrite an existing or duplicate file.
   stage("directories");
-  for (const auto& dir : directories) {
+  for (const auto& dir : (mapped ? mapped->directories : directories)) {
     if (cancelled_.load()) return Result::Cancelled;
     if (dir == wrapper) continue;
     // Parents sort before children. Avoid recursive status probes on sdmc:.
     const auto target = destination / (wrapper.empty() ? dir : dir.lexically_relative(wrapper));
-#ifdef __SWITCH__
-    FsFileSystem* device = nullptr;
-    char translated[FS_MAX_PATH];
-    if (target.native().size() >= FS_MAX_PATH || fsdevTranslatePath(target.c_str(), &device, translated) != 0 || !device) {
-      NXLOG_ERROR("zip", "mkdir translate errno=%d path=%s", errno, target.c_str());
-      return Result::IoError;
-    }
-    const auto rc = fsFsCreateDirectory(device, translated);
-    if (R_FAILED(rc)) {
-      FsDirEntryType type{};
-      if (R_SUCCEEDED(fsFsGetEntryType(device, translated, &type)) && type == FsDirEntryType_Dir) continue;
-      NXLOG_ERROR("zip", "mkdir rc=0x%x path=%s", (unsigned)rc, translated);
-      return Result::IoError;
-    }
-#else
-    fs::create_directory(target, ec);
-    if (ec) {
-      NXLOG_ERROR("zip", "mkdir error=%d path=%s", ec.value(), nxrpg::paths::utf8(dir).c_str());
+    if (!make_dir(target, ec)) {
+      std::error_code probe;
+      if (ec == std::errc::file_exists && fs::is_directory(fs::symlink_status(target, probe))) continue;
+      directory_error(target, ec.value());
+      NXLOG_ERROR("zip", "mkdir error=%d path=%s", ec.value(), paths::utf8(target).c_str());
       return io_error(ec);
     }
-#endif
   }
   stage("extract");
   InstallWriter writer;
@@ -949,7 +1593,9 @@ ZipInstallService::Result ZipInstallService::install(const std::string& archive)
     if (!wrapper.empty() && (!entry.path.has_parent_path() || *entry.path.begin() != wrapper)) {
       return Result::UnsafeEntry;
     }
-    const auto output = destination / (wrapper.empty() ? entry.path : entry.path.lexically_relative(wrapper));
+    const auto rel = mapped ? mapped->output(entry.path) : wrapper.empty() ? entry.path : entry.path.lexically_relative(wrapper);
+    if (rel.empty()) return Result::InvalidZip;
+    const auto output = destination / rel;
     {
       std::scoped_lock lock(mutex_);
       status_.file = nxrpg::paths::utf8(entry.path);
@@ -996,22 +1642,57 @@ ZipInstallService::Result ZipInstallService::install(const std::string& archive)
     return Result::Idle;
   });
   const auto written = writer.finish(unpack == Result::Idle);
-  if (written != Result::Idle) return written;
+  if (written != Result::Idle) {
+    std::scoped_lock lock(mutex_);
+    status_.file = paths::utf8(writer.failed_path.lexically_relative(destination));
+    status_.primary_error = writer.detail;
+    return written;
+  }
   if (unpack != Result::Idle) return unpack;
   if (extracted != total || completed != files) return Result::InvalidZip;
+  if (mapped) {
+    stage("path-map");
+    const auto index = destination / MvzPaths::metadata;
+    if (!paths::write_file_atomic(index, map_json)) return Result::IoError;
+    std::ifstream readback(index, std::ios::binary);
+    if (!readback || std::string(std::istreambuf_iterator<char>(readback), {}) != map_json) return Result::IoError;
+  }
   stage("detect");
   const auto unpacked = Clock::now();
   const auto config = ConfigService::load_global(sd_root_);
-  const auto game = EngineDetector::inspect_directory(destination, {.fallback_encoding = config.default_encoding});
-  if (cancelled_.load()) return Result::Cancelled;
-  if (!game) return Result::UnsupportedGame;
-  const fs::path game_root = nxrpg::paths::from_utf8(game->game_path);
-  if (game_root != destination) {
-    stage("flatten");
-    if (auto rc = flatten_wrapper(destination, game_root); rc != Result::Idle) return rc;
+  const ScanOptions options{.fallback_encoding = config.default_encoding};
+  auto game = EngineDetector::inspect_directory(destination, options);
+  if (!mapped && !game && game_roots.size() == 1 && wrapper.empty()) {
+    game = EngineDetector::inspect_directory(destination / *game_roots.begin(), options);
   }
   if (cancelled_.load()) return Result::Cancelled;
-  InstalledGame installed{game_id, nxrpg::paths::utf8(destination.filename()), game->title, game->engine};
+  if (!game) return Result::UnsupportedGame;
+  fs::path game_root = nxrpg::paths::from_utf8(game->game_path);
+  if (game_root != destination) {
+    stage("flatten");
+    const auto rel = game_root.lexically_relative(destination);
+    if (rel.empty() || *rel.begin() == "..") return Result::UnsafeEntry;
+    while (game_root != destination) {
+      if (auto rc = flatten_wrapper(game_root.parent_path(), game_root); rc != Result::Idle) return rc;
+      game_root = game_root.parent_path();
+    }
+    game = EngineDetector::inspect_directory(destination, options);
+    if (!game) return Result::UnsupportedGame;
+  }
+  if (cancelled_.load()) return Result::Cancelled;
+  if (mapped) {
+    if (lcf ? (game->engine != EngineKind::Rm2k && game->engine != EngineKind::Rm2k3)
+        : rgss ? (game->engine != EngineKind::Rmxp && game->engine != EngineKind::Rmvx && game->engine != EngineKind::Rmvxa)
+             : (game->engine != EngineKind::Rmmv && game->engine != EngineKind::Rmmz)) return Result::UnsupportedGame;
+  }
+  game_title::supplement(*game);
+  if (!mapped && !retry && !chosen.empty()) {
+    stage("install-title");
+    if (!paths::write_file_atomic(destination / ".nxrpg-title", chosen)) return Result::IoError;
+  }
+  auto label = game_title::confirmed(destination);
+  if (label.empty()) label = game->title;
+  InstalledGame installed{game_id, nxrpg::paths::utf8(destination.filename()), label, game->engine};
   stage("publish");
   if (!unlink_file(marker)) return Result::IoError;
   owned.published = true;
@@ -1021,12 +1702,14 @@ ZipInstallService::Result ZipInstallService::install(const std::string& archive)
   bool source_removed = false;
   try {
     const auto record = receipt_path(sd_root_, game_id);
-    if (stamp && commit_installed_game(destination) && !cancelled_.load() && stamp == archive_stamp(source)) {
+    if (mapped || (mode != Mode::Normal && mode != Mode::Automatic)) {
+      if (!commit_installed_game(destination)) NXLOG_WARN("zip", "Recovery install flush failed");
+    } else if (stamp && commit_installed_game(destination) && !cancelled_.load() && stamp == archive_stamp(source)) {
       source_removed = unlink_file(source);
     }
     if (source_removed) {
       unlink_file(record);
-    } else if (stamp && stamp == archive_stamp(source)) {
+    } else if ((!separate || mapped) && stamp && stamp == archive_stamp(source)) {
       // Let the user safely retry cleanup if the unchanged source is still present.
       JsonValue receipt = JsonValue::make_object();
       receipt.set("schemaVersion", static_cast<std::int64_t>(1));

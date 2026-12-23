@@ -18,7 +18,9 @@ struct LibraryEntry {
   std::uint64_t play_time_seconds = 0;
   // Runtime only: the cache keeps the detected title, not the user's override.
   std::string display_title;
-  const std::string& title() const { return display_title.empty() ? game.title : display_title; }
+  std::string installed_title;
+  const std::string& default_title() const { return installed_title.empty() ? game.title : installed_title; }
+  const std::string& title() const { return display_title.empty() ? default_title() : display_title; }
 };
 
 /// Manages incremental SD library scanning and `cache/library.json` persistence.

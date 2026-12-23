@@ -248,7 +248,7 @@ class ControllerInput {
   std::uint32_t repeat_delay_ = 0;
 };
 
-void edit_text(LvglHome& home, const I18nService& i18n, const std::string& query, bool rename) {
+void edit_text(LvglHome& home, const I18nService& i18n, const std::string& query, HomeAction action) {
   SwkbdConfig keyboard{};
   const Result rc = swkbdCreate(&keyboard, 0);
   if (R_FAILED(rc)) {
@@ -257,15 +257,18 @@ void edit_text(LvglHome& home, const I18nService& i18n, const std::string& query
     return;
   }
   swkbdConfigMakePresetDefault(&keyboard);
-  swkbdConfigSetType(&keyboard, SwkbdType_Normal);
-  swkbdConfigSetHeaderText(&keyboard, i18n.translate(rename ? "home.rename" : "library.search_keyword").c_str());
+  swkbdConfigSetType(&keyboard, SwkbdType_All);
+  swkbdConfigSetDicFlag(&keyboard, 1);
+  swkbdConfigSetHeaderText(&keyboard, i18n.translate(action == HomeAction::InstallFolder ? "zip.rename" :
+      action == HomeAction::Rename ? "home.rename" : "library.search_keyword").c_str());
   swkbdConfigSetStringLenMax(&keyboard, 63);
   swkbdConfigSetInitialText(&keyboard, query.c_str());
   char text[256]{};
   const Result shown = swkbdShow(&keyboard, text, sizeof(text));
   swkbdClose(&keyboard);
   if (R_FAILED(shown)) return;
-  if (rename) home.set_display_title(text);
+  if (action == HomeAction::InstallFolder) home.set_install_folder(text);
+  else if (action == HomeAction::Rename) home.set_display_title(text);
   else home.set_query(text);
 }
 
@@ -374,11 +377,12 @@ int run_switch_frontend(const BootContext& ctx, I18nService& i18n, const std::fi
     if (auto request = home.update()) {
       switch (request->action) {
         case HomeAction::Keyboard:
-          edit_text(home, i18n, state.search_query, false);
+          edit_text(home, i18n, state.search_query, request->action);
           display.require_release();
           break;
         case HomeAction::Rename:
-          edit_text(home, i18n, request->initial_text, true);
+        case HomeAction::InstallFolder:
+          edit_text(home, i18n, request->initial_text, request->action);
           display.require_release();
           break;
         case HomeAction::Launch:

@@ -47,7 +47,7 @@ struct GameGridFilterState {
       return std::search(title.begin(), title.end(), title_query.begin(), title_query.end(),
                          [&](char a, char b) { return lower(a) == lower(b); }) != title.end();
     };
-    return contains(entry.game.title) || contains(entry.display_title);
+    return contains(entry.game.title) || contains(entry.installed_title) || contains(entry.display_title);
   }
 };
 
