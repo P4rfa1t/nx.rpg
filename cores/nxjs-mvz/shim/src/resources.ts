@@ -1,7 +1,7 @@
 // MV creates many system bitmaps just to warm the cache. Keep the original
 // bitmap identity, URL mapping and hue listener, but delay unused requests.
 export function installResources(g: any, mv: boolean) {
-  const stats = { deferred: 0, demanded: 0, menuMs: 0, menuCount: 0, menuRepeatTotal: 0, menuFirst: 0, menuMax: 0, menuFirstHeap: 0, menuLastHeap: 0, backs: 0, retries: 0, recovered: 0, failed: 0 };
+  const stats = { freshCanvas: 0, deferred: 0, demanded: 0, menuMs: 0, menuCount: 0, menuRepeatTotal: 0, menuFirst: 0, menuMax: 0, menuFirstHeap: 0, menuLastHeap: 0, backs: 0, retries: 0, recovered: 0, failed: 0 };
   const menu = g.Scene_Menu?.prototype;
   const manager = g.ImageManager;
   const bitmap = g.Bitmap?.prototype;
@@ -96,12 +96,26 @@ export function installResources(g: any, mv: boolean) {
   const make = bitmap?._createCanvas;
   if (mv && make && Function.prototype.toString.call(make).replace(/\s/g, '').includes(
     "this.__canvas=this.__canvas||document.createElement('canvas');this.__context=this.__canvas.getContext('2d');")) {
+    // Skip redundant resets only on a brand-new stock MV bitmap. Resizing
+    // an existing canvas must always reset its pixels and state.
+    const stockCreate = Function.prototype.toString.call(make).replace(/\s/g, '') ===
+      "function(width,height){this.__canvas=this.__canvas||document.createElement('canvas');this.__context=this.__canvas.getContext('2d');this.__canvas.width=Math.max(width||0,1);this.__canvas.height=Math.max(height||0,1);if(this._image){varw=Math.max(this._image.width||0,1);varh=Math.max(this._image.height||0,1);this.__canvas.width=w;this.__canvas.height=h;this._createBaseTexture(this._canvas);this.__context.drawImage(this._image,0,0);}this._setDirty();}";
     bitmap._createCanvas = function (width: number, height: number) {
       if (!this.__canvas) {
         const canvas = g.document.createElement('canvas');
         canvas.width = Math.max((this._image ? this._image.width : width) || 0, 1);
         canvas.height = Math.max((this._image ? this._image.height : height) || 0, 1);
         this.__canvas = canvas;
+        if (stockCreate) {
+          this.__context = canvas.getContext('2d');
+          if (this._image) {
+            this._createBaseTexture(this._canvas);
+            this.__context.drawImage(this._image, 0, 0);
+          }
+          this._setDirty();
+          stats.freshCanvas++;
+          return;
+        }
       }
       return make.apply(this, arguments);
     };

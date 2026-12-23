@@ -1,3 +1,4 @@
+import { PathMap } from './path-map';
 import {
   encryptedCandidatesForPlainPath,
   mimeTypeForAssetPath,
@@ -18,17 +19,20 @@ import {
  * Scans `contentRoot` once at startup into a lowercase -> real-path Map.
  */
 export interface CaseInsensitiveVfs {
-  buildIndex(contentRoot: string): Promise<void>;
+  buildIndex(contentRoot: string, gamePath?: string): Promise<void>;
   resolveAssetPath(relativeOrUrlPath: string): string | null;
   installNetworkInterceptors(): void;
 }
 
 export class CaseInsensitiveVfsImpl implements CaseInsensitiveVfs {
   private contentRoot = '';
+  private rootPrefix = '';
+  private foldedPrefix = '';
   // One relative spelling per normalized key. Only real collisions need a set.
   private index = new Map<string, string | Set<string>>();
   private fileCount = 0;
   directImages = 0;
+  blobImages = 0;
   directImageBytes = 0;
   private readonly fs: RuntimeFs;
   private readonly decryptor: RpgmAssetDecryptor;
@@ -38,48 +42,74 @@ export class CaseInsensitiveVfsImpl implements CaseInsensitiveVfs {
     this.fs = fs ?? getDefaultRuntimeFs();
   }
 
-  async buildIndex(contentRoot: string): Promise<void> {
+  private paths?: PathMap;
+  physicalPath(path: string): string { return this.paths?.resolve(path) ?? path; }
+  directoryNames(path: string, names: string[]): string[] { return this.paths?.list(path, names) ?? names; }
+
+  private addFile(relChild: string) {
+    const alias = relChild.normalize('NFC').toLowerCase();
+    const previous = this.index.get(alias);
+    if (previous === undefined) this.index.set(alias, relChild);
+    else if (typeof previous === 'string') {
+      if (previous === relChild) return;
+      this.index.set(alias, new Set([previous, relChild]));
+    } else {
+      if (previous.has(relChild)) return;
+      previous.add(relChild);
+    }
+    this.fileCount++;
+  }
+
+  async buildIndex(contentRoot: string, gamePath?: string, lazyPictures = false): Promise<void> {
     this.contentRoot = contentRoot.replace(/\\/g, '/').replace(/\/+$/, '');
+    this.rootPrefix = this.contentRoot + '/';
+    this.foldedPrefix = this.rootPrefix.toLowerCase();
     this.clearPrefetch();
     this.index.clear();
     this.fileCount = 0;
     this.statFallbacks = 0;
-    this.walk(this.contentRoot, '');
+    this.paths = gamePath ? PathMap.load(this.fs, gamePath.replace(/\\/g, '/').replace(/\/+$/, ''), this.contentRoot) : undefined;
+    this.deferred.clear();
+    this.lazyScans = this.lazyScanMaxMs = 0;
+    this.walk(this.contentRoot, '', lazyPictures);
+    for (const file of this.paths?.files ?? []) this.addFile(file);
   }
 
+  private deferred = new Map<string, string[]>();
+  lazyScans = 0;
+  lazyScanMaxMs = 0;
+  get pendingDirectories() { return this.deferred.size; }
   statFallbacks = 0;
 
-  private walk(absDir: string, relPrefix: string): void {
+  private walk(absDir: string, relPrefix: string, lazyPictures = false): void {
     const entries = this.fs.readDirEntriesSync?.(absDir) ?? this.fs.readDirSync(absDir);
     if (!entries) return;
     for (const entry of entries) {
       const name = typeof entry === 'string' ? entry : entry.name;
       if (!name || name === '.' || name === '..') continue;
-      const absChild = joinPosix(absDir, name);
+      if (this.paths && !relPrefix && ['.nxrpg-data', '.nxrpg-paths.json'].includes(name.toLowerCase())) continue;
+
       const relChild = relPrefix ? `${relPrefix}/${name}` : name;
       // Old runtimes return bare names. Some devices also return DT_UNKNOWN.
       let directory: boolean;
       if (typeof entry === 'string' || (!entry.isFile && !entry.isDirectory)) {
         this.statFallbacks++;
-        const st = this.fs.statSync(absChild);
+        const st = this.fs.statSync(absDir + '/' + name);
         directory = !!st && isDirectoryMode(st.mode);
       } else {
         directory = entry.isDirectory;
       }
       if (directory) {
-        this.walk(absChild, relChild);
+        // Large MV picture libraries partition assets into numbered folders.
+        // Leave fonts, scripts, top-level images and startup metadata eager.
+        if (lazyPictures && /^img\/pictures$/i.test(relPrefix)) {
+          const key = relChild.normalize('NFC').toLowerCase();
+          const folders = this.deferred.get(key);
+          if (folders) folders.push(relChild);
+          else this.deferred.set(key, [relChild]);
+        } else this.walk(absDir + '/' + name, relChild, lazyPictures);
       } else {
-        const alias = relChild.normalize('NFC').toLowerCase();
-        const previous = this.index.get(alias);
-        if (previous === undefined) this.index.set(alias, relChild);
-        else if (typeof previous === 'string') {
-          if (previous === relChild) continue;
-          this.index.set(alias, new Set([previous, relChild]));
-        } else {
-          if (previous.has(relChild)) continue;
-          previous.add(relChild);
-        }
-        this.fileCount++;
+        this.addFile(relChild);
       }
     }
   }
@@ -94,7 +124,7 @@ export class CaseInsensitiveVfsImpl implements CaseInsensitiveVfs {
     return paths.sort((a, b) => {
       const left = a.toLowerCase(), right = b.toLowerCase();
       return left < right ? -1 : left > right ? 1 : a < b ? -1 : a > b ? 1 : 0;
-    }).map(path => joinPosix(this.contentRoot, path));
+    }).map(path => this.physicalPath(joinPosix(this.contentRoot, path)));
   }
 
   size(): number {
@@ -133,12 +163,15 @@ export class CaseInsensitiveVfsImpl implements CaseInsensitiveVfs {
 
     raw = raw.replace(/\\/g, '/');
 
-    if (this.contentRoot && raw.toLowerCase().startsWith(this.contentRoot.toLowerCase() + '/')) {
+    if (this.contentRoot && raw.length >= this.rootPrefix.length && raw.slice(0, this.rootPrefix.length).toLowerCase() === this.foldedPrefix) {
       raw = raw.slice(this.contentRoot.length + 1);
     }
 
     while (raw.startsWith('./')) raw = raw.slice(2);
     while (raw.startsWith('/')) raw = raw.slice(1);
+
+    // Most frame-time requests are already canonical after URL decoding.
+    if (!raw.endsWith('/') && !raw.includes('//') && !/(?:^|\/)\.{1,2}(?:\/|$)/.test(raw)) return raw;
 
     // Collapse redundant segments and reject `..` directory traversal
     const segments: string[] = [];
@@ -158,14 +191,28 @@ export class CaseInsensitiveVfsImpl implements CaseInsensitiveVfs {
     const relLower = relative.normalize('NFC').toLowerCase();
     if (!relLower) return null;
 
+    if (this.deferred.size && relLower.startsWith('img/pictures/')) {
+      const slash = relLower.indexOf('/', 13);
+      if (slash > 13) {
+        const key = relLower.slice(0, slash);
+        const folders = this.deferred.get(key);
+        if (folders) {
+          const start = performance.now();
+          for (const folder of folders) this.walk(this.rootPrefix + folder, folder);
+          this.deferred.delete(key);
+          this.lazyScans++;
+          this.lazyScanMaxMs = Math.max(this.lazyScanMaxMs, performance.now() - start);
+        }
+      }
+    }
     const direct = this.index.get(relLower);
-    if (typeof direct === 'string') return joinPosix(this.contentRoot, direct);
-    if (direct?.has(relative)) return joinPosix(this.contentRoot, relative);
+    if (typeof direct === 'string') return this.physicalPath(this.rootPrefix + direct);
+    if (direct?.has(relative)) return this.physicalPath(this.rootPrefix + relative);
 
     // Fallback to encrypted MV/MZ variants if plain `.png`/`.ogg`/`.m4a` was requested
     for (const encCandidate of encryptedCandidatesForPlainPath(relLower)) {
       const hit = this.index.get(encCandidate);
-      if (typeof hit === 'string') return joinPosix(this.contentRoot, hit);
+      if (typeof hit === 'string') return this.physicalPath(this.rootPrefix + hit);
     }
 
     return null;
@@ -177,6 +224,48 @@ export class CaseInsensitiveVfsImpl implements CaseInsensitiveVfs {
   prefetchHits = 0;
   prefetchPaused = false;
   clearPrefetch() { this.warm = undefined; }
+
+  onSlowRead?: (line: string) => void;
+  private slowReports = 0;
+  private reportRead(line: string) {
+    if (this.slowReports >= 10 || !this.onSlowRead) return;
+    this.slowReports++;
+    try { this.onSlowRead(line); } catch { /* telemetry is optional */ }
+  }
+  private category(path: string) {
+    if (/\/data\/CommonEvents\.json$/i.test(path)) return 'CommonEvents';
+    if (/\.json$/i.test(path)) return 'json';
+    if (/\.(?:png_?|jpg|webp|rpgmvp)$/i.test(path)) return 'image';
+    if (/\.(?:ogg_?|m4a_?|rpgmvo|rpgmvm)$/i.test(path)) return 'audio';
+    return 'other';
+  }
+
+  // Overlap one large, read-only database with plugin loading. Do not parse
+  // it here: XHR must still deliver callbacks in the engine's original order.
+  prefetchDatabase() {
+    if (this.prefetchPaused || this.warm || this.activeReads || !this.fs.readFile) return;
+    const path = this.resolveAssetPath('data/CommonEvents.json');
+    if (!path) return;
+    let size;
+    try { size = this.fs.statSync(path)?.size; } catch { return; }
+    if (!size || size < 2 * 1048576 || size > 32 * 1048576) return;
+    const read = this.readRaw(path).then(raw => raw?.byteLength === size ? raw : null, () => null);
+    const entry = { path, read, expires: Infinity };
+    this.warm = entry;
+    this.prefetches++;
+    void read.then(raw => {
+      if (this.warm !== entry) return;
+      if (!raw) { this.clearPrefetch(); return; }
+      // Expire after completion, not after submission. Avoid retaining the
+      // ArrayBuffer in the timeout closure after XHR has consumed it.
+      const expires = performance.now() + 10000;
+      entry.expires = expires;
+      this.expireWarm(expires);
+    });
+  }
+  private expireWarm(expires: number) {
+    setTimeout(() => { if (this.warm?.expires === expires) this.clearPrefetch(); }, 10000);
+  }
 
   // One short-lived read, not a decoded-image cache. Retain raw bytes so
   // the eventual requester still chooses the correct encrypted/plain path.
@@ -192,7 +281,12 @@ export class CaseInsensitiveVfsImpl implements CaseInsensitiveVfs {
     this.warm = { path: actual, read, expires: start + 5000 };
     setTimeout(() => { if (this.warm?.expires === start + 5000) this.clearPrefetch(); }, 5000);
   }
+  readWaitMaxMs = 0;
+  imageWaitMaxMs = 0;
+  decodeMaxMs = 0;
   private activeReads = 0;
+  private urgentReads: Array<() => void> = [];
+  private consecutiveUrgent = 0;
   private readonly waiting: Array<() => void> = [];
 
   get hasAsyncReads(): boolean { return typeof this.fs.readFile === 'function'; }
@@ -205,28 +299,43 @@ export class CaseInsensitiveVfsImpl implements CaseInsensitiveVfs {
     if (this.warm?.path === actual) {
       const entry = this.warm;
       this.clearPrefetch();
+      const waitingSince = performance.now();
       const raw = await entry.read;
+      if (entry.path.toLowerCase().endsWith('/data/commonevents.json')) {
+        this.reportRead(`database reused=${!!raw} remainingMs=${Math.round(performance.now() - waitingSince)}`);
+      }
       if (cancelled?.()) return null;
       if (raw) {
         this.prefetchHits++;
         return this.prepareAsset(path, actual, raw);
       }
     }
-    const raw = await this.readRaw(actual, cancelled);
+    const raw = await this.readRaw(actual, cancelled, /(?:^|\/)img\/system\/(?:loading|window)\.(?:png_?|rpgmvp)$/i.test(path));
     return cancelled?.() ? null : this.prepareAsset(path, actual, raw);
   }
 
-  private async readRaw(actual: string, cancelled?: () => boolean) {
-    if (this.activeReads >= 2) await new Promise<void>(resolve => this.waiting.push(resolve));
-    else this.activeReads++;
+  private async readRaw(actual: string, cancelled?: () => boolean, urgent = false) {
+    let wait = 0;
+    if (this.activeReads >= 2) {
+      const queued = performance.now();
+      await new Promise<void>(resolve => (urgent ? this.urgentReads : this.waiting).push(resolve));
+      wait = performance.now() - queued;
+      this.readWaitMaxMs = Math.max(this.readWaitMaxMs, wait);
+    } else this.activeReads++;
     try {
       if (cancelled?.()) return null;
       const start = performance.now();
       const raw = await this.fs.readFile!(actual);
-      this.onRead?.(performance.now() - start, true);
+      const elapsed = performance.now() - start;
+      this.onRead?.(elapsed, true);
+      if (elapsed >= 250 || wait >= 500 || (raw?.byteLength ?? 0) >= 2097152) {
+        this.reportRead(`read kind=${this.category(actual)} bytes=${raw?.byteLength ?? 0} queueMs=${Math.round(wait)} submitToCallbackMs=${Math.round(elapsed)}`);
+      }
       return raw;
     } finally {
-      const next = this.waiting.shift();
+      const priority = this.urgentReads.length && (!this.waiting.length || this.consecutiveUrgent < 2);
+      const next = (priority ? this.urgentReads : this.waiting).shift();
+      this.consecutiveUrgent = priority ? this.consecutiveUrgent + 1 : 0;
       if (next) next();
       else this.activeReads--;
     }
@@ -404,6 +513,7 @@ export class CaseInsensitiveVfsImpl implements CaseInsensitiveVfs {
             complete('error');
             return;
           }
+          const started = performance.now();
           this.status = 200;
           this.statusText = 'OK';
           this.responseURL = this.url;
@@ -419,6 +529,7 @@ export class CaseInsensitiveVfsImpl implements CaseInsensitiveVfs {
             this.emit('progress');
             if (request !== this.generation) return;
           }
+          let decodeMs = 0, nativeUtf8 = false;
           if (this.responseType === 'blob') {
             this.response = new Blob([asset.bytes as any], { type: this.mimeOverride || asset.mime });
           } else if (this.responseType === 'arraybuffer') {
@@ -426,7 +537,16 @@ export class CaseInsensitiveVfsImpl implements CaseInsensitiveVfs {
             this.response = owned && !bytes.byteOffset && bytes.byteLength === bytes.buffer.byteLength
               ? bytes.buffer : bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
           } else {
-            const text = new TextDecoder().decode(asset.bytes);
+            const decodeStart = performance.now();
+            let text: string | undefined;
+            if (asset.bytes.byteLength >= 65536 && (this.responseType === 'json' || /\.json$/i.test(asset.actualPath))) {
+              try {
+                const decoded = (globalThis as any).Switch?.nxrpgUtf8?.(asset.bytes);
+                if (typeof decoded === 'string') { text = decoded; nativeUtf8 = true; }
+              } catch { /* Older runtimes can still decode the original view. */ }
+            }
+            text ??= new TextDecoder().decode(asset.bytes);
+            decodeMs = performance.now() - decodeStart;
             this.responseText = text;
             if (this.responseType === 'json') {
               try {
@@ -438,7 +558,13 @@ export class CaseInsensitiveVfsImpl implements CaseInsensitiveVfs {
               this.response = text;
             }
           }
-          complete('load');
+          const beforeHandlers = performance.now();
+          try { complete('load'); } finally {
+            const now = performance.now();
+            if (now - started >= 100 || asset.bytes.byteLength >= 2097152) {
+              vfs.reportRead(`xhr kind=${vfs.category(asset.actualPath)} bytes=${asset.bytes.byteLength} prepareMs=${Math.round(beforeHandlers - started)} handlersMs=${Math.round(now - beforeHandlers)} decodeMs=${Math.round(decodeMs)} nativeUtf8=${nativeUtf8}`);
+            }
+          }
         };
         if (this.asynchronous) this.emit('loadstart');
         if (request !== this.generation) return;

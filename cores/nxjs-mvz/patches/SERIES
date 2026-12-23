@@ -16,3 +16,7 @@
 0015-switch-direct-raster-upload.patch
 0016-switch-image-lifetime-metrics.patch
 0017-switch-rpg-memory-profile.patch
+0018-switch-frame-and-heap-control.patch
+0019-switch-v8-log-paths.patch
+0020-switch-form-and-json.patch
+0021-switch-present-snapshot.patch

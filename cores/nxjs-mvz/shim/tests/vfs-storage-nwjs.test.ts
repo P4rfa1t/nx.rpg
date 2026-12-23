@@ -113,6 +113,49 @@ function makeManifest(): LaunchManifest {
 }
 
 describe('CaseInsensitiveVfsImpl, IsolatedSaveStorageImpl & NwjsSandboxShimImpl', () => {
+  it('decodes large JSON through the native view with Unicode, BOM and fallback', async () => {
+    const mem = new MemoryRuntimeFs();
+    const text = JSON.stringify(['中文かな😀'.repeat(5000)]);
+    const bytes = new TextEncoder().encode('x\ufeff'+text+'y').subarray(1,-1);
+    mem.writeFileSync('sdmc:/test/db.json', bytes);
+    const vfs = new CaseInsensitiveVfsImpl(new RpgmAssetDecryptorImpl(), mem);
+    await vfs.buildIndex('sdmc:/test');
+    const native = vi.fn((view: Uint8Array) => new TextDecoder().decode(view));
+    vi.stubGlobal('Switch',{nxrpgUtf8:native});
+    vi.stubGlobal('fetch', globalThis.fetch); vi.stubGlobal('XMLHttpRequest', globalThis.XMLHttpRequest);
+    try {
+      vfs.installNetworkInterceptors();
+      for (const type of ['json','text','arraybuffer'] as const) {
+        const xhr = new XMLHttpRequest(); xhr.open('GET','db.json',false); xhr.responseType=type; xhr.send();
+        if (type === 'json') { expect(xhr.response).toEqual(JSON.parse(text)); native.mockImplementationOnce(()=>{throw Error();}); }
+        else if (type === 'text') expect(xhr.responseText).toBe(text);
+        else expect(new Uint8Array(xhr.response)).toEqual(bytes);
+      }
+      expect(native).toHaveBeenCalledTimes(2);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('overlaps a large database with startup, reuses it once and retries short reads', async () => {
+    const mem = new MemoryRuntimeFs(), path = 'sdmc:/test/data/CommonEvents.json';
+    const bytes = new Uint8Array(2 * 1048576); bytes[0] = 91;
+    mem.writeFileSync(path, bytes);
+    const readFile = vi.fn(async () => bytes);
+    Object.assign(mem, { readFile });
+    const vfs = new CaseInsensitiveVfsImpl(new RpgmAssetDecryptorImpl(), mem);
+    const log = vi.fn(); vfs.onSlowRead = log;
+    await vfs.buildIndex('sdmc:/test');
+    vfs.prefetchDatabase(); vfs.prefetchDatabase();
+    expect(readFile).toHaveBeenCalledOnce();
+    expect((await vfs.readAssetAsync('data/commonevents.json'))?.bytes[0]).toBe(91);
+    expect(readFile).toHaveBeenCalledOnce();
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('database reused=true'));
+    readFile.mockResolvedValueOnce(new Uint8Array([0]));
+    vfs.prefetchDatabase();
+    expect((await vfs.readAssetAsync('data/CommonEvents.json'))?.bytes[0]).toBe(91);
+    expect(readFile).toHaveBeenCalledTimes(3);
+    vfs.prefetchPaused = true; vfs.prefetchDatabase(); expect(readFile).toHaveBeenCalledTimes(3);
+  });
+
   it('warms only a definite next picture, shares one read and expires unused bytes', async () => {
     vi.useFakeTimers();
     const mem = new MemoryRuntimeFs();
@@ -232,6 +275,81 @@ describe('CaseInsensitiveVfsImpl, IsolatedSaveStorageImpl & NwjsSandboxShimImpl'
       await vi.waitFor(() => expect(failed.readyState).toBe(4));
       expect(failed.status).toBe(0);
     } finally { [g.fetch, g.XMLHttpRequest] = save; }
+  });
+
+  it('lets startup recorder probes fall back without capture and preserves native recorders', () => {
+    const dom = new DomShimControllerImpl(new CaseInsensitiveVfsImpl(new RpgmAssetDecryptorImpl(), new MemoryRuntimeFs()));
+    vi.stubGlobal('MediaRecorder', undefined);
+    try {
+      dom.install(makeManifest());
+      expect(MediaRecorder.isTypeSupported('video/webm')).toBe(false);
+      expect(['video/mp4', 'video/webm', ''].filter(MediaRecorder.isTypeSupported)).toEqual([]);
+      expect(() => new MediaRecorder({} as MediaStream)).toThrow(/unavailable/);
+      const native = class { static isTypeSupported() { return true; } };
+      vi.stubGlobal('MediaRecorder', native);
+      dom.install(makeManifest());
+      expect(MediaRecorder).toBe(native);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('prioritizes boot images behind active reads without dropping queued files', async () => {
+    const mem = new MemoryRuntimeFs(), paths = ['a.png', 'b.png', 'c.png', 'img/system/Window.png'];
+    for (const p of paths) mem.writeFileSync('sdmc:/test/' + p, new Uint8Array([1]));
+    const reads: string[] = [], release: Array<() => void> = [];
+    Object.assign(mem, { readFile: (p: string) => new Promise(resolve => {
+      reads.push(p); release.push(() => resolve(new Uint8Array([1])));
+    }) });
+    const vfs = new CaseInsensitiveVfsImpl(new RpgmAssetDecryptorImpl(), mem);
+    await vfs.buildIndex('sdmc:/test');
+    const all = paths.map(p => vfs.readAssetAsync(p));
+    expect(reads.length).toBe(2);
+    release[0](); await all[0]; expect(reads[2]).toContain('Window.png');
+    release[1](); await all[1]; expect(reads[3]).toContain('c.png');
+    release[2](); release[3](); expect((await Promise.all(all)).every(Boolean)).toBe(true);
+  });
+
+  it('lets MV paint its loading screen before decode, after decode and across src changes', async () => {
+    const mem = new MemoryRuntimeFs();
+    const url = 'img/system/Loading.png';
+    mem.writeFileSync('sdmc:/test/' + url, new Uint8Array([1]));
+    Object.assign(mem, { freshReadBuffers: true, readFile: async () => new ArrayBuffer(1) });
+    const native = { width: 400, height: 100 };
+    let finish!: (img: typeof native) => void;
+    const pending = new Promise<typeof native>(resolve => { finish = resolve; });
+    vi.stubGlobal('Image', class { static nxrpgDecode = () => pending; });
+    const draw = vi.fn((src: unknown) => { if (src !== native) throw new Error('Image or Canvas expected'); });
+    vi.stubGlobal('OffscreenCanvas', class { getContext() { return { drawImage: draw }; } });
+    try {
+      const vfs = new CaseInsensitiveVfsImpl(new RpgmAssetDecryptorImpl(), mem);
+      await vfs.buildIndex('sdmc:/test');
+      const log = vi.fn();
+      new DomShimControllerImpl(vfs, undefined, log).install(makeManifest());
+      const ctx = document.createElement('canvas').getContext('2d')!;
+      const img = new Image();
+      img.src = url;
+      const paint = (count: number) => {
+        if (count >= 20) ctx.drawImage(img, (816 - img.width) / 2, (624 - img.height) / 2);
+      };
+      paint(19); paint(20); paint(21);
+      expect(draw).not.toHaveBeenCalled();
+      expect(log).toHaveBeenCalledWith('[INFO] loading image draw deferred');
+      finish(native);
+      await vi.waitFor(() => expect(img.complete).toBe(true));
+      paint(22);
+      expect(draw).toHaveBeenCalledWith(native, 208, 262);
+      ctx.drawImage(img, 1, 2, 3, 4);
+      expect(draw).toHaveBeenLastCalledWith(native, 1, 2, 3, 4);
+      ctx.drawImage(img, 1, 2, 3, 4, 5, 6, 7, 8);
+      expect(draw).toHaveBeenLastCalledWith(native, 1, 2, 3, 4, 5, 6, 7, 8);
+      img.src = '';
+      paint(23);
+      img.onerror = vi.fn();
+      img.src = 'missing.png';
+      await vi.waitFor(() => expect(img.onerror).toHaveBeenCalledOnce());
+      paint(24);
+      expect(draw).toHaveBeenCalledTimes(3);
+      expect(() => ctx.drawImage({} as HTMLImageElement, 0, 0)).toThrow('Image or Canvas expected');
+    } finally { vi.unstubAllGlobals(); }
   });
 
   it('transfers exclusive image reads once and releases failed jobs for retry', async () => {
@@ -680,6 +798,26 @@ describe('CaseInsensitiveVfsImpl, IsolatedSaveStorageImpl & NwjsSandboxShimImpl'
     } finally { vi.unstubAllGlobals(); }
   });
 
+  it('indexes picture subtrees once on demand and drops cached names on rebuild', async () => {
+    const mem = new MemoryRuntimeFs(), root = 'sdmc:/test';
+    const vfs = new CaseInsensitiveVfsImpl(new RpgmAssetDecryptorImpl(), mem);
+    for (const name of ['img/pictures/Title.png','img/pictures/22/a.rpgmvp','img/pictures/23/子/花.png','fonts/Test.ttf'])
+      mem.writeFileSync(`${root}/${name}`, new Uint8Array([1]));
+    const read = vi.spyOn(mem, 'readDirSync');
+    await vfs.buildIndex(root, undefined, true);
+    expect(vfs.pendingDirectories).toBe(2);
+    expect(vfs.size()).toBe(2);
+    expect(vfs.fontPaths()).toEqual([root+'/fonts/Test.ttf']);
+    expect(vfs.resolveAssetPath('IMG/Pictures/22/A.png')).toBe(root+'/img/pictures/22/a.rpgmvp');
+    expect(vfs.resolveAssetPath('img/pictures/22/a.rpgmvp')).toBeTruthy();
+    expect(read.mock.calls.filter(([path]) => path.endsWith('/22'))).toHaveLength(1);
+    expect(vfs.resolveAssetPath('img/pictures/23/子/花.png')).toBeTruthy();
+    expect(vfs.lazyScans).toBe(2);
+    mem.removeSync(root+'/img/pictures/22/a.rpgmvp');
+    await vfs.buildIndex(root, undefined, true);
+    expect(vfs.resolveAssetPath('img/pictures/22/a.png')).toBeNull();
+  });
+
   it('keeps exact Unicode asset spellings and uses only unambiguous NFC aliases', async () => {
     const mem = new MemoryRuntimeFs();
     const root = 'sdmc:/games/冒険 한글🌙';
@@ -781,6 +919,54 @@ describe('CaseInsensitiveVfsImpl, IsolatedSaveStorageImpl & NwjsSandboxShimImpl'
     const storage2 = new IsolatedSaveStorageImpl(mem);
     await storage2.install(manifest);
     expect(globalThis.localStorage.getItem('RPG File1')).toBe('{"gold":500}');
+  });
+
+  it('hides private storage at the MZ root and preserves encrypted fallback and font paths', async () => {
+    const mem = new MemoryRuntimeFs();
+    const root = 'sdmc:/game';
+    const entries = [['audio/風.rpgmvo', 'f0.rpgmvo'], ['fonts/文字.ttf', 'f1.ttf']];
+    mem.mkdirSync(`${root}/audio`);
+    mem.mkdirSync(`${root}/fonts`);
+    for (const [, alias] of entries) mem.writeFileSync(`${root}/.nxrpg-data/${alias}`, new Uint8Array([1]));
+    mem.writeFileSync(`${root}/.nxrpg-paths.json`, new TextEncoder().encode(JSON.stringify({schemaVersion: 1, title: 'MZ', entries})));
+    const vfs = new CaseInsensitiveVfsImpl(new RpgmAssetDecryptorImpl(), mem);
+    await vfs.buildIndex(root, root);
+    expect(vfs.size()).toBe(2);
+    expect(vfs.resolveAssetPath('audio/風.ogg')).toBe(`${root}/.nxrpg-data/f0.rpgmvo`);
+    expect(vfs.fontPaths()).toEqual([`${root}/.nxrpg-data/f1.ttf`]);
+    expect(vfs.directoryNames(root, mem.readDirSync(root)!)).toEqual(['audio', 'fonts']);
+    expect(vfs.resolveAssetPath('.nxrpg-data/f1.ttf')).toBeNull();
+    mem.removeSync(`${root}/.nxrpg-paths.json`);
+    await expect(vfs.buildIndex(root, root)).rejects.toThrow('Missing');
+  });
+
+  it('mounts Unicode directories and keeps mapped legacy saves read-only', async () => {
+    const mem = new MemoryRuntimeFs(), manifest = makeManifest();
+    const { gamePath, contentRoot } = manifest.game;
+    const write = (name: string, data: string) => mem.writeFileSync(`${gamePath}/${name}`, new TextEncoder().encode(data));
+    mem.mkdirSync(`${contentRoot}/save`);
+    mem.mkdirSync(`${gamePath}/.nxrpg-data/d0`);
+    write('.nxrpg-data/f1.js', 'plugin');
+    write('.nxrpg-data/f2.dat', 'legacy');
+    const entries = [['www/插件', 'd0'], ['www/插件/かな.js', 'f1.js'], ['www/save/旧.dat', 'f2.dat']];
+    const set = () => write('.nxrpg-paths.json', JSON.stringify({schemaVersion: 1, title: '标题', entries}));
+    set();
+    const vfs = new CaseInsensitiveVfsImpl(new RpgmAssetDecryptorImpl(), mem);
+    await vfs.buildIndex(contentRoot, gamePath);
+    expect(vfs.resolveAssetPath(encodeURI('插件/かな.JS'))).toBe(`${gamePath}/.nxrpg-data/f1.js`);
+    const sandbox = new NwjsSandboxShimImpl(mem, vfs);
+    sandbox.install(manifest);
+    const fs = (globalThis as any).require('fs');
+    expect(fs.readdirSync('.')).toContain('插件');
+    expect(fs.readdirSync('插件')).toEqual(['かな.js']);
+    expect(fs.readFileSync('插件/かな.js', 'utf8')).toBe('plugin');
+    expect(fs.readFileSync('save/旧.dat', 'utf8')).toBe('legacy');
+    fs.writeFileSync('save/旧.dat', 'new');
+    expect(fs.readFileSync('save/旧.dat', 'utf8')).toBe('new');
+    expect(new TextDecoder().decode(mem.readFileSync(`${gamePath}/.nxrpg-data/f2.dat`)!)).toBe('legacy');
+    entries.push(['www/foo', '../outside']);
+    set();
+    await expect(vfs.buildIndex(contentRoot, gamePath)).rejects.toThrow('path map');
   });
 
   it('isolates NW.js fs writes to saves/<id>/ while supporting CoW fallback from contentRoot/save', () => {
@@ -928,6 +1114,10 @@ describe('CaseInsensitiveVfsImpl, IsolatedSaveStorageImpl & NwjsSandboxShimImpl'
       const gl = primaryCanvas.getContext('webgl');
       expect(gl).toBe(fakeGl);
       expect([primaryCanvas.width, primaryCanvas.height]).toEqual([816, 624]);
+      manifest.video.integerScale = true;
+      expect(primaryCanvas.getBoundingClientRect()).toMatchObject({ left: 169, top: 0, width: 942, height: 720 });
+      expect(primaryCanvas.offsetLeft).toBe(169);
+      manifest.video.integerScale = false;
       gl.viewport(0, 0, 816, 624);
       expect(viewport).toHaveBeenLastCalledWith(169, 0, 942, 720);
       gl.scissor(20, 30, 200, 100);
@@ -1526,4 +1716,51 @@ describe('CaseInsensitiveVfsImpl, IsolatedSaveStorageImpl & NwjsSandboxShimImpl'
       g.AudioContext = prevAudio;
     }
   });
+});
+
+it('uses stick hysteresis without sending Shift or changing D-pad dash policy', () => {
+  const m = makeManifest(); m.input.analogDash = true;
+  const buttons = Array.from({length:16}, () => ({pressed:false}));
+  const pad = {connected:true, axes:[0,0], buttons};
+  const keys = vi.fn(), bridge = new SwitchInputBridgeImpl();
+  const Input = { isPressed: (_: string) => false }, ConfigManager = { alwaysDash:true };
+  const dash = function() {
+    var shift = Input.isPressed('shift');
+    if (ConfigManager.alwaysDash) { return !shift; } else { return shift; }
+  };
+  const player = { isDashButtonPressed: dash };
+  vi.useFakeTimers();
+  vi.stubGlobal('Game_Player', {prototype:player}); vi.stubGlobal('$gamePlayer', player);
+  vi.stubGlobal('Input', Input); vi.stubGlobal('navigator', {getGamepads: () => [pad]});
+  vi.stubGlobal('document',{ dispatchEvent:keys });
+  vi.stubGlobal('requestAnimationFrame',(fn:()=>void)=>setTimeout(fn,16));
+  vi.stubGlobal('cancelAnimationFrame',clearTimeout);
+  try {
+    bridge.install(m, vi.fn());
+    const move = (x:number) => { pad.axes[0]=x; vi.advanceTimersByTime(16); return player.isDashButtonPressed(); };
+    expect([move(.4),move(.85),move(.75),move(.6)]).toEqual([false,true,true,false]);
+    buttons[15].pressed=true; expect(move(.4)).toBe(true);
+    buttons[15].pressed=false; pad.connected=false; expect(move(.4)).toBe(true);
+    expect(keys.mock.calls.map(([e])=>e.keyCode)).toEqual([39,39]);
+    bridge.dispose(); expect(player.isDashButtonPressed).toBe(dash);
+  } finally { bridge.dispose();vi.unstubAllGlobals();vi.useRealTimers(); }
+});
+
+it('bounds game-owned Blob decodes, dropping stale jobs without revoking game URLs', async () => {
+  const vfs = new CaseInsensitiveVfsImpl(new RpgmAssetDecryptorImpl(), new MemoryRuntimeFs());
+  vfs.prefetchPaused = true;
+  const pending: Array<() => void> = [];
+  const decode = vi.fn(() => new Promise(resolve => pending.push(() => resolve({width:8,height:6}))));
+  vi.stubGlobal('Image',class { static nxrpgBlob() { return decode; } });
+  const revoke = vi.spyOn(URL, 'revokeObjectURL');
+  try {
+    new DomShimControllerImpl(vfs).install(makeManifest());
+    const a = new Image(), b = new Image(), c = new Image();
+    a.src='blob:first'; b.src='blob:cancel'; c.src='blob:last'; b.src='';
+    await vi.waitFor(() => expect(decode).toHaveBeenCalledOnce());
+    pending[0](); await vi.waitFor(() => expect(pending.length).toBe(2));
+    pending[1](); await vi.waitFor(() => expect(c.complete).toBe(true));
+    expect([a.width,b.width,c.width,vfs.blobImages]).toEqual([8,0,8,2]);
+    expect(revoke).not.toHaveBeenCalled();
+  } finally { revoke.mockRestore(); vi.unstubAllGlobals(); }
 });

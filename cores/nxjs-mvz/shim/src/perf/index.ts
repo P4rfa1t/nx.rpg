@@ -93,7 +93,7 @@ export class PerformanceControllerImpl implements PerformanceController {
         for (let i = this._index; i < this._index + 8; i++) {
           const next = this._list[i];
           if (!next) break;
-          if ([108, 408, 230, 401].includes(next.code)) continue;
+          if (next.code === 108 || next.code === 408 || next.code === 230 || next.code === 401) continue;
           const pic = next.code === 231;
           const name = pic ? next.parameters[1] : next.code === 101 ? next.parameters[0] : '';
           if (typeof name === 'string' && name && !name.includes('\\') && !name.includes('..')) {
@@ -139,7 +139,9 @@ export class PerformanceControllerImpl implements PerformanceController {
   private longestTick = 0;
   private messageActive = false;
   private scene = '';
-  private costs = { message: 0, draw: 0, measure: 0, events: 0, screen: 0,
+  private playerPeak = 0;
+  private playerDetail = '';
+  private costs = { moving: 0, route: 0, collision: 0, followers: 0, interaction: 0, parallel: 0, message: 0, draw: 0, measure: 0, events: 0, screen: 0,
     sceneCreate: 0, terminate: 0, windowInit: 0, skin: 0, map: 0, mapMain: 0, mapScene: 0,
     plugin: 0, script: 0, pictures: 0, tint: 0, mapLoad: 0, mapEvents: 0, refresh: 0, player: 0, sprites: 0, windows: 0, audio: 0, snapshot: 0, storage: 0 };
   private widthHits = 0;
@@ -188,6 +190,8 @@ export class PerformanceControllerImpl implements PerformanceController {
       if (!desc?.writable || typeof desc.value !== 'function') return;
       const original = desc.value;
       proto[key] = function (this: any) {
+        if (bucket === 'parallel' && !this._interpreter) return original.apply(this, arguments);
+        if (bucket === 'collision' && this !== runtime.$gamePlayer) return original.apply(this, arguments);
         if (active.has(bucket)) return original.apply(this, arguments);
         active.add(bucket);
         if (bucket === 'message' && (this._textState || this.pause)) monitor.messageActive = true;
@@ -259,6 +263,14 @@ export class PerformanceControllerImpl implements PerformanceController {
     timeMethod(runtime.Game_Map?.prototype, 'updateEvents', 'mapEvents');
     timeMethod(runtime.Game_Map?.prototype, 'refresh', 'refresh');
     timeMethod(runtime.Game_Player?.prototype, 'update', 'player');
+    timeMethod(runtime.Game_Player?.prototype, 'moveByInput', 'moving');
+    timeMethod(runtime.Game_Player?.prototype, 'updateNonmoving', 'interaction');
+    timeMethod(runtime.Game_Character?.prototype, 'findDirectionTo', 'route');
+    timeMethod(runtime.Game_CharacterBase?.prototype, 'isCollidedWithCharacters', 'collision');
+    timeMethod(runtime.Game_Player?.prototype, 'isCollidedWithCharacters', 'collision');
+    timeMethod(runtime.Game_Followers?.prototype, 'update', 'followers');
+    timeMethod(runtime.Game_Event?.prototype, 'updateParallel', 'parallel');
+    timeMethod(runtime.Game_CommonEvent?.prototype, 'update', 'parallel');
     timeMethod(runtime.Spriteset_Map?.prototype, 'update', 'sprites');
     timeMethod(runtime.WindowLayer?.prototype, 'update', 'windows');
     timeMethod(runtime.AudioManager, 'playSe', 'audio');
@@ -283,8 +295,9 @@ export class PerformanceControllerImpl implements PerformanceController {
           const result = arguments.length ? original.apply(this, arguments) : original.call(this);
           if (key === 'changeScene' && previous !== manager._scene) monitor.queue.clear();
           if (key === 'renderScene' && monitor.queue.size) {
-            monitor.queue.drain(runtime.Graphics?._renderer, monitor.frameUploadMs >= 2 ||
-              monitor.frameLogic + monitor.frameChange + performance.now() - start >= 10);
+            const spent = monitor.frameLogic + monitor.frameChange + performance.now() - start;
+            monitor.queue.drain(runtime.Graphics?._renderer, monitor.frameUploadMs >= 2 || spent >= 10,
+              Math.min(10 - spent, 2 - monitor.frameUploadMs));
           }
           return result;
         } finally {
@@ -328,6 +341,8 @@ export class PerformanceControllerImpl implements PerformanceController {
       ` active=${Number(this.messageActive)} messageMs=${Math.round(c.message)} drawMs=${Math.round(c.draw)}` +
       ` measureMs=${Math.round(c.measure)} eventsMs=${Math.round(c.events)} screenMs=${Math.round(c.screen)}` +
       ` mapEventsMs=${Math.round(c.mapEvents)} refreshMs=${Math.round(c.refresh)} playerMs=${Math.round(c.player)}` +
+      ` moveInputMs=${Math.round(c.moving)} routeMs=${Math.round(c.route)} collisionMs=${Math.round(c.collision)} followersMs=${Math.round(c.followers)}` +
+      ` interactMs=${Math.round(c.interaction)} parallelMs=${Math.round(c.parallel)}` +
       ` spritesMs=${Math.round(c.sprites)} windowsMs=${Math.round(c.windows)} audioMs=${Math.round(c.audio)}` +
       ` createMs=${Math.round(c.sceneCreate)} terminateMs=${Math.round(c.terminate)} windowInitMs=${Math.round(c.windowInit)} skinMs=${Math.round(c.skin)}` +
       ` mapSceneMs=${Math.round(c.mapScene)} mapMainMs=${Math.round(c.mapMain)} mapMs=${Math.round(c.map)} mapLoadMs=${Math.round(c.mapLoad)}` +
@@ -351,6 +366,10 @@ export class PerformanceControllerImpl implements PerformanceController {
         this.tickAt = Date.now();
         this.tickDetail = this.detail();
       }
+      if (this.costs.player > this.playerPeak) {
+        this.playerPeak = this.costs.player;
+        this.playerDetail = this.detail();
+      }
       if (delta > this.longest) {
         this.worstDetail = this.detail();
         this.longest = delta;
@@ -365,6 +384,7 @@ export class PerformanceControllerImpl implements PerformanceController {
         this.dialogueDetail = `logicMs=${Math.round(this.frameLogic)} uploadMs=${Math.round(this.frameUploadMs)} ${this.detail()}`;
       }
     }
+    this.queue.beginFrame();
     this.frameUploads = 0;
     this.frameUploadMs = 0;
     this.frameSync = this.frameLogic = this.frameChange = this.frameRender = 0;
@@ -372,6 +392,7 @@ export class PerformanceControllerImpl implements PerformanceController {
     this.scene = '';
     this.messageActive = false;
     const c = this.costs;
+    c.moving = c.route = c.collision = c.followers = c.interaction = c.parallel = 0;
     c.sceneCreate = c.terminate = c.windowInit = c.skin = c.map = c.mapMain = c.mapScene = 0;
     c.plugin = c.script = c.pictures = c.tint = c.mapLoad = 0;
     c.mapEvents = c.refresh = c.player = c.sprites = c.windows = c.audio = c.snapshot = c.storage = 0;
@@ -398,7 +419,7 @@ export class PerformanceControllerImpl implements PerformanceController {
     const mib = (bytes: number) => Math.round((bytes || 0) / 1048576);
     this.monitorId = setInterval(() => {
       try {
-        const mem = sw.memoryUsage();
+        const mem = sw.memoryUsage((samples + 1) % 60 === 5);
         if (!mem) return;
         peakJs = Math.max(peakJs, mib(mem.usedHeapSize));
         peakNative = Math.max(peakNative, mib(mem.nativeHeapUsed));
@@ -423,7 +444,9 @@ export class PerformanceControllerImpl implements PerformanceController {
         const textureMiB = mib(pixels * 4);
         const high = native >= 0.6 || js >= 0.8 || textureMiB >= 128 || pixelPressure;
         this.queue.pressure(high);
-        this.skins.pressure(high);
+        // A busy map can exceed the prefetch threshold continuously. Keep
+        // the bounded 4 MiB snapshot cache until actual memory pressure.
+        this.skins.pressure(native >= 0.6 || js >= 0.8 || textureMiB >= 128 || imageMiB + canvasMiB >= 512);
         this.bitmaps.pressure(native, js, textureMiB, imageMiB, canvasMiB);
         highSamples = js > 0.85 || native >= 0.68 || textureMiB >= 256 ? highSamples + 1 : 0;
         if (cooldown > 0) cooldown--;
@@ -444,10 +467,16 @@ export class PerformanceControllerImpl implements PerformanceController {
         // First snapshot after 5 s, then at most one append per minute.
         if (++samples % 60 === 5) {
           log?.(`[PERF] core=nxjs-mvz jsMiB=${mib(mem.usedHeapSize)}/${mib(mem.heapSizeLimit)} nativeMiB=${mib(mem.nativeHeapUsed)}/${mib(mem.nativeHeapTotal)} externalMiB=${mib(mem.externalMemory)} frames=${this.frames} over25ms=${this.slow} worstMs=${Math.round(this.longest)} trims=${trims}` +
+            ` heapMode=${mem.heapDynamic ? 'grow' : 'fixed'} committedMiB=${mib(mem.heapCommitted)} growths=${mem.heapGrowths ?? 0} growFails=${mem.heapFailures ?? 0}` +
+            ` presents=${mem.presents ?? 0} presentSamples=${mem.presentSamples ?? 0} presentFps=${(mem.presentFps100 ?? 0)/100} low1Fps=${(mem.presentLow100 ?? 0)/100}` +
+            ` p95Ms=${(mem.presentP95Us ?? 0)/1000} p99Ms=${(mem.presentP99Us ?? 0)/1000} presentOver25=${mem.presentSlow ?? 0} presentGaps=${mem.presentGaps ?? 0}` +
+            ` mvSkipped=${this.mv.skipped} mvSkipAvoided=${this.mv.prevented} pressureIdle=${mem.pressureIdle ?? 0}` +
+            ` partialUploads=${mem.partialUploads ?? 0} savedRowBytes=${mem.savedRowBytes ?? 0} warmOverruns=${this.queue.overruns} warmMaxMs=${Math.round(this.queue.maxWarmMs)}` +
+            ` lazyScans=${this.vfs?.lazyScans ?? 0} lazyScanMaxMs=${Math.round(this.vfs?.lazyScanMaxMs ?? 0)} readWaitPeakMs=${Math.round(this.vfs?.readWaitMaxMs ?? 0)} imageWaitPeakMs=${Math.round(this.vfs?.imageWaitMaxMs ?? 0)} decodePeakMs=${Math.round(this.vfs?.decodeMaxMs ?? 0)} blobImages=${this.vfs?.blobImages ?? 0} trackedTextures=${this.bitmaps.trackedTextures} orphanMiB=${Math.round(this.bitmaps.orphanMiB)}` +
             ` avgMs=${(this.elapsed / Math.max(1, this.frames)).toFixed(2)} uploads=${this.uploads} direct=${this.direct}` +
             ` uploadMs=${Math.round(this.uploadMs)} slowWithUpload8ms=${this.uploadSlowFrames} worstFrameUploadMs=${Math.round(this.worstUploadMs)}` +
             ` rasterUploads=${this.rasterUploads} rasterBytes=${this.rasterBytes} staticUploads=${this.staticUploads} staticBytes=${this.staticBytes} skippedUploads=${this.skippedUploads} skippedBytes=${this.skippedBytes}` +
-            ` maxFrameUploadMs=${Math.round(this.maxFrameUploadMs)} uploadQueue=${this.queue.size} queuePeak=${this.queue.peak} warmed=${this.queue.warmed} queueMerged=${this.queue.merged} queueDropped=${this.queue.discarded}` +
+            ` maxFrameUploadMs=${Math.round(this.maxFrameUploadMs)} uploadQueue=${this.queue.size} queuePeak=${this.queue.peak} warmed=${this.queue.warmed} warmDeferred=${this.queue.deferred} queueMerged=${this.queue.merged} queueDropped=${this.queue.discarded}` +
             ` maxFrameUploads=${this.maxFrameUploads} maxUploadMs=${Math.round(this.maxUploadMs)}` +
             ` peakJsMiB=${peakJs} peakNativeMiB=${peakNative} peakExternalMiB=${peakExternal}` +
             ` peakCanvasMiB=${mib(mem.canvasPeakBytes)} bitmapBudgetMiB=${mib(this.bitmaps.budgetBytes)}` +
@@ -469,12 +498,13 @@ export class PerformanceControllerImpl implements PerformanceController {
             ` portraitHits=${this.bitmaps.portraitHits} portraitMisses=${this.bitmaps.portraitMisses} weakHits=${this.bitmaps.weakHits}` +
             ` pictureLoads=${this.pictures.switches} pictureLoadMaxMs=${Math.round(this.pictures.switchMaxMs)} sameTone=${this.pictures.equalTone}` +
             ` gpuTints=${this.pictures.gpu} mergedTints=${this.pictures.merged} rasterTints=${this.pictures.raster}` +
-            ` skinDeferred=${this.skins.deferred} skinPainted=${this.skins.painted} skinMerged=${this.skins.merged}` +
+            ` skinBytes=${this.skins.templateBytes} peakSkinBytes=${this.skins.peakTemplateBytes} skinRecycled=${this.skins.recycled} freshCanvas=${this.resources?.freshCanvas ?? 0} mapWindowBuilds=${this.skins.mapBuilds} mapWindowMaxMs=${Math.round(this.skins.mapBuildMaxMs)} emptyDeferred=${this.skins.emptyDeferred} cursorDeferred=${this.skins.cursorDeferred} mapSkinMerged=${this.skins.mapMerged} skinDeferred=${this.skins.deferred} skinPainted=${this.skins.painted} skinMerged=${this.skins.merged}` +
             ` pacedFrames=${this.mv.paced} queuedTicks=${this.mv.queued} maxTicks=${this.mv.maxTicks} directBlits=${this.mv.directBlits} emptyParts=${this.mv.emptyParts} idlePictures=${this.mv.idlePictures} tintSized=${this.mv.tintSized}` +
             ` commandCode=${this.commandCode} maxCommandMs=${Math.round(this.slowCommand)}` +
             ` worst[${this.worstDetail}] dialogueMs=${Math.round(this.longestDialogue)} dialogue[${this.dialogueDetail}]` +
             ` tickEndMs=${this.tickAt} gcEpochMs=${mem.gcEpochMs ?? 0} gcFrame=${mem.gcFrame ?? 0} gcType=${mem.gcType ?? 0} gcFlags=${mem.gcFlags ?? 0}` +
             ` gcNativeMiB=${mib(mem.gcBefore)}/${mib(mem.gcAfter)} gcJsMiB=${mib(mem.gcJsBefore)}/${mib(mem.gcJsAfter)}` +
+            ` playerFrame[${this.playerDetail}]` +
             ` tickFrame[${this.tickDetail}] worstSyncMs=${Math.round(this.worstSync)} worstLogicMs=${Math.round(this.worstLogic)} worstChangeMs=${Math.round(this.worstChange)} worstRenderMs=${Math.round(this.worstRender)}` +
             (typeof mem.gcTotalUs === 'number' ? ` gcCount=${mem.gcCount - previousGcCount} gcMs=${Math.round((mem.gcTotalUs - previousGcUs) / 1000)} sessionMaxGcMs=${Math.round(mem.gcMaxUs / 1000)}` : ''));
           previousGcUs = mem.gcTotalUs ?? 0;
@@ -484,9 +514,11 @@ export class PerformanceControllerImpl implements PerformanceController {
           if (this.vfs) this.vfs.prefetches = this.vfs.prefetchHits = 0;
           this.widthHits = this.widthMisses = 0;
           this.maxFrameUploadMs = 0;
+          this.mv.skipped = this.mv.prevented = this.queue.maxWarmMs = 0;
           this.queue.peak = this.queue.size;
           this.mv.paced = this.mv.maxTicks = this.mv.directBlits = this.mv.emptyParts = this.mv.idlePictures = this.mv.tintSized = 0;
           this.slowCommand = this.commandCode = this.maxLogicTick = 0;
+          this.playerPeak = 0; this.playerDetail = '';
           this.tickAt = 0;
           this.tickDetail = '';
           this.pictures.switches = this.pictures.switchMaxMs = this.pictures.equalTone = 0;

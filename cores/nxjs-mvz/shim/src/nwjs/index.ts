@@ -1,3 +1,4 @@
+import type { CaseInsensitiveVfsImpl } from '../vfs';
 import {
   dirnamePosix,
   getDefaultRuntimeFs,
@@ -44,7 +45,7 @@ export class NwjsSandboxShimImpl implements NwjsSandboxShim {
   private contentRoot = '';
   private saveRoot = '';
 
-  constructor(fs?: RuntimeFs) {
+  constructor(fs?: RuntimeFs, private readonly vfs?: CaseInsensitiveVfsImpl) {
     this.fs = fs ?? getDefaultRuntimeFs();
   }
 
@@ -69,17 +70,19 @@ export class NwjsSandboxShimImpl implements NwjsSandboxShim {
       rel = '';
     }
 
+    const original = joinPosix(this.contentRoot, rel);
+    const physical = this.vfs?.physicalPath(original) ?? original;
     const relLower = rel.toLowerCase();
     if (relLower === 'save' || relLower.startsWith('save/')) {
       return {
         writePath: joinPosix(this.saveRoot, rel),
-        readFallback: joinPosix(this.contentRoot, rel),
+        readFallback: physical,
       };
     }
 
     // Non-save path inside contentRoot: read-only from contentRoot
     return {
-      writePath: joinPosix(this.contentRoot, rel),
+      writePath: physical,
       readFallback: null,
     };
   }
@@ -202,9 +205,13 @@ export class NwjsSandboxShimImpl implements NwjsSandboxShim {
       readdirSync(target: string): string[] {
         const { writePath, readFallback } = self.resolvePath(target);
         const merged = new Set<string>();
-        for (const n of self.fs.readDirSync(writePath) ?? []) merged.add(n);
+        const contents = (path: string) => {
+          const names = self.fs.readDirSync(path) ?? [];
+          return self.isInsideSaveRoot(path) ? names : self.vfs?.directoryNames(path, names) ?? names;
+        };
+        for (const n of contents(writePath)) merged.add(n);
         if (readFallback) {
-          for (const n of self.fs.readDirSync(readFallback) ?? []) merged.add(n);
+          for (const n of contents(readFallback)) merged.add(n);
         }
         return [...merged];
       },

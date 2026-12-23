@@ -1,3 +1,6 @@
+import { FormBridge, clickControl, formOf } from './forms';
+import { installInputEvents, pointerType } from './input-events';
+import { normalizeStructDividers } from './plugin-parameters';
 import type { LaunchManifest } from '../types';
 import type { CaseInsensitiveVfsImpl } from '../vfs';
 
@@ -32,7 +35,7 @@ function installLargeCharCodeApply(): void {
       const length = Number(codes.length);
       const chunks: string[] = [];
       for (let i = 0; i < length; i += batch) {
-        chunks.push(Reflect.apply(convert, receiver, Array.prototype.slice.call(codes, i, i + batch)));
+        chunks.push(Reflect.apply(convert, receiver, codes instanceof Uint16Array ? codes.subarray(i, i + batch) : Array.prototype.slice.call(codes, i, i + batch)));
       }
       return chunks.join('');
     },
@@ -53,14 +56,15 @@ export class DomShimControllerImpl implements DomShimController {
   onImageReady?: (ms: number, shared: boolean, image: object) => void;
   onUpload?: (duration: number, direct: boolean, imageStatus?: number, bytes?: number) => void;
   private readonly vfs: CaseInsensitiveVfsImpl;
-  private onOpenSwkbd?: (initial: string, maxLen: number) => Promise<string | null>;
+  forms?: FormBridge;
+  private onOpenSwkbd?: (initial: string, maxLen: number, mode: number) => Promise<string | null>;
   /** Diagnostics channel writing into the per-game run log (guaranteed to
    * reach the SD card even when V8 console output is not redirected). */
   private runLog?: (line: string) => void;
 
   constructor(
     vfs: CaseInsensitiveVfsImpl,
-    onOpenSwkbd?: (initial: string, maxLen: number) => Promise<string | null>,
+    onOpenSwkbd?: (initial: string, maxLen: number, mode: number) => Promise<string | null>,
     runLog?: (line: string) => void,
   ) {
     this.vfs = vfs;
@@ -75,6 +79,13 @@ export class DomShimControllerImpl implements DomShimController {
     const self = this;
     const preferredRenderer = manifest.coreOptions?.mvz?.renderer ?? 'auto';
     const scr = g.screen;
+    installInputEvents(g, manifest.runtime.enableTouch);
+    if (manifest.runtime.enableSoftwareKeyboard && self.onOpenSwkbd) self.forms = new FormBridge(g, self.onOpenSwkbd, self.runLog);
+    let listenerErrors = 0;
+    function reportListener(type: string, err: unknown) {
+      if (++listenerErrors > 8) return;
+      try { self.runLog?.(`[WARN] listenerError type=${type} ${String(err).slice(0, 180)}`); } catch { /* diagnostics only */ }
+    }
 
     // MV gauge plugins can leave tabs in CSS colors. nx.js shares this class
     // across screen and offscreen gradients, but parses untrimmed strings.
@@ -158,24 +169,70 @@ export class DomShimControllerImpl implements DomShimController {
         const i = list.findIndex(l => l.fn === fn && l.capture === capture);
         if (i >= 0) list.splice(i, 1);
       }
-      dispatchEvent(ev: any): boolean {
+      private notifyListeners(ev: any, receiver: any, capture: boolean | undefined, stopped: () => boolean) {
         const list = this._listeners.get(ev.type);
-        if (!list?.length) return !ev.defaultPrevented;
-        try {
-          if (!ev.target) Object.defineProperty(ev, 'target', { value: this, configurable: true });
-          Object.defineProperty(ev, 'currentTarget', { value: this, configurable: true });
-        } catch { /* native event fields may be read-only */ }
+        if (!list) return;
         for (const l of list.slice()) {
-          if (!list.includes(l)) continue;
+          if (stopped()) break;
+          if ((capture !== undefined && capture !== l.capture) || !list.includes(l)) continue;
           if (l.once) this.removeEventListener(ev.type, l.fn, l.capture);
-          if (typeof l.fn === 'function') l.fn.call(this, ev);
-          else l.fn.handleEvent(ev);
+          try {
+            if (typeof l.fn === 'function') l.fn.call(receiver, ev);
+            else l.fn.handleEvent(ev);
+          } catch (error) { reportListener(ev.type, error); }
         }
+      }
+      dispatchEvent(ev: any): boolean {
+        if (!pointerType.test(ev.type)) {
+          try {
+            if (!ev.target) Object.defineProperty(ev, 'target', { value: this, configurable: true });
+            Object.defineProperty(ev, 'currentTarget', { value: this, configurable: true });
+          } catch { /* native event fields may be read-only */ }
+          this.notifyListeners(ev, this, undefined, () => false);
+          if (this instanceof ShimInputElement || this instanceof ShimFormElement) {
+            try { if ((this as any)['on' + ev.type]?.call(this, ev) === false) ev.preventDefault?.(); }
+            catch (error) { reportListener(ev.type, error); }
+          }
+          return !ev.defaultPrevented;
+        }
+        const path: ShimEventTarget[] = [this];
+        if (this !== windowTarget) {
+          for (let node = (this as any).parentNode; node && node !== mainDocument; node = node.parentNode) {
+            if (node instanceof ShimEventTarget) path.push(node);
+          }
+          if (mainDocument && (this as ShimEventTarget) !== mainDocument) path.push(mainDocument);
+          path.push(windowTarget);
+        }
+        const targetOf = (node: ShimEventTarget) => node === windowTarget ? g : node;
+        const set = (key: string, value: any) => Object.defineProperty(ev, key, { value, configurable: true, writable: true });
+        let stop = false, immediate = false;
+        const stopped = () => immediate;
+        set('target', targetOf(this));
+        set('composedPath', () => path.map(targetOf));
+        set('stopPropagation', () => { stop = true; });
+        set('stopImmediatePropagation', () => { stop = immediate = true; });
+        const visit = (node: ShimEventTarget, capture: boolean, phase: number) => {
+          set('currentTarget', targetOf(node)); set('eventPhase', phase);
+          node.notifyListeners(ev, targetOf(node), capture, stopped);
+          if (ev.cancelBubble) stop = true;
+        };
+        for (let i = path.length - 1; i > 0 && !stop; i--) visit(path[i], true, 1);
+        if (!stop) {
+          visit(this, true, 2);
+          if (!immediate) visit(this, false, 2);
+          if (!immediate && ev.type === 'click' && this instanceof ShimInputElement) {
+            try { if ((this as any).onclick?.call(this, ev) === false) ev.preventDefault(); }
+            catch (error) { reportListener(ev.type, error); }
+          }
+        }
+        if (ev.bubbles) for (let i = 1; i < path.length && !stop; i++) visit(path[i], false, 3);
+        set('currentTarget', null); set('eventPhase', 0);
         return !ev.defaultPrevented;
       }
     }
 
     // Log milestones for large plugin queues, without a synchronous SD write per file.
+    const pluginDecoder = new TextDecoder();
     let batchSize = 0;
     let mainDocument: ShimDocument | null = null;
     class ShimElement extends ShimEventTarget {
@@ -317,7 +374,10 @@ export class DomShimControllerImpl implements DomShimController {
                 if (batchSize > 1 && (remaining === batchSize || remaining === 1 || remaining % 32 === 0)) {
                   self.runLog?.(`[INFO] evaluating dynamic script ${child.src} remaining=${remaining}`);
                 }
-                evalClassicScript(new TextDecoder().decode(asset.bytes));
+                const code = pluginDecoder.decode(asset.bytes);
+                const repaired = normalizeStructDividers(g.PluginManager, child.src, code);
+                if (repaired) self.runLog?.(`[INFO] normalized struct dividers=${repaired} plugin=${child.src}`);
+                evalClassicScript(code);
               } catch (err) {
                 // Browsers report execution exceptions separately from resource-load errors.
                 const msg = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
@@ -341,6 +401,8 @@ export class DomShimControllerImpl implements DomShimController {
         return child;
       }
       removeChild(child: ShimElement): ShimElement {
+        const focused = this.ownerDocument?.activeElement;
+        if (focused && child.contains(focused)) focused.blur();
         this.children = this.children.filter((c) => c !== child);
         child.parentNode = null;
         return child;
@@ -383,6 +445,11 @@ export class DomShimControllerImpl implements DomShimController {
         if (k === 'id') this.id = '';
         if (k === 'class') this.className = '';
         if (k === 'src') this.src = '';
+        if (this instanceof ShimInputElement) {
+          if (k === 'disabled') this.disabled = false;
+          if (k === 'readonly') this.readOnly = false;
+          if (k === 'maxlength') this.maxLength = -1;
+        }
         if (k === 'checked' && this instanceof ShimInputElement) this.checked = false;
       }
       getElementsByClassName(name: string) {
@@ -406,7 +473,11 @@ export class DomShimControllerImpl implements DomShimController {
         if (k === 'class') this.className = v;
         if (k === 'src') this.src = v;
         if (this instanceof ShimInputElement) {
-          if (k === 'type') this.type = v;
+          if (k === 'type') this.type = v.toLowerCase();
+          if (k === 'maxlength' && /^\d+$/.test(v)) this.maxLength = Number(v);
+          if (k === 'inputmode') this.inputMode = v;
+          if (k === 'disabled') this.disabled = true;
+          if (k === 'readonly') this.readOnly = true;
           if (k === 'checked') this.checked = true;
           if (k === 'value') this.value = this.defaultValue = v;
         }
@@ -449,6 +520,7 @@ export class DomShimControllerImpl implements DomShimController {
         const doc = this.ownerDocument;
         if (doc?.activeElement === this) {
           doc.activeElement = doc.body;
+          if (this instanceof ShimInputElement) self.forms?.clear();
           this.dispatchEvent({ type: 'blur' });
         }
       }
@@ -514,7 +586,8 @@ export class DomShimControllerImpl implements DomShimController {
       lastScreenWidth = screenWidth; lastScreenHeight = screenHeight;
       lastMode = mode; lastInteger = integer;
       const fit = Math.min(screenWidth / width, screenHeight / height);
-      const scale = mode === 'native' ? 1 : integer && fit >= 1 ? Math.floor(fit) : fit;
+      if (screenWidth && screenHeight) self.runLog?.(`[INFO] viewport canvas=${width}x${height} screen=${screenWidth}x${screenHeight} mode=${mode} integer=${!!integer}`);
+      const scale = mode === 'native' ? 1 : integer && fit >= 2 ? Math.floor(fit) : fit;
       frameRect.x = mode === 'stretch' ? 0 : Math.floor((screenWidth - width * scale) / 2);
       frameRect.y = mode === 'stretch' ? 0 : Math.floor((screenHeight - height * scale) / 2);
       frameRect.scaleX = mode === 'stretch' ? screenWidth / width : scale;
@@ -532,6 +605,13 @@ export class DomShimControllerImpl implements DomShimController {
         super('CANVAS');
       }
 
+      get offsetLeft() { return this.getBoundingClientRect().left; }
+      get offsetTop() { return this.getBoundingClientRect().top; }
+      override getBoundingClientRect() {
+        if (this.id !== 'GameCanvas' && this.id !== 'gameCanvas' && this !== primaryWebglCanvas && this !== primary2dCanvas) return super.getBoundingClientRect();
+        const frame = screenFrame(this.width || 1, this.height || 1, scr?.width || 1280, scr?.height || 720);
+        return { left: frame.x, top: frame.y, width: Math.round(this.width * frame.scaleX), height: Math.round(this.height * frame.scaleY) };
+      }
       get width(): number {
         return this._width;
       }
@@ -586,7 +666,7 @@ export class DomShimControllerImpl implements DomShimController {
         if (wantsWebgl && preferredRenderer !== 'canvas2d' && scr) {
           const gl = scr.getContext('webgl2');
           if (gl) {
-            if (this.id === 'GameCanvas' || (this.parentNode !== null && !primaryWebglCanvas)) {
+            if ((this.id === 'GameCanvas' || this.id === 'gameCanvas') || (this.parentNode !== null && !primaryWebglCanvas)) {
               primaryWebglCanvas = this;
             }
             return wrapWebGL2Context(gl);
@@ -597,7 +677,7 @@ export class DomShimControllerImpl implements DomShimController {
 
         const native = this.ensureNativeSurface();
         const context = native?.getContext('2d');
-        const isMainScreenCanvas = this.id === 'GameCanvas' ||
+        const isMainScreenCanvas = (this.id === 'GameCanvas' || this.id === 'gameCanvas') ||
           (preferredRenderer === 'canvas2d' && this.parentNode !== null);
         if (context && isMainScreenCanvas && scr && !primaryWebglCanvas && !primary2dCanvas) {
           const screenContext = scr.getContext('2d');
@@ -731,12 +811,33 @@ export class DomShimControllerImpl implements DomShimController {
       return gl;
     }
 
+    let loggedLoadingWait = false;
     function wrap2dContext(nativeCtx: any): any {
       if (!nativeCtx || (nativeCtx as any).__nxrpgUnwrapped) return nativeCtx;
       const ctx = nativeCtx as any;
       if (typeof ctx.drawImage === 'function') {
         const origDrawImage = ctx.drawImage.bind(ctx);
-        ctx.drawImage = (src: any, ...rest: any[]) => origDrawImage(unwrapCanvasSource(src), ...rest);
+        ctx.drawImage = function (src: any, x: number, y: number, w: number, h: number, dx: number, dy: number, dw: number, dh: number) {
+          // MV repaints the loading overlay before async decode can finish.
+          // Like a browser, draw no pixels until this image generation is ready.
+          if (src instanceof ShimImage && (!src.complete || !src.nativeImg)) {
+            if (!loggedLoadingWait && src.src === 'img/system/Loading.png') {
+              loggedLoadingWait = true;
+              self.runLog?.('[INFO] loading image draw deferred');
+            }
+            return;
+          }
+          // Avoid a rest array and spread for every tile or window slice.
+          const source = unwrapCanvasSource(src);
+          switch (arguments.length) {
+            case 3: return origDrawImage(source, x, y);
+            case 5: return origDrawImage(source, x, y, w, h);
+            case 9: return origDrawImage(source, x, y, w, h, dx, dy, dw, dh);
+            default:
+              if (arguments.length) arguments[0] = source;
+              return origDrawImage.apply(null, arguments);
+          }
+        };
       }
       if (typeof ctx.createPattern === 'function') {
         const origCreatePattern = ctx.createPattern.bind(ctx);
@@ -772,27 +873,30 @@ export class DomShimControllerImpl implements DomShimController {
       return ctx;
     }
 
+    class ShimFormElement extends ShimElement {
+      requestSubmit(submitter?: ShimElement) {
+        this.dispatchEvent(Object.assign(new g.Event('submit', { cancelable:true }), {submitter}));
+      }
+      submit() { this.requestSubmit(); }
+    }
     class ShimInputElement extends ShimElement {
       value = '';
-      maxLength = 32;
+      maxLength = -1;
       type = 'text';
+      inputMode = '';
+      disabled = false;
+      readOnly = false;
       checked = false;
       defaultValue = '';
-      constructor(tag = 'input') {
-        super(tag);
-      }
+      get form() { return formOf(this) ?? null; }
+      click() { clickControl(this); }
       override focus(): void {
+        if (this.disabled) return;
         super.focus();
-        if (!manifest.runtime.enableSoftwareKeyboard || !self.onOpenSwkbd) return;
-        void self.onOpenSwkbd(this.value, this.maxLength).then((res) => {
-          if (res !== null) {
-            this.value = res;
-            this.dispatchEvent({ type: 'input', target: this });
-            this.dispatchEvent({ type: 'change', target: this });
-          }
-        });
+        if (this.ownerDocument?.activeElement === this) self.forms?.focus(this);
       }
     }
+    class ShimButtonElement extends ShimInputElement { override type = 'submit'; }
 
     const NativeImage = g.Image;
     // Only share in-flight local image loads. Blob URLs are owned by the
@@ -800,19 +904,34 @@ export class DomShimControllerImpl implements DomShimController {
     const pendingImages = new Map<string, Promise<any>>();
     // Limit outstanding reads + decodes together so slow decoders cannot
     // accumulate an unbounded queue of compressed buffers and blob URLs.
-    const waiting: Array<() => void> = [];
+    const waiting: Array<() => void> = [], critical: Array<() => void> = [];
+    let expedited = false;
     let activeImages = 0;
     function pumpImages() {
-      while (waiting.length && activeImages < (vfs.prefetchPaused ? 1 : 3)) {
+      while ((waiting.length || critical.length) && activeImages < (vfs.prefetchPaused ? 1 : 3)) {
         activeImages++;
-        waiting.shift()!();
+        expedited = critical.length > 0 && (!waiting.length || !expedited);
+        (expedited ? critical : waiting).shift()!();
       }
     }
+    const withDecodeSlot = (decode: () => Promise<any>, urgent = false) => {
+      const queued = performance.now();
+      const slot = new Promise<void>(resolve => {
+        (urgent ? critical : waiting).push(() => {
+          vfs.imageWaitMaxMs = Math.max(vfs.imageWaitMaxMs, performance.now() - queued);
+          resolve();
+        });
+        pumpImages();
+      });
+      return slot.then(decode).finally(() => { activeImages--; pumpImages(); });
+    };
     const loadImage = (url: string): Promise<any> => {
       const cached = pendingImages.get(url);
       if (cached) return cached;
-      const slot = new Promise<void>(resolve => { waiting.push(resolve); pumpImages(); });
-      const job = slot.then(() => vfs.readAssetAsync(url)).then(asset => {
+      const urgent = /(?:^|\/)img\/system\/(?:loading|window)\.png$/i.test(url);
+      let decoding = 0;
+      const job = withDecodeSlot(() => vfs.readAssetAsync(url).then(asset => {
+        decoding = performance.now();
         if (!asset) throw new Error(`Image not found: ${url}`);
         // Only transfer exclusive full reads. Shared adapters, views and
         // game-owned blob URLs retain their existing browser semantics.
@@ -837,10 +956,9 @@ export class DomShimControllerImpl implements DomShimController {
           image.onerror = (error: unknown) => { release(); reject(error); };
           try { image.src = objectUrl; } catch (error) { release(); reject(error); }
         });
-      }).finally(() => {
+      }), urgent).finally(() => {
+        if (decoding) vfs.decodeMaxMs = Math.max(vfs.decodeMaxMs, performance.now() - decoding);
         pendingImages.delete(url);
-        activeImages--;
-        pumpImages();
       });
       pendingImages.set(url, job);
       return job;
@@ -878,6 +996,7 @@ export class DomShimControllerImpl implements DomShimController {
         if (!val) return; // MV releases pooled images by assigning an empty src.
         const fail = (error: unknown) => {
           if (generation !== this.generation) return;
+          if (val === 'img/system/Loading.png') self.runLog?.(`[WARN] loading image failed: ${String(error).slice(0, 160)}`);
           this.onerror?.(error);
           this.dispatchEvent({ type: 'error' });
         };
@@ -893,6 +1012,7 @@ export class DomShimControllerImpl implements DomShimController {
           this.naturalWidth = img.width ?? img.naturalWidth ?? 0;
           this.naturalHeight = img.height ?? img.naturalHeight ?? 0;
           this.complete = true;
+          if (val === 'img/system/Loading.png') self.runLog?.(`[INFO] loading image ready ${this.naturalWidth}x${this.naturalHeight}`);
           this.onload?.();
           this.dispatchEvent({ type: 'load' });
         };
@@ -900,6 +1020,21 @@ export class DomShimControllerImpl implements DomShimController {
           const shared = pendingImages.has(val);
           void loadImage(val).then(img => ready(img, shared), fail);
           return;
+        }
+        // MV's own decrypter produces game-owned Blob URLs. Capture the
+        // Blob synchronously, never revoke it or detach the game's buffer.
+        if (val.startsWith('blob:') && typeof NativeImage.nxrpgBlob === 'function') {
+          const decode = NativeImage.nxrpgBlob(val);
+          if (decode) {
+            void withDecodeSlot(async () => {
+              if (generation !== this.generation) return null;
+              const then = performance.now();
+              try { return await decode(); }
+              finally { vfs.decodeMaxMs = Math.max(vfs.decodeMaxMs, performance.now() - then); }
+            })
+              .then(img => { if (img) { vfs.blobImages++; ready(img, false); } }, fail);
+            return;
+          }
         }
         const img = new NativeImage();
         let owned: string | undefined;
@@ -1346,6 +1481,8 @@ export class DomShimControllerImpl implements DomShimController {
           case 'video': return this.own(new ShimVideoElement());
           case 'audio': return this.own(new ShimAudioElement());
           case 'style': return this.own(new ShimStyleElement());
+          case 'form': return this.own(new ShimFormElement(t));
+          case 'button': return this.own(new ShimButtonElement(t));
           case 'input': case 'textarea': return this.own(new ShimInputElement(t));
           default: return this.own(new ShimElement(t));
         }
@@ -1376,14 +1513,17 @@ export class DomShimControllerImpl implements DomShimController {
     });
     g.self = g;
     const windowTarget = new ShimEventTarget();
-    if (typeof g.addEventListener !== 'function') {
-      g.addEventListener = windowTarget.addEventListener.bind(windowTarget);
-    }
-    if (typeof g.removeEventListener !== 'function') {
-      g.removeEventListener = windowTarget.removeEventListener.bind(windowTarget);
-    }
-    if (typeof g.dispatchEvent !== 'function') {
-      g.dispatchEvent = windowTarget.dispatchEvent.bind(windowTarget);
+    // nx.js has no DOM parent chain. Route only game pointer listeners to
+    // the shim, leaving lifecycle, keyboard and native screen events intact.
+    for (const method of ['addEventListener', 'removeEventListener', 'dispatchEvent'] as const) {
+      const original = g[method] && Object.hasOwn(g[method], '__nxrpgOriginal') ? g[method].__nxrpgOriginal : g[method];
+      const route = function (first: any, ...args: any[]) {
+        const type = method === 'dispatchEvent' ? first.type : first;
+        if (!original || pointerType.test(type)) return (windowTarget[method] as any)(first, ...args);
+        return original.call(g, first, ...args);
+      };
+      Object.assign(route, { __nxrpgOriginal: original });
+      g[method] = route;
     }
     if (!g.history) {
       g.history = {
@@ -1496,9 +1636,23 @@ export class DomShimControllerImpl implements DomShimController {
     g.HTMLCanvasElement = ShimCanvas;
     g.HTMLImageElement = ShimImage;
     g.HTMLMediaElement = ShimMediaElement;
+    // Recorder plugins probe codecs at boot, even when capture is never used.
+    if (g.MediaRecorder == null) {
+      g.MediaRecorder = class MediaRecorder {
+        static isTypeSupported(_mime: string): boolean { return false; }
+        constructor() {
+          const error = new Error('Media recording is unavailable');
+          error.name = 'NotSupportedError';
+          throw error;
+        }
+      };
+    }
     g.HTMLVideoElement = ShimVideoElement;
     g.HTMLAudioElement = ShimAudioElement;
     g.Element = g.Element ?? ShimElement;
+    g.HTMLInputElement = ShimInputElement;
+    g.HTMLButtonElement = ShimButtonElement;
+    g.HTMLFormElement = ShimFormElement;
     g.HTMLElement = g.HTMLElement ?? ShimElement;
     g.Node = g.Node ?? ShimElement;
     g.innerWidth = scr?.width ?? 1280;
@@ -1572,6 +1726,8 @@ export class DomShimControllerImpl implements DomShimController {
       }
       const code = new TextDecoder().decode(scriptAsset.bytes);
       try {
+        const repaired = normalizeStructDividers(g.PluginManager, scriptRel, code);
+        if (repaired) this.runLog?.(`[INFO] normalized struct dividers=${repaired} plugin=${scriptRel}`);
         const evalFn = (this as any)._evalClassicScript as ((c: string) => void) | undefined;
         if (evalFn) {
           evalFn(code);

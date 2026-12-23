@@ -1,0 +1,436 @@
+--- a/packages/runtime/src/$.ts
++++ b/packages/runtime/src/$.ts
+@@ -516,7 +516,7 @@
+ 	irsSensorUpdate(s: IRSensor): boolean;
+ 
+ 	// memory.c
+-	memoryUsage(): MemoryUsage;
++	memoryUsage(sampleFrames?: boolean): MemoryUsage;
+ 
+ 	// main.c
+ 	argv: string[];
+--- a/packages/runtime/src/image.ts
++++ b/packages/runtime/src/image.ts
+@@ -1,6 +1,6 @@
+ import { $ } from './$';
+ import { createInternal, def, proto } from './utils';
+-import { URL } from './polyfills/url';
++import { URL, objectUrls } from './polyfills/url';
+ import { Event, ErrorEvent } from './polyfills/event';
+ import { EventTarget } from './polyfills/event-target';
+ import type { CanvasRenderingContext2D } from './canvas/canvas-rendering-context-2d';
+@@ -39,6 +39,14 @@
+ export class Image extends EventTarget {
+ 	// Consume a private VFS buffer. Never expose the decoder's working
+ 	// store while its native worker reads it. Older V8 can copy instead.
++	static nxrpgBlob(url: string) {
++		// Snapshot the Blob before a caller can revoke the URL. The bytes
++		// remain private to the decoder; do not detach the caller's buffers.
++		const blob = objectUrls.get(url);
++		if (!blob) return undefined;
++		return async () => Image.nxrpgDecode(await blob.arrayBuffer());
++	}
++
+ 	static async nxrpgDecode(input: ArrayBuffer): Promise<Image> {
+ 		const bytes = typeof input.transfer === 'function' ? input.transfer() : input.slice(0);
+ 		const image = new Image();
+--- a/packages/runtime/src/switch/index.ts
++++ b/packages/runtime/src/switch/index.ts
+@@ -446,6 +446,6 @@
+  * console.log(`Heap limit: ${mem.heapSizeLimit} bytes`);
+  * ```
+  */
+-export function memoryUsage(): MemoryUsage {
+-	return $.memoryUsage();
+-}
++export function memoryUsage(sampleFrames = false): MemoryUsage {
++	return $.memoryUsage(sampleFrames);
++}
+--- a/source/async.cc
++++ b/source/async.cc
+@@ -1,3 +1,4 @@
++#include "rpg_frames.h"
+ #include "async.h"
+ #include "error.h"
+ #include <malloc.h>
+@@ -26,7 +27,7 @@
+ // loop to start the next op. mallinfo() is cheap but not free, so only sample
+ // it every few ops.
+ static void nx_async_relieve_native_pressure(Isolate *iso) {
+-	size_t total = (size_t)(fake_heap_end - fake_heap_start);
++	size_t total = rpg_capacity();
+ 	if (total == 0)
+ 		return;
+ 	// Sampled on EVERY async completion. mallinfo() is a cheap arena walk
+--- a/source/main.cc
++++ b/source/main.cc
+@@ -1,4 +1,5 @@
+ #include <errno.h>
++#include "rpg_frames.h"
+ #include <malloc.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -144,7 +145,7 @@
+ 	        kind, location ? location : "?", detail ? detail : "",
+ 	        (size_t)mi.uordblks / 1024, (size_t)mi.fordblks / 1024,
+ 	        (size_t)mi.arena / 1024,
+-	        (size_t)(fake_heap_end - fake_heap_start) / 1024);
++	        rpg_capacity() / 1024);
+ 	fflush(stderr);
+ 	// NOT abort(): exit() runs the libnx exit path (back to hbloader). But in
+ 	// applet mode hbmenu resumes in this same host process, so first release the
+@@ -1513,6 +1514,9 @@
+ 	// only a few MiB free in application mode (the large grant is reported as
+ 	// reserved/used), which would wrongly pick the tight-memory path and run
+ 	// jitless even though there is plenty of room for full JIT + GPU.
++	fprintf(stderr, "[heap] mode=%s committed=%zu MiB capacity=%zu MiB\n",
++	        envHasHeapOverride() ? "loader" : rpg_dynamic() ? "grow" : "fixed",
++	        rpg_committed() >> 20, rpg_capacity() >> 20);
+ 	u64 mem_total = 0, mem_used = 0;
+ 	svcGetInfo(&mem_total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
+ 	svcGetInfo(&mem_used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+@@ -2077,7 +2081,10 @@
+ 			const uint64_t idle_start_ns = uv_hrtime();
+ 			if (!nx_ctx->had_error && !nx_ctx->frame_handler.IsEmpty() &&
+ 			    idle_start_ns - frame_start_ns < 10000000ULL) {
+-				platform::RunIdleTasks(platform.get(), iso, 0.00075);
++				// Give incremental work more room only on lightly loaded frames.
++				const bool pressure = nx_images + nx_rasters >= (192u << 20);
++				if (pressure) ++rpg_idle_pressure;
++				platform::RunIdleTasks(platform.get(), iso, pressure ? 0.002 : 0.00075);
+ 				const size_t spent = (uv_hrtime() - idle_start_ns) / 1000;
+ 				++nx_idle_slices;
+ 				nx_idle_us += spent;
+@@ -2112,7 +2119,7 @@
+ 						       js_fb_width * js_fb_height * 4);
+ 						if (nxrpg_show_fps) {
+ 							static nxrpg::FpsOverlay overlay;
+-							overlay.draw(js_fb_width, js_fb_height, [fb, stride](int x, int y, int w, int h, bool white) {
++							overlay.drawMemory(rpg_heap_mib, rpg_image_mib, rpg_pcm_mib, js_fb_width, js_fb_height, [fb, stride](int x, int y, int w, int h, bool white) {
+ 								for (int row = y; row < y + h; ++row) {
+ 									auto *pixels = reinterpret_cast<uint32_t *>(fb + row * stride);
+ 									for (int col = x; col < x + w; ++col)
+@@ -2121,6 +2128,7 @@
+ 							});
+ 						}
+ 						framebufferEnd(framebuffer);
++						rpg_present();
+ 					}
+ 				}
+ 			}
+--- a/source/memory.cc
++++ b/source/memory.cc
+@@ -1,4 +1,5 @@
+ #include "types.h"
++#include "rpg_frames.h"
+ #include <malloc.h>
+ #include <chrono>
+ #include "native_budget.h"
+@@ -107,7 +108,15 @@
+ 	// malloc capacity; nativeHeapUsed/nativeHeapFree reflect the allocator's
+ 	// current arena (the arena can still grow until total is reached).
+ 	struct mallinfo mi = mallinfo();
+-	set("nativeHeapTotal", (size_t)(fake_heap_end - fake_heap_start));
++	set("nativeHeapTotal", rpg_capacity());
++	set("heapCommitted", rpg_committed());
++	set("heapDynamic", rpg_dynamic());
++	set("heapGrowths", rpg_growths());
++	set("heapFailures", rpg_failures());
++	set("partialUploads", rpg_sliced_uploads);
++	set("savedRowBytes", rpg_saved_rows_bytes);
++	set("pressureIdle", rpg_idle_pressure);
++	if (info[0]->IsTrue()) rpg_frames.report(set);
+ 	set("nativeHeapArena", (size_t)mi.arena);
+ 	set("nativeHeapUsed", (size_t)mi.uordblks);
+ 	set("nativeHeapFree", (size_t)mi.fordblks);
+@@ -144,9 +153,13 @@
+ 	if (shutdown) return;
+ 	static unsigned frames = 0;
+ 	if (++frames % 12 && delta < (8 << 20)) return;
+-	const size_t total = fake_heap_end - fake_heap_start;
++	const size_t total = rpg_capacity();
+ 	if (!total) return;
+-	const size_t pct = size_t(mallinfo().uordblks) * 100 / total;
++	const size_t used = size_t(mallinfo().uordblks);
++	rpg_heap_mib = used >> 20;
++	rpg_image_mib = nx_images >> 20;
++	rpg_pcm_mib = nx_pcm.load() >> 20;
++	const size_t pct = used * 100 / total;
+ 	const int level = pct >= 89 ? 3 : pct >= 80 ? 2 : pct >= 68 ? 1 : 0;
+ 	const auto now = Clock::now();
+ 	if (level && (level > prior || last == Clock::time_point::min() ||
+--- /dev/null
++++ b/source/rpg_frames.h
+@@ -0,0 +1,48 @@
++#pragma once
++#include <algorithm>
++#include <chrono>
++#include <cstdint>
++#include <cstddef>
++
++// Main thread only. Successful presents, independent of JS ticks and HUD.
++struct RpgFrames {
++    uint64_t last = 0, elapsed = 0;
++    unsigned count = 0, samples = 0, slow = 0, gaps = 0;
++    uint32_t us[8192]{};
++    void record(uint64_t now) {
++        ++count;
++        const auto dt = now - last;
++        const auto prior = last;
++        last = now;
++        if (!prior || !dt) return;
++        if (dt >= 2000000) { ++gaps; return; }
++        elapsed += dt;
++        if (dt > 25000) ++slow;
++        us[samples++ % 8192] = uint32_t(dt);
++    }
++    template<class Set> void report(Set set) {
++        const unsigned n = std::min(samples, 8192u);
++        std::sort(us, us+n);
++        const auto percentile = [&](unsigned p) { return n ? us[(n*p+99)/100-1] : 0u; };
++        const unsigned tail = (n+99)/100;
++        uint64_t sum = 0;
++        for (unsigned i = n-tail; i<n; ++i) sum += us[i];
++        set("presents",count); set("presentSamples",n); set("presentSlow",slow);
++        set("presentGaps",gaps); set("presentP95Us",percentile(95)); set("presentP99Us",percentile(99));
++        set("presentLow100",sum ? 100000000ull*tail/sum : 0);
++        set("presentFps100",elapsed ? 100000000ull*samples/elapsed : 0);
++        elapsed = count = samples = slow = gaps = 0;
++    }
++};
++inline RpgFrames rpg_frames;
++inline void rpg_present() {
++    rpg_frames.record(std::chrono::duration_cast<std::chrono::microseconds>(
++        std::chrono::steady_clock::now().time_since_epoch()).count());
++}
++inline unsigned rpg_heap_mib, rpg_image_mib, rpg_pcm_mib;
++inline size_t rpg_saved_rows_bytes, rpg_sliced_uploads, rpg_idle_pressure;
++size_t rpg_capacity();
++size_t rpg_committed();
++unsigned rpg_growths();
++unsigned rpg_failures();
++bool rpg_dynamic();
+--- /dev/null
++++ b/source/rpg_heap.cc
+@@ -0,0 +1,79 @@
++#include <switch.h>
++#include <reent.h>
++#include <errno.h>
++#include <atomic>
++#include <stdint.h>
++
++extern "C" char *fake_heap_start, *fake_heap_end;
++namespace {
++constexpr size_t unit = 2u << 20;
++constexpr size_t chunk = 32u << 20;
++uintptr_t base, cursor, floor_addr;
++size_t capacity;
++std::atomic<size_t> mapped{0};
++std::atomic<unsigned> grows{0}, failures{0};
++bool dynamic_heap;
++}
++size_t rpg_capacity() { return capacity; }
++size_t rpg_committed() { return mapped.load(); }
++unsigned rpg_growths() { return grows.load(); }
++unsigned rpg_failures() { return failures.load(); }
++bool rpg_dynamic() { return dynamic_heap; }
++
++// Strong replacements for libnx's weak initheap and libsysbase's weak
++// _sbrk_r. Loader-owned memory can include live loader data outside the
++// grant. Never resize it or change the memory regime of an applet.
++extern "C" void __libnx_initheap() {
++    void *start = nullptr;
++    size_t initial;
++    if (envHasHeapOverride()) {
++        start = envGetHeapOverrideAddr();
++        initial = capacity = envGetHeapOverrideSize();
++    } else {
++        u64 total = 0, used = 0;
++        svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
++        svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
++        capacity = total > used + unit ? (total - used - unit) & ~(unit - 1) : 0;
++        if (!capacity) capacity = 512u << 20;
++        dynamic_heap = total > (1ull << 30) && capacity > chunk;
++        initial = dynamic_heap ? chunk : capacity;
++        if (R_FAILED(svcSetHeapSize(&start, initial)))
++            diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_HeapAllocFailed));
++    }
++    base = uintptr_t(start);
++    mapped.store(initial);
++    fake_heap_start = static_cast<char *>(start);
++    fake_heap_end = fake_heap_start + initial;
++}
++
++// Called under newlib's malloc lock. No logging, malloc, or V8 calls here.
++// argvSetup can advance fake_heap_start after initheap, before first use.
++extern "C" void *_sbrk_r(struct _reent *r, ptrdiff_t delta) {
++    if (!cursor) floor_addr = cursor = uintptr_t(fake_heap_start);
++    auto fail = [r]() -> void * { r->_errno = ENOMEM; return (void *)-1; };
++    if (delta < 0 ? (size_t(0) - size_t(delta) > cursor - floor_addr)
++                  : (size_t(delta) > capacity - (cursor - base))) return fail();
++    const uintptr_t next = cursor + delta;
++    const size_t required = next - base;
++    if (required > mapped.load()) {
++        if (!dynamic_heap) return fail();
++        size_t target = (required + chunk - 1) & ~(chunk - 1);
++        if (target > capacity) target = capacity;
++        void *p = nullptr;
++        if (R_FAILED(svcSetHeapSize(&p, target))) {
++            const size_t minimum = (required + unit - 1) & ~(unit - 1);
++            if (minimum == target || R_FAILED(svcSetHeapSize(&p, minimum))) {
++                ++failures;
++                return fail();
++            }
++            target = minimum;
++        }
++        if (uintptr_t(p) != base) diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_HeapAllocFailed));
++        fake_heap_end = reinterpret_cast<char *>(base + target);
++        mapped.store(target);
++        ++grows;
++    }
++    auto *previous = reinterpret_cast<void *>(cursor);
++    cursor = next;
++    return previous;
++}
+--- a/source/skia_gpu.cc
++++ b/source/skia_gpu.cc
+@@ -1,3 +1,4 @@
++#include "rpg_frames.h"
+ #include "skia_gpu.h"
+ #include "nxrpg_fps_overlay.hpp"
+ 
+@@ -199,7 +200,7 @@
+ 	}
+ 	if (nxrpg_show_fps) {
+ 		static nxrpg::FpsOverlay overlay;
+-		overlay.draw(s_w, s_h, [](int x, int y, int w, int h, bool white) {
++		overlay.drawMemory(rpg_heap_mib, rpg_image_mib, rpg_pcm_mib, s_w, s_h, [](int x, int y, int w, int h, bool white) {
+ 			SkPaint paint;
+ 			paint.setColor(white ? SK_ColorWHITE : SK_ColorBLACK);
+ 			s_fbo->getCanvas()->drawRect(SkRect::MakeXYWH(x, y, w, h), paint);
+@@ -207,7 +208,7 @@
+ 	}
+ 	s_gr->flush(s_fbo.get());
+ 	s_gr->submit();
+-	eglSwapBuffers(s_dpy, s_surf);
++	if (eglSwapBuffers(s_dpy, s_surf)) rpg_present();
+ }
+ 
+ void nx_skia_gpu_screen_exit(void) {
+--- a/source/webgl.cc
++++ b/source/webgl.cc
+@@ -22,6 +22,8 @@
+  *   - Uploads/readbacks are size-validated against the source/destination
+  *     view so a short buffer can't make the driver read/write out of bounds.
+  */
++#include "rpg_frames.h"
++#include <arm_neon.h>
+ #include "webgl.h"
+ #include "image.h"
+ #include "canvas.h"
+@@ -90,7 +92,13 @@
+ 	GLuint id = 0;
+ 	uint64_t serial = 0;
+ };
++struct RasterSnapshot {
++	std::unique_ptr<uint8_t, decltype(&free)> pixels{nullptr, free};
++	GLuint id = 0;
++	uint32_t width = 0, height = 0;
++};
+ struct WebGLState {
++	RasterSnapshot recent[2];
+ 	UploadStamp uploads[512]{};
+ 	EGLDisplay dpy = EGL_NO_DISPLAY;
+ 	EGLSurface surf = EGL_NO_SURFACE;
+@@ -1171,26 +1179,64 @@
+ 		src = static_cast<const uint8_t *>(pm.addr());
+ 	}
+ 	if (!src) return;
+-	std::unique_ptr<uint8_t, decltype(&free)> rgba(
+-	    static_cast<uint8_t *>(malloc(img->decoded_bytes)), free);
++	// Two bounded snapshots for repeatedly updated MV window canvases.
++	// Only a successful full definition establishes a valid baseline. The
++	// existing texture invalidation table also fences these snapshots.
++	const size_t stride = size_t(img->width) * 4;
++	auto &cache = st->recent[GLuint(id) % 2];
++	const bool track = img == &raster && stamp.id == GLuint(id) &&
++	    img->decoded_bytes >= 65536 && img->decoded_bytes <= 2*1024*1024;
++	const bool compare = track && sub && stamp.serial == UINT64_MAX &&
++	    cache.id == GLuint(id) && cache.pixels && cache.width == img->width && cache.height == img->height;
++	size_t top = 0, bottom = img->height;
++	if (compare) {
++		auto same = [&](size_t row) { return !memcmp(src + row*stride, cache.pixels.get() + row*stride, stride); };
++		while (top < bottom && same(top)) ++top;
++		if (top == bottom) { info.GetReturnValue().Set(2); return; }
++		while (bottom > top && same(bottom-1)) --bottom;
++	}
++	const size_t bytes = stride*(bottom-top);
++	std::unique_ptr<uint8_t, decltype(&free)> rgba(static_cast<uint8_t *>(malloc(bytes)), free);
+ 	if (!rgba) return;
+ 	auto *dst = rgba.get();
+-	for (size_t i = 0; i < img->decoded_bytes; i += 4) {
+-		dst[i] = src[i + 2];
+-		dst[i + 1] = src[i + 1];
+-		dst[i + 2] = src[i];
+-		dst[i + 3] = src[i + 3];
++	const auto *input = src + top*stride;
++	size_t i = 0;
++	for (; i+64 <= bytes; i+=64) {
++		auto v = vld4q_u8(input+i);
++		auto blue = v.val[0]; v.val[0] = v.val[2]; v.val[2] = blue;
++		vst4q_u8(dst+i, v);
++	}
++	for (; i < bytes; i+=4) {
++		dst[i] = input[i+2]; dst[i+1] = input[i+1];
++		dst[i+2] = input[i]; dst[i+3] = input[i+3];
+ 	}
+ 	stamp.serial = 0;
+ 	if (sub)
+-		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, img->width, img->height,
++		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, GLint(top), img->width, GLsizei(bottom-top),
+ 		                GL_RGBA, GL_UNSIGNED_BYTE, dst);
+ 	else
+ 		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, img->width, img->height, 0,
+ 		             GL_RGBA, GL_UNSIGNED_BYTE, dst);
+ 	// Only a successful full definition proves the allocated extent. Leave
+ 	// ordinary GL errors visible through the existing WebGL error queue.
+-	if (img->pixel_serial && !sub && stamp.id == GLuint(id) && st->synthetic_error == GL_NO_ERROR) {
++	if (track && (!sub || compare) && st->synthetic_error == GL_NO_ERROR) {
++		const GLenum err = glGetError();
++		if (err != GL_NO_ERROR) record_error(err);
++		else {
++			if (!compare) {
++				cache.pixels.reset(static_cast<uint8_t *>(malloc(bytes)));
++				cache.id = GLuint(id); cache.width = img->width; cache.height = img->height;
++			}
++			if (cache.pixels) {
++				memcpy(cache.pixels.get()+top*stride, input, bytes);
++				stamp.serial = UINT64_MAX;
++				if (bytes < img->decoded_bytes) {
++					++rpg_sliced_uploads;
++					rpg_saved_rows_bytes += img->decoded_bytes - bytes;
++				}
++			}
++		}
++	} else if (img->pixel_serial && !sub && stamp.id == GLuint(id) && st->synthetic_error == GL_NO_ERROR) {
+ 		GLenum err = glGetError();
+ 		if (err == GL_NO_ERROR) stamp.serial = img->pixel_serial;
+ 		else record_error(err);
+@@ -2989,7 +3035,7 @@
+ 			glDrawBuffers(1, &back);
+ 			glEnable(GL_SCISSOR_TEST);
+ 			glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+-			overlay.draw(st->width, st->height, [](int x, int y, int w, int h, bool white) {
++			overlay.drawMemory(rpg_heap_mib, rpg_image_mib, rpg_pcm_mib, st->width, st->height, [](int x, int y, int w, int h, bool white) {
+ 				glScissor(x, st->height - y - h, w, h);
+ 				const GLfloat color = white ? 1.f : 0.f;
+ 				const GLfloat rgba[] = {color, color, color, 1.f};
+@@ -3002,7 +3048,7 @@
+ 			glScissor(scissor[0], scissor[1], scissor[2], scissor[3]);
+ 			if (!scissorEnabled) glDisable(GL_SCISSOR_TEST);
+ 		}
+-		eglSwapBuffers(st->dpy, st->surf);
++		if (eglSwapBuffers(st->dpy, st->surf)) rpg_present();
+ 		st->dirty = false;
+ 	} else {
+ 		// Nothing new to present: sleep ~1 vblank so the main loop doesn't

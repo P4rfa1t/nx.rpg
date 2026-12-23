@@ -1,0 +1,46 @@
+diff --git a/Makefile b/Makefile
+--- a/Makefile
++++ b/Makefile
+@@ -91,6 +91,7 @@
+ 
+ ASFLAGS	:=	-g $(ARCH)
+ LDFLAGS	=	-specs=${DEVKITPRO}/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
++LDFLAGS += -Wl,--wrap=open,--wrap=fopen
+ 
+ # V8 static libs must be linked in a --start-group (circular refs). The patched
+ # archive in $(BUILD) (libc-horizon symbols weakened) takes precedence via -L.
+diff --git a/source/nxrpg_log_paths.c b/source/nxrpg_log_paths.c
+new file mode 100644
+--- /dev/null
++++ b/source/nxrpg_log_paths.c
+@@ -0,0 +1,30 @@
++// switch-v8 has two fixed SD paths independent of the nx.js logger.
++// Avoid allocations in the crash handler and forward unrelated calls unchanged.
++#include <fcntl.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <string.h>
++
++extern int __real_open(const char *, int, ...);
++extern FILE *__real_fopen(const char *, const char *);
++
++static const char *log_path(const char *path) {
++    if (path && strcmp(path, "sdmc:/hello-v8-fatal.log") == 0)
++        return "sdmc:/switch/nx.rpg/logs/v8-fatal.log";
++    if (path && strcmp(path, "sdmc:/hello-v8-mman.log") == 0)
++        return "sdmc:/switch/nx.rpg/logs/v8-mman.log";
++    return path;
++}
++
++int __wrap_open(const char *path, int flags, ...) {
++    if (!(flags & O_CREAT)) return __real_open(log_path(path), flags);
++    va_list args;
++    va_start(args, flags);
++    int mode = va_arg(args, int);
++    va_end(args);
++    return __real_open(log_path(path), flags, mode);
++}
++
++FILE *__wrap_fopen(const char *path, const char *mode) {
++    return __real_fopen(log_path(path), mode);
++}

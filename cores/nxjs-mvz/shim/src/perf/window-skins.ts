@@ -7,11 +7,23 @@ export class WindowSkins {
   paletteHits = 0;
   reusedContents = 0;
   skinHits = 0;
+  templateBytes = 0;
+  peakTemplateBytes = 0;
+  recycled = 0;
+  private clearTemplates() {
+    this.templates.clear();
+    this.templateBytes = 0;
+  }
+  mapBuilds = 0;
+  mapBuildMaxMs = 0;
+  mapMerged = 0;
+  cursorDeferred = 0;
+  emptyDeferred = 0;
   private templates = new Map<string, any>();
   private pause = false;
   pressure(high: boolean) {
     this.pause = high;
-    if (high) this.templates.clear();
+    if (high) this.clearTemplates();
   }
 
   install(g: any) {
@@ -20,6 +32,21 @@ export class WindowSkins {
     if (!w?.updateTransform || !base?.initialize || !bitmap?.get || !bitmap.set || !g.Scene_Map) return;
     const init = base.initialize, transform = w.updateTransform;
     const isMenu = () => g.Scene_MenuBase && g.SceneManager?._scene instanceof g.Scene_MenuBase;
+    const isMap = () => g.SceneManager?._scene instanceof g.Scene_Map;
+    let buildingMap = 0;
+    const map = g.Scene_Map.prototype, build = map.createAllWindows;
+    const stats = this;
+    // Subclasses often resize again after Window_Base.initialize returns.
+    // Keep decorations lazy until read or displayed, including those resizes.
+    if (typeof build === 'function') map.createAllWindows = function () {
+      const start = performance.now();
+      buildingMap++;
+      try { return build.apply(this, arguments); } finally {
+        buildingMap--;
+        stats.mapBuilds++;
+        stats.mapBuildMaxMs = Math.max(stats.mapBuildMaxMs, performance.now() - start);
+      }
+    };
     // Keep only private render templates, never window objects or handlers.
     // Track writes to an already materialized skin independently of its URL.
     const templates = this.templates;
@@ -50,7 +77,7 @@ export class WindowSkins {
         revision = canvas.resizeSerial + version.writes;
       }
       if (lastSkin?.deref() !== source || lastRevision !== revision) {
-        palette.clear(); templates.clear(); admitted.clear();
+        palette.clear(); stats.clearTemplates(); admitted.clear();
         lastSkin = new WeakRef(source); lastRevision = revision;
       }
       return true;
@@ -59,7 +86,7 @@ export class WindowSkins {
     if (typeof colors === 'function' && /return this.windowskin.getPixel/.test(String(colors))) {
       base.textColor = function (n: number) {
         const skin = this.windowskin;
-        if (!isMenu() || !syncSkin(skin) || !Number.isInteger(n) || n < 0 || n >= 32) {
+        if ((!isMenu() && !isMap()) || !syncSkin(skin) || !Number.isInteger(n) || n < 0 || n >= 32) {
           return colors.apply(this, arguments);
         }
         if (palette.has(n)) { stats.paletteHits++; return palette.get(n); }
@@ -78,7 +105,7 @@ export class WindowSkins {
       const initialize = cmd.initialize, create = cmd.createContents;
       const fresh = new WeakMap<object, any>();
       cmd.initialize = function () {
-        if (!isMenu()) return initialize.apply(this, arguments);
+        if (!isMenu() && !(buildingMap && isMap())) return initialize.apply(this, arguments);
         fresh.set(this, null);
         try { return initialize.apply(this, arguments); } finally { fresh.delete(this); }
       };
@@ -96,12 +123,45 @@ export class WindowSkins {
     }
     const constructing = new WeakSet<object>();
     const pending = new WeakMap<object, () => void>();
-    const stats = this;
     base.initialize = function () {
-      if (!(g.SceneManager?._scene instanceof g.Scene_Map) && !isMenu()) return init.apply(this, arguments);
+      if (!isMap() && !isMenu()) return init.apply(this, arguments);
       constructing.add(this);
       try { return init.apply(this, arguments); } finally { constructing.delete(this); }
     };
+    // Stock MV creates a new cursor bitmap even for an empty selection on
+    // every resize. Preserve plugin reads while avoiding unused allocations.
+    const cursor = w._refreshCursor;
+    const cursorBody = stock(cursor);
+    if (cursorBody.startsWith('function(){varpad=this._padding;') &&
+        cursorBody.includes('varbitmap=newBitmap(w2,h2);this._windowCursorSprite.bitmap=bitmap;') &&
+        cursorBody.includes('if(w>0&&h>0&&this._windowskin)')) {
+      w._refreshCursor = function () {
+        const sprite = this._windowCursorSprite;
+        const empty = this._cursorRect?.width === 0 && this._cursorRect?.height === 0;
+        if (sprite && pending.has(sprite)) {
+          pending.delete(sprite);
+          delete sprite.bitmap;
+        }
+        if (!empty || !(buildingMap || constructing.has(this)) || !sprite || sprite._bitmap ||
+            Object.hasOwn(sprite, 'bitmap') || !Object.isExtensible(sprite) ||
+            Object.getPrototypeOf(sprite) !== g.Sprite.prototype) return cursor.apply(this, arguments);
+        sprite.setFrame(0, 0, 0, 0);
+        sprite.move(Math.max(this._cursorRect.x + this._padding - this.origin.x, this._padding),
+          Math.max(this._cursorRect.y + this._padding - this.origin.y, this._padding));
+        const paint = () => {
+          if (!pending.delete(sprite)) return;
+          delete sprite.bitmap;
+          if (!sprite._destroyed && this._windowCursorSprite === sprite) cursor.call(this);
+        };
+        Object.defineProperty(sprite, 'bitmap', {
+          configurable: true,
+          get() { paint(); return bitmap.get!.call(sprite); },
+          set(value) { pending.delete(sprite); delete sprite.bitmap; bitmap.set!.call(sprite, value); },
+        });
+        pending.set(sprite, paint);
+        stats.cursorDeferred++;
+      };
+    }
     for (const [key, field] of [['_refreshBack', '_windowBackSprite'], ['_refreshFrame', '_windowFrameSprite']]) {
       const refresh = w[key];
       if (typeof refresh !== 'function') continue;
@@ -110,13 +170,19 @@ export class WindowSkins {
           !text.includes('bitmap.blt(') || !text.startsWith('function(){var')) continue;
       w[key] = function () {
         const sprite = this[field];
+        // A cached windowskin can fire its load callback before move().
+        // Its zero-size decorations are superseded by the first real layout.
+        const empty = buildingMap && this._width === 0 && this._height === 0 && !sprite?._bitmap;
         if (sprite && pending.has(sprite)) {
+          stats.merged++;
+          if (buildingMap) stats.mapMerged++;
+          // Pending paint reads the final geometry and tone on demand.
+          if ((buildingMap || constructing.has(this)) && this._width > 0 && this._height > 0 && this._windowskin?.isReady?.()) return;
           pending.delete(sprite);
           delete sprite.bitmap;
-          stats.merged++;
         }
-        if (!constructing.has(this) || !sprite || this[key] !== w[key] || !this._windowskin?.isReady?.() ||
-            this._width <= 0 || this._height <= 0 || Object.hasOwn(sprite, 'bitmap') ||
+        if ((!constructing.has(this) && !(buildingMap && isMap())) || !sprite || this[key] !== w[key] || !this._windowskin?.isReady?.() ||
+            (!empty && (this._width <= 0 || this._height <= 0)) || Object.hasOwn(sprite, 'bitmap') ||
             Object.getPrototypeOf(sprite) !== g.Sprite.prototype || !Object.isExtensible(sprite)) {
           return refresh.apply(this, arguments);
         }
@@ -127,25 +193,44 @@ export class WindowSkins {
           const skin = this._windowskin;
           const margin = key === '_refreshBack' ? this._margin : 0;
           const width = this._width - margin * 2, height = this._height - margin * 2;
-          if (stats.pause || !isMenu() || !syncSkin(skin) || width <= 0 || height <= 0 || width * height > 262144) {
+          if (stats.pause || (!isMenu() && !isMap()) || !syncSkin(skin) || width <= 0 || height <= 0 || width * height > 262144) {
             refresh.call(this);
           } else {
-            const id = [key, width, height, margin, ...this._colorTone].join('/');
+            const tone = key === '_refreshBack' ? this._colorTone.join('/') : '';
+            const id = `${key}/${width}/${height}/${margin}/${tone}`;
             const template = templates.get(id);
             if (template) {
               const copy = new g.Bitmap(width, height);
-              copy.blt(template, 0, 0, width, height, 0, 0);
+              copy.blt(template.bitmap, 0, 0, width, height, 0, 0);
               sprite.bitmap = copy;
               sprite.setFrame(0, 0, width, height);
               if (margin || key === '_refreshBack') sprite.move(margin, margin);
               stats.skinHits++;
             } else {
               refresh.call(this);
-              if (sprite.bitmap && admitted.has(id)) {
-                if (templates.size >= 8) templates.delete(templates.keys().next().value!);
-                const saved = new g.Bitmap(width, height);
+              if (sprite.bitmap && syncSkin(skin) && admitted.has(id)) {
+                // Only recycle our own private snapshots. A plugin may retain
+                // the visible window bitmap after the scene has disappeared.
+                const bytes = width * height * 4;
+                let saved;
+                while (templates.size && (templates.size >= 8 || stats.templateBytes + bytes > 4 * 1024 * 1024)) {
+                  const oldest = templates.keys().next().value!;
+                  const victim = templates.get(oldest);
+                  templates.delete(oldest);
+                  stats.templateBytes -= victim.bytes;
+                  const canvas = victim.bitmap.__canvas;
+                  if (!saved && canvas && canvas.width === width && canvas.height === height) {
+                    // Same-size assignment resets pixels, clips, path and drawing state in nx.js.
+                    canvas.width = width;
+                    saved = victim.bitmap;
+                    stats.recycled++;
+                  }
+                }
+                saved ??= new g.Bitmap(width, height);
                 saved.blt(sprite.bitmap, 0, 0, width, height, 0, 0);
-                templates.set(id, saved);
+                templates.set(id, { bitmap: saved, bytes });
+                stats.templateBytes += bytes;
+                stats.peakTemplateBytes = Math.max(stats.peakTemplateBytes, stats.templateBytes);
               } else {
                 if (admitted.size >= 32) admitted.clear();
                 admitted.add(id);
@@ -167,6 +252,7 @@ export class WindowSkins {
         });
         pending.set(sprite, paint);
         stats.deferred++;
+        if (empty) stats.emptyDeferred++;
       };
     }
     w.updateTransform = function () {

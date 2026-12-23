@@ -6,6 +6,13 @@ export class UploadQueue {
   private id = 0;
   private frame = 0;
   private paused = false;
+  private cooldown = 0;
+  overruns = 0;
+  deferred = 0;
+  private costPerMiB = 1;
+  private attempted = false;
+  beginFrame() { this.attempted = false; }
+  maxWarmMs = 0;
   merged = 0;
   warmed = 0;
   discarded = 0;
@@ -24,23 +31,34 @@ export class UploadQueue {
     const source = b?._image, t = b?.__baseTexture;
     if (this.paused || !source?.complete || typeof source.nativeImg !== 'object' || !source.nativeImg ||
         b.__canvas || b._loadingState !== 'loaded' || !t?.hasLoaded || t.source !== source ||
-        t._glRenderTargets || t._destroyed || !t._glTextures || source.width * source.height > 1024 * 1024) return;
+        t._glRenderTargets || t._destroyed || !t._glTextures || source.width * source.height > 512 * 512) return;
     let id = this.ids.get(t);
     if (!id) { id = ++this.id; this.ids.set(t, id); }
-    if (this.entries.has(id)) this.merged++;
+    const pending = this.entries.get(id);
+    if (pending) {
+      this.merged++;
+      if (pending.bitmap.deref() === b && pending.source.deref() === source &&
+          pending.native.deref() === source.nativeImg) return;
+    }
     else if (this.size >= 32) { this.discarded++; return; }
     this.entries.set(id, { bitmap: new WeakRef(b), source: new WeakRef(source), native: new WeakRef(source.nativeImg), age: this.frame });
     this.peak = Math.max(this.size, this.peak);
   }
-  drain(renderer: any, busy: boolean) {
+  drain(renderer: any, busy: boolean, remainingMs?: number) {
+    // A plugin can call renderScene more than once in a single animation frame.
+    if (remainingMs !== undefined) {
+      if (this.attempted) return;
+      this.attempted = true;
+    }
     this.frame++;
+    if (this.cooldown > 0) { this.cooldown--; return; }
     if (!this.size || this.paused) return;
     const uid = renderer?.CONTEXT_UID;
     if (uid == null || !renderer.gl || !renderer.textureManager || typeof renderer.bindTexture !== 'function') {
       this.clear(); return;
     }
     const start = performance.now();
-    let bytes = 0, count = 0;
+    const budget = Math.min(1.5, remainingMs ?? 1.5);
     for (const [id, job] of this.entries) {
       const b = job.bitmap.deref(), t = b?.__baseTexture;
       if (this.frame - job.age > 90 || !t || this.ids.get(t) !== id || t._destroyed || t._glRenderTargets ||
@@ -50,11 +68,23 @@ export class UploadQueue {
         this.entries.delete(id); this.discarded++; continue;
       }
       const cost = b._image.width * b._image.height * 4;
-      if (busy || count >= 2 || bytes + cost > 4194304 || performance.now() - start >= 1.5) break;
+      if (!(cost > 0 && cost <= 1048576)) { this.entries.delete(id); this.discarded++; continue; }
+      const estimate = Math.max(0.15, this.costPerMiB * cost / 1048576);
+      if (busy || performance.now() - start + estimate > budget) {
+        this.deferred++;
+        this.costPerMiB = Math.max(0.25, this.costPerMiB * 0.9);
+        break;
+      }
       this.entries.delete(id);
       // Pixi owns its binding bookkeeping, upload, GC touch and disposal.
+      const before = performance.now();
       renderer.bindTexture(t);
-      bytes += cost; count++; this.warmed++;
+      const ms = performance.now() - before;
+      this.maxWarmMs = Math.max(this.maxWarmMs, ms);
+      if (ms > 2) { this.cooldown = ms > 8 ? 60 : 8; this.overruns++; }
+      this.costPerMiB = Math.min(1.4, this.costPerMiB * 0.75 + ms * 0.25 * 1048576 / Math.max(cost, 65536));
+      this.warmed++;
+      break;
     }
   }
 }

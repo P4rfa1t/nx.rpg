@@ -1,0 +1,98 @@
+diff --git a/source/software-keyboard.cc b/source/software-keyboard.cc
+--- a/source/software-keyboard.cc
++++ b/source/software-keyboard.cc
+@@ -266,8 +266,36 @@
+ 	fprintf(stderr, "[swkbd] inline applet closed at teardown\n");
+ }
+ 
++// Full-screen keyboard for single-line RPG forms. A cancelled applet must
++// never commit the original value. Inline keyboards own their own session.
++static void nx_rpg_form(const FunctionCallbackInfo<Value> &info) {
++	Isolate *iso = info.GetIsolate();
++	if (g_live_kbd || !info[0]->IsString() || !info[1]->IsUint32() || !info[2]->IsUint32()) return;
++	const uint32_t limit = info[1].As<Uint32>()->Value();
++	if (!limit || limit > 500 || info[0].As<String>()->Length() > 500) return;
++	const uint32_t mode = info[2].As<Uint32>()->Value();
++	String::Utf8Value initial(iso, info[0]);
++	if (!*initial) return;
++	SwkbdConfig config{};
++	Result rc = swkbdCreate(&config, 0);
++	if (R_FAILED(rc)) { nx_throw_libnx_error(iso, rc, "swkbdCreate"); return; }
++	if (mode == 2) swkbdConfigMakePresetPassword(&config);
++	else {
++		swkbdConfigMakePresetDefault(&config);
++		swkbdConfigSetType(&config, mode == 1 ? SwkbdType_NumPad : SwkbdType_All);
++	}
++	swkbdConfigSetStringLenMax(&config, limit);
++	swkbdConfigSetInitialText(&config, *initial);
++	char result[2048]{};
++	rc = swkbdShow(&config, result, sizeof(result));
++	swkbdClose(&config);
++	if (R_FAILED(rc)) info.GetReturnValue().Set(Null(iso));
++	else info.GetReturnValue().Set(nx_str(iso, result));
++}
++
+ void nx_init_swkbd(Isolate *iso, Local<Object> init_obj) {
+ 	current_kbd = NULL;
++	NX_SET_FUNC(init_obj, "nxrpgForm", nx_rpg_form);
+ 	NX_SET_FUNC(init_obj, "swkbdCreate", nx_swkbd_create);
+ 	NX_SET_FUNC(init_obj, "swkbdHide", nx_swkbd_hide);
+ 	NX_SET_FUNC(init_obj, "swkbdShow", nx_swkbd_show);
+diff --git a/source/fs.cc b/source/fs.cc
+--- a/source/fs.cc
++++ b/source/fs.cc
+@@ -540,6 +540,22 @@
+ 	info.GetReturnValue().Set(
+ 	    nx_queue_async(iso, req, read_file_do, read_file_cb));
+ }
++// Avoid JS per-byte loops and temporary UTF-16 arrays on large JSON reads.
++static void nx_rpg_utf8(const FunctionCallbackInfo<Value> &info) {
++	if (!info[0]->IsUint8Array()) return;
++	auto view = info[0].As<Uint8Array>();
++	const size_t size = view->ByteLength();
++	if (!size || size > 64u * 1024 * 1024) return;
++	auto buffer = view->Buffer()->GetBackingStore();
++	const size_t offset = view->ByteOffset();
++	if (!buffer || !buffer->Data() || buffer->IsShared() || offset > buffer->ByteLength() || size > buffer->ByteLength() - offset) return;
++	const char *data = static_cast<const char *>(buffer->Data()) + offset;
++	const int skip = size >= 3 && memcmp(data, "\xef\xbb\xbf", 3) == 0 ? 3 : 0;
++	Local<String> text;
++	if (String::NewFromUtf8(info.GetIsolate(), data + skip, NewStringType::kNormal,
++	                        static_cast<int>(size) - skip).ToLocal(&text)) info.GetReturnValue().Set(text);
++}
++
+ void nx_read_file_sync(const FunctionCallbackInfo<Value> &info) {
+ 	Isolate *iso = info.GetIsolate();
+ 	errno = 0;
+@@ -943,6 +959,7 @@
+ 	NX_SET_FUNC(init_obj, "readDirSync", nx_readdir_sync);
+ 	NX_SET_FUNC(init_obj, "readDirNext", nx_readdir_next);
+ 	NX_SET_FUNC(init_obj, "readFile", nx_read_file);
++	NX_SET_FUNC(init_obj, "nxrpgUtf8", nx_rpg_utf8);
+ 	NX_SET_FUNC(init_obj, "readFileSync", nx_read_file_sync);
+ 	NX_SET_FUNC(init_obj, "remove", nx_remove);
+ 	NX_SET_FUNC(init_obj, "removeSync", nx_remove_sync);
+diff --git a/packages/runtime/src/$.ts b/packages/runtime/src/$.ts
+--- a/packages/runtime/src/$.ts
++++ b/packages/runtime/src/$.ts
+@@ -458,6 +458,8 @@
+ 	readDirSync(path: string): string[] | null;
+ 	readDirSync(path: string, withTypes: true): DirEntry[] | null;
+ 	readFile(path: string, opts?: ReadFileOptions): Promise<ArrayBuffer | null>;
++	nxrpgForm(initial: string, max: number, mode: number): string | null | undefined;
++	nxrpgUtf8(data: Uint8Array): string | undefined;
+ 	readFileSync(path: string, opts?: ReadFileOptions): ArrayBuffer | null;
+ 	remove(path: string): Promise<void>;
+ 	removeSync(path: string): void;
+diff --git a/packages/runtime/src/switch/index.ts b/packages/runtime/src/switch/index.ts
+--- a/packages/runtime/src/switch/index.ts
++++ b/packages/runtime/src/switch/index.ts
+@@ -11,6 +11,8 @@
+ import { pathToString } from '../utils';
+ import { Env } from './env';
+ 
++export const nxrpgForm = (initial: string, max: number, mode: number) => $.nxrpgForm(initial, max, mode);
++export const nxrpgUtf8 = (data: Uint8Array) => $.nxrpgUtf8(data);
+ export * from '../fs';
+ export type { DatagramEventInit, DatagramOptions } from '../udp';
+ export {

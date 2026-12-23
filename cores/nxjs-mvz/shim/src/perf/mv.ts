@@ -5,6 +5,9 @@ function body(fn: unknown): string {
 
 export class MvPass {
   paced = 0;
+  skipped = 0;
+  prevented = 0;
+  private recovered = false;
   queued = 0;
   maxTicks = 0;
   directBlits = 0;
@@ -41,7 +44,7 @@ export class MvPass {
 
   runFrame(manager: any) {
     const now = manager._getTimeInMsWithoutMobileSafari();
-    const elapsed = Math.min((now - manager._currentTime) / 1000, 0.25);
+    const elapsed = Math.max(0, Math.min((now - manager._currentTime) / 1000, 0.25));
     manager._currentTime = now;
     // Keep MV's 250ms ceiling for new wall time. Retain previously queued
     // steps, but don't grow the backlog forever on sustained overload.
@@ -54,8 +57,11 @@ export class MvPass {
       manager.updateScene();
       manager._accumulator -= manager._deltaTime;
       count++;
-      if (count >= 3 || performance.now() - start >= 10) break;
+      // Interleave recovery with single-step frames. Never pay the
+      // entire backlog in consecutive bursts, even after a map load.
+      if (count >= 2 || this.recovered || performance.now() - start >= 8) break;
     }
+    this.recovered = count > 1;
     this.maxTicks = Math.max(this.maxTicks, count);
     this.queued = Math.floor(manager._accumulator / manager._deltaTime);
     if (this.queued > 0) this.paced++;
@@ -73,6 +79,21 @@ export class MvPass {
       };
     }
 
+    const graphics = g.Graphics;
+    const render = graphics?.render;
+    // Stock MV predicts future skips from CPU draw time, before EGL swap.
+    // Keep the original render/flush and plugin-controlled skips intact.
+    if (body(render) === 'function(stage){if(this._skipCount<=0){varstartTime=Date.now();if(stage){this._renderer.render(stage);if(this._renderer.gl&&this._renderer.gl.flush){this._renderer.gl.flush();}}varendTime=Date.now();varelapsed=endTime-startTime;this._skipCount=Math.min(Math.floor(elapsed/15),this._maxSkip);this._rendered=true;}else{this._skipCount--;this._rendered=false;}this.frameCount++;}') {
+      graphics.render = function (stage: any) {
+        const result = render.call(this, stage);
+        if (!this._rendered) stats.skipped++;
+        else if (this._maxSkip === 3 && this._skipCount > 0) {
+          stats.prevented += this._skipCount;
+          this._skipCount = 0;
+        }
+        return result;
+      };
+    }
     this.installBlit(g);
     // A cached windowskin fires its load listener synchronously, before
     // Window_Base.move assigns the real geometry. The move repaints all parts.

@@ -36,3 +36,39 @@ it('drops stale, destroyed and mutable jobs, clears on pressure and scene change
   queue.offer(image()); queue.clear(); queue.offer(image()); queue.pressure(true); queue.offer(image());
   expect(queue.size).toBe(0);
 });
+
+it('backs off after an overrun and excludes large textures from speculative binding', () => {
+  const { queue, renderer } = setup();
+  const [a,b,large] = [image(), image(), image()];
+  large._image.width = 2048;
+  queue.offer(large); queue.offer(a); queue.offer(b);
+  expect(queue.size).toBe(2);
+  let time = 0;
+  const clock = vi.spyOn(performance, 'now').mockImplementation(() => time);
+  try {
+    renderer.bindTexture.mockImplementation(() => { time += 12; });
+    queue.drain(renderer, false);
+    for (let i = 0; i < 60; i++) queue.drain(renderer, false);
+    expect([queue.warmed, queue.overruns, queue.size]).toEqual([1,1,1]);
+    queue.drain(renderer, false);
+    expect(queue.warmed).toBe(2);
+  } finally { clock.mockRestore(); }
+});
+
+it('shares one speculative budget across renders and handles changed sources without stale binds', () => {
+  const { queue, renderer } = setup();
+  const a = image(), b = image();
+  queue.offer(a); queue.offer(a); queue.offer(b);
+  queue.drain(renderer, false, 0.1);
+  expect(queue.deferred).toBe(1);
+  queue.drain(renderer, false, 1.5);
+  expect(renderer.bindTexture).not.toHaveBeenCalled();
+  a._image.nativeImg = {}; queue.offer(a);
+  queue.beginFrame(); queue.drain(renderer, false, 1.5); queue.drain(renderer, false, 1.5);
+  expect(renderer.bindTexture).toHaveBeenCalledOnce();
+  expect(renderer.bindTexture).toHaveBeenCalledWith(a.__baseTexture);
+  b._image.width = 4096;
+  queue.beginFrame(); queue.drain(renderer, false, 1.5);
+  expect(queue.size).toBe(0);
+  expect(queue.warmed).toBe(1);
+});

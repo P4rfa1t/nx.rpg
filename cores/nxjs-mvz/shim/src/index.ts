@@ -52,10 +52,10 @@ export class MvzBootstrapImpl implements MvzBootstrap {
     this.fs = fs ?? getDefaultRuntimeFs();
     this.storage = new IsolatedSaveStorageImpl(this.fs);
     this.vfs = new CaseInsensitiveVfsImpl(this.decryptor, this.fs);
-    this.nwjs = new NwjsSandboxShimImpl(this.fs);
+    this.nwjs = new NwjsSandboxShimImpl(this.fs, this.vfs);
     this.dom = new DomShimControllerImpl(
       this.vfs,
-      (init, maxLen) => this.input.openSoftwareKeyboard(init, maxLen),
+      (init, maxLen, mode) => this.input.openSoftwareKeyboard(init, maxLen, mode),
       (line) => {
         if (this.manifest?.logPath) appendRunLog(this.fs, this.manifest.logPath, line);
       },
@@ -80,6 +80,9 @@ export class MvzBootstrapImpl implements MvzBootstrap {
           const file = this.fs.readFileSync(path);
           if (file) {
             const data = JSON.parse(new TextDecoder().decode(file));
+            if (data?.schemaVersion === 1 && typeof data.input?.analogDash === 'boolean') {
+              manifest.input.analogDash = data.input.analogDash;
+            }
             if (data?.schemaVersion === 1 && data.input?.keyboard && typeof data.input.keyboard === 'object') {
               manifest.input.keyboard = { ...manifest.input.keyboard, ...data.input.keyboard };
             }
@@ -109,14 +112,29 @@ export class MvzBootstrapImpl implements MvzBootstrap {
       this.perf.bitmaps.ready(image, shared);
     };
     this.dom.onUpload = (duration, direct, status, bytes) => this.perf.recordUpload(duration, direct, status, bytes);
-    this.input.onFrame = (time) => this.perf.recordFrame(time);
+    let sawTitle = false, sawMap = false;
+    if (manifest.logPath) this.input.onDiagnostic = line => appendRunLog(this.fs, manifest.logPath!, line);
+    this.input.onFrame = (time) => {
+      this.perf.recordFrame(time);
+      if (!manifest.logPath || sawMap || manifest.game.engine !== 'rmmv') return;
+      const manager = g.SceneManager;
+      if (!manager?._sceneStarted || !manager._scene) return;
+      const scene = manager._scene.constructor;
+      if (!sawTitle && scene && scene === g.Scene_Title) {
+        sawTitle = true;
+        appendRunLog(this.fs, manifest.logPath, '[INFO] MV started Scene_Title');
+      } else if (scene && scene === g.Scene_Map) {
+        sawMap = true;
+        appendRunLog(this.fs, manifest.logPath, '[INFO] MV started Scene_Map');
+      }
+    };
 
     // 2. Build case-insensitive VFS index over contentRoot
     const indexStart = performance.now();
-    await this.vfs.buildIndex(manifest.game.contentRoot);
+    await this.vfs.buildIndex(manifest.game.contentRoot, manifest.game.gamePath, true);
     const indexMs = Math.round(performance.now() - indexStart);
     if (manifest.logPath) {
-      appendRunLog(this.fs, manifest.logPath, `[INFO] cpuProfile=${manifest.runtime.cpuProfile} vfs index built files=${this.vfs.size()} statFallbacks=${this.vfs.statFallbacks} indexMs=${indexMs}`);
+      appendRunLog(this.fs, manifest.logPath, `[INFO] cpuProfile=${manifest.runtime.cpuProfile} vfs index built files=${this.vfs.size()} statFallbacks=${this.vfs.statFallbacks} indexMs=${indexMs} lazyDirs=${this.vfs.pendingDirectories}`);
     }
 
     // 3. Configure asset decryptor from data/System.json before installing XHR/fetch hooks
@@ -158,8 +176,13 @@ export class MvzBootstrapImpl implements MvzBootstrap {
         } catch { /* Optional font unavailable: keep the system fallbacks. */ }
       }
     }
+    this.vfs.onSlowRead = line => {
+      if (manifest.logPath) appendRunLog(this.fs, manifest.logPath, `[IO] ${line}`);
+    };
+    this.vfs.prefetchDatabase();
     this.vfs.installNetworkInterceptors();
     this.dom.install(manifest);
+    this.input.forms = this.dom.forms;
     const g = globalThis as any;
     if (typeof g.close !== 'function') {
       g.close = () => {

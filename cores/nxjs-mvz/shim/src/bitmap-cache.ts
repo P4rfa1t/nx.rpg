@@ -10,6 +10,8 @@ export class BitmapReuse {
   weakHits = 0;
   expired = 0;
   gpuDrops = 0;
+  trackedTextures = 0;
+  orphanMiB = 0;
   droppedBytes = 0;
   private owners = new WeakMap<object, WeakRef<object>>();
   // An evicted portrait can still be owned by another sprite. Keep identity
@@ -54,15 +56,21 @@ export class BitmapReuse {
     // owner is gone. Pixi keeps its source and can rebind it on demand.
     const r = this.runtime?.Graphics?._renderer;
     const tm = r?.textureManager, textures = tm?._managedTextures;
-    if ((imageMiB >= 160 || native >= 0.6) && Array.isArray(textures) &&
+    this.trackedTextures = this.orphanMiB = 0;
+    if ((pixelsMiB >= 128 || textureMiB >= 96 || native >= 0.6) && Array.isArray(textures) &&
         typeof tm.destroyTexture === 'function' && Number.isFinite(r.textureGC?.count)) {
-      let remaining = 3;
-      for (let i = textures.length - 1; i >= 0 && remaining; --i) {
+      let remaining = pixelsMiB >= 320 ? 6 : 3;
+      const idle = pixelsMiB >= 320 ? 60 : 180;
+      for (let i = textures.length - 1; i >= 0; --i) {
         const t = textures[i];
         const owner = t && this.owners.get(t);
-        if (!owner || owner.deref() || t._glRenderTargets || t._destroyed || !t.hasLoaded ||
+        if (!owner) continue;
+        this.trackedTextures++;
+        if (owner.deref()) continue;
+        this.orphanMiB += (t.realWidth || t.width || 0) * (t.realHeight || t.height || 0) * 4 / MiB;
+        if (!remaining || t._glRenderTargets || t._destroyed || !t.hasLoaded ||
             !t.source?.nativeImg || !t._glTextures?.[r.CONTEXT_UID] || !Number.isFinite(t.touched) ||
-            r.textureGC.count - t.touched < 180 || r.boundTextures?.includes(t)) continue;
+            r.textureGC.count - t.touched < idle || r.boundTextures?.includes(t)) continue;
         tm.destroyTexture(t, false);
         this.owners.delete(t);
         this.gpuDrops++; remaining--;
@@ -125,6 +133,16 @@ export class BitmapReuse {
       const result = original.call(this, url, ...args);
       if (this._image && typeof url === 'string' && url.length <= 1024 && /^img\//.test(url)) {
         self.keys.set(this._image, url);
+      }
+      return result;
+    };
+    // A bitmap can replace its texture after decode. Register the actual
+    // owner at creation too, before load listeners can change the source.
+    const create = proto._createBaseTexture;
+    if (typeof create === 'function') proto._createBaseTexture = function (source: any) {
+      const result = create.apply(this, arguments);
+      if (source?.nativeImg && this.__baseTexture?.source === source) {
+        self.owners.set(this.__baseTexture, new WeakRef(this));
       }
       return result;
     };
