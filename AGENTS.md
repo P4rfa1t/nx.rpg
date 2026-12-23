@@ -6,7 +6,7 @@ Repository guidance for AI coding agents and human contributors working on **nx.
 
 ## 1. Project overview and entry points
 
-- **Current Status**: `v0.2.0` release baseline. Start with [the maintainer handoff](docs/HANDOFF.md). The older LVGL handoff documents a historical test build, not the current release.
+- **Current Status**: `v0.2.1` release baseline. Start with [the maintainer handoff](docs/HANDOFF.md). The older LVGL handoff documents a historical test build, not the current release.
 - **Target Platform**: Nintendo Switch (`Horizon OS` / `libnx` / `devkitA64`, `aarch64-none-elf`).
 - **Unified Frontend (`nx.rpg.nro`)**: **C++20 + LVGL 9.6.0** with a libnx framebuffer (`launcher/`), TitleID `016e787270670000`. The library and game cores require full-memory mode. Album mode offers only guidance, explicit shortcut creation and exit; the optional HOME shortcut has its own TitleID `056e787270670000`. The library uses incremental metadata caching in `cache/library.json`. `NXRPG_DESKTOP_PREVIEW` enables the legacy Borealis desktop target, not the production UI. Use `NXRPG_TEST_LVGL_HOME=ON` for the real LVGL views.
 - **Three Pinned Upstream Cores** (locked in `third_party/upstreams.lock.json`, checkouts gitignored):
