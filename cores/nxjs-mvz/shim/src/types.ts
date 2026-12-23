@@ -39,6 +39,7 @@ export interface LaunchManifest {
   input: {
     profile: string;
     swapConfirmCancel: boolean;
+    analogDash?: boolean;
     keyboard?: Partial<Record<ControllerButton, string>>;
     // Optional for schema v1 manifests written before controller overrides.
     menu?: ControllerButton;

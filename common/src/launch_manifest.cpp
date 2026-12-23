@@ -86,6 +86,7 @@ void write_keyboard(JsonValue& input, const KeyboardMap& keyboard) {
 
 ControllerOverrides ControllerOverrides::read_from(const JsonValue& input) {
   ControllerOverrides overrides;
+  overrides.analog_dash = get_bool(input, "analogDash");
   if (const auto* keys = input.find("keyboard"); keys && keys->is_object()) {
     for (auto name : kControllerButtons) {
       if (const auto* key = get_str(*keys, name); key && valid_key(*key)) {
@@ -107,10 +108,12 @@ void ControllerOverrides::apply_to(ControllerBindings& bindings) const {
     if (const auto& button = this->*action.override_field) bindings.*action.binding = *button;
   }
   for (const auto& [button, key] : keyboard) bindings.keyboard[button] = key;
+  if (analog_dash) bindings.analog_dash = *analog_dash;
   if (exit_combo) bindings.exit_combo = *exit_combo;
 }
 
 void ControllerOverrides::write_to(JsonValue& input) const {
+  if (analog_dash) input.set("analogDash", *analog_dash);
   write_keyboard(input, keyboard);
   for (const auto& action : kControllerActions) {
     if (const auto& button = this->*action.override_field; button && is_controller_button(*button)) {
@@ -123,6 +126,7 @@ void ControllerOverrides::write_to(JsonValue& input) const {
 }
 
 void ControllerBindings::write_to(JsonValue& input) const {
+  input.set("analogDash", analog_dash);
   write_keyboard(input, keyboard);
   const ControllerBindings defaults;
   for (const auto& action : kControllerActions) {

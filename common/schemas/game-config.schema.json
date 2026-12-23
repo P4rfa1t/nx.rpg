@@ -72,6 +72,7 @@
         "profile": {
           "type": "string"
         },
+        "analogDash": { "type": "boolean", "default": false },
         "keyboard": {
           "type": "object",
           "propertyNames": { "$ref": "#/$defs/controllerButton" },

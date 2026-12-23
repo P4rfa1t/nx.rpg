@@ -17,6 +17,7 @@ inline constexpr std::array<std::string_view, 12> kControllerButtons = {
 using KeyboardMap = std::map<std::string, std::string>;
 
 struct ControllerBindings {
+  bool analog_dash = false;
   KeyboardMap keyboard;
   std::string menu = "X";
   std::string page_up = "L";
@@ -28,6 +29,7 @@ struct ControllerBindings {
 };
 
 struct ControllerOverrides {
+  std::optional<bool> analog_dash;
   KeyboardMap keyboard;
   std::optional<std::string> menu;
   std::optional<std::string> page_up;
