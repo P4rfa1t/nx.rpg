@@ -4,6 +4,17 @@ export type ScalingMode = 'fit' | 'stretch' | 'native';
 export type ControllerButton = 'A' | 'B' | 'X' | 'Y' | 'L' | 'R' | 'ZL' | 'ZR' |
   'PLUS' | 'MINUS' | 'LSTICK' | 'RSTICK';
 
+/** Launcher-only, never part of launch.json or required by the runtime. */
+export interface CompatibilityCache {
+  schemaVersion: 1;
+  rules: number;
+  id: string;
+  checked: number;
+  context: string;
+  inputs: Array<{ path: string; stamp: string }>;
+  findings: Array<{ level: 0 | 1 | 2 | 3; reason: string; evidence: string }>;
+}
+
 export interface LaunchManifest {
   schemaVersion: 1;
   sessionId: string;

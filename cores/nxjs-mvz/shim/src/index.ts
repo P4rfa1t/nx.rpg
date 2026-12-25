@@ -116,16 +116,19 @@ export class MvzBootstrapImpl implements MvzBootstrap {
     if (manifest.logPath) this.input.onDiagnostic = line => appendRunLog(this.fs, manifest.logPath!, line);
     this.input.onFrame = (time) => {
       this.perf.recordFrame(time);
-      if (!manifest.logPath || sawMap || manifest.game.engine !== 'rmmv') return;
+      if (!manifest.logPath || sawMap) return;
+      const mz = manifest.game.engine === 'rmmz';
       const manager = g.SceneManager;
-      if (!manager?._sceneStarted || !manager._scene) return;
+      if (!manager?._scene) return;
+      // MZ stores the started flag on Scene_Base, MV on SceneManager.
+      if (!(mz ? manager._scene._started : manager._sceneStarted)) return;
       const scene = manager._scene.constructor;
       if (!sawTitle && scene && scene === g.Scene_Title) {
         sawTitle = true;
-        appendRunLog(this.fs, manifest.logPath, '[INFO] MV started Scene_Title');
+        appendRunLog(this.fs, manifest.logPath, `[INFO] ${mz ? 'MZ' : 'MV'} started Scene_Title`);
       } else if (scene && scene === g.Scene_Map) {
         sawMap = true;
-        appendRunLog(this.fs, manifest.logPath, '[INFO] MV started Scene_Map');
+        appendRunLog(this.fs, manifest.logPath, `[INFO] ${mz ? 'MZ' : 'MV'} started Scene_Map`);
       }
     };
 

@@ -1,0 +1,179 @@
+diff --git a/packages/runtime/src/$.ts b/packages/runtime/src/$.ts
+index e8f906c..958514c 100644
+--- a/packages/runtime/src/$.ts
++++ b/packages/runtime/src/$.ts
+@@ -469,6 +469,8 @@ export interface Init {
+ 	statSync(path: string): Stats | null;
+ 	writeFile(path: string, data: ArrayBuffer): Promise<void>;
+ 	writeFileSync(path: string, data: ArrayBuffer): void;
++	nxrpgRecoverSaveSync(path: string): void;
++	nxrpgWriteSaveSync(path: string, data: ArrayBuffer): void;
+ 	appendFileSync(path: string, data: ArrayBuffer): void;
+ 
+ 	// fsdev.c
+diff --git a/packages/runtime/src/fs.ts b/packages/runtime/src/fs.ts
+index 272d844..8d674bd 100644
+--- a/packages/runtime/src/fs.ts
++++ b/packages/runtime/src/fs.ts
+@@ -504,3 +504,13 @@ export class FsFile extends File {
+ 		});
+ 	}
+ }
++
++/** Recover an interrupted nx.rpg save replacement. */
++export function nxrpgRecoverSaveSync(path: PathLike) {
++	$.nxrpgRecoverSaveSync(pathToString(path));
++}
++
++/** Write and sync an nx.rpg save with rollback on interruption. */
++export function nxrpgWriteSaveSync(path: PathLike, data: BufferSource) {
++	$.nxrpgWriteSaveSync(pathToString(path), bufferSourceToArrayBuffer(data));
++}
+diff --git a/source/fs.cc b/source/fs.cc
+index 4025b78..73e2f16 100644
+--- a/source/fs.cc
++++ b/source/fs.cc
+@@ -8,6 +8,9 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/stat.h>
++#include <unistd.h>
++#include <string>
++#include <strings.h>
+ 
+ using namespace v8;
+ 
+@@ -699,6 +702,125 @@ void nx_append_file_sync(const FunctionCallbackInfo<Value> &info) {
+ 	nx_write_file_sync_impl(info, true);
+ }
+ 
++struct SaveTransaction {
++	std::string path;
++	std::string pending_dir;
++	std::string backup_dir;
++	std::string pending;
++	std::string backup;
++};
++
++static bool nx_save_transaction(const String::Utf8Value &value, SaveTransaction &save) {
++	constexpr char root[] = "sdmc:/switch/nx.rpg/saves/";
++	constexpr char private_dir[] = ".nxrpg-save-txn";
++	if (!*value || value.length() < static_cast<int>(sizeof(root)) ||
++	    strlen(*value) != static_cast<size_t>(value.length()) ||
++	    strncasecmp(*value, root, sizeof(root) - 1) != 0)
++		return false;
++	save.path = *value;
++	if (save.path.find_first_of("\\:", sizeof(root) - 1) != std::string::npos)
++		return false;
++	size_t start = sizeof(root) - 1;
++	for (;;) {
++		size_t end = save.path.find('/', start);
++		const auto part = save.path.substr(start, end - start);
++		if (part.empty() || part.back() == '.' || part.back() == ' ' ||
++		    strcasecmp(part.c_str(), private_dir) == 0)
++			return false;
++		if (end == std::string::npos) break;
++		start = end + 1;
++	}
++	if (start == sizeof(root) - 1) return false;
++	const std::string txn = save.path.substr(0, start) + private_dir;
++	const std::string name = save.path.substr(start);
++	save.pending_dir = txn + "/new";
++	save.backup_dir = txn + "/old";
++	save.pending = save.pending_dir + "/" + name;
++	save.backup = save.backup_dir + "/" + name;
++	return true;
++}
++
++// A committed target wins. An uncommitted replacement is never promoted.
++static int nx_recover_save(const SaveTransaction &save) {
++	struct stat st;
++	if (stat(save.backup.c_str(), &st) == 0) {
++		if (!S_ISREG(st.st_mode)) { errno = EINVAL; return -1; }
++		if (stat(save.path.c_str(), &st) == 0) {
++			if (!S_ISREG(st.st_mode)) { errno = EINVAL; return -1; }
++			if (unlink(save.backup.c_str()) != 0) return -1;
++		} else if (errno != ENOENT || rename(save.backup.c_str(), save.path.c_str()) != 0) {
++			return -1;
++		}
++	} else if (errno != ENOENT) {
++		return -1;
++	}
++	if (unlink(save.pending.c_str()) != 0 && errno != ENOENT) return -1;
++	return 0;
++}
++
++void nx_recover_save_sync(const FunctionCallbackInfo<Value> &info) {
++	Isolate *iso = info.GetIsolate();
++	String::Utf8Value path(iso, info[0]);
++	SaveTransaction save;
++	if (!nx_save_transaction(path, save)) {
++		nx_throw(iso, "expected an isolated save path");
++		return;
++	}
++	if (nx_recover_save(save) != 0) nx_throw_errno_error(iso, errno, "recover save");
++}
++
++void nx_write_save_sync(const FunctionCallbackInfo<Value> &info) {
++	Isolate *iso = info.GetIsolate();
++	String::Utf8Value path(iso, info[0]);
++	SaveTransaction save;
++	size_t size = 0;
++	uint8_t *buffer = NX_GetBufferSource(iso, &size, info[1]);
++	if (!buffer || !nx_save_transaction(path, save)) {
++		nx_throw(iso, "expected an isolated save path and ArrayBuffer");
++		return;
++	}
++	if (nx_recover_save(save) != 0) {
++		nx_throw_errno_error(iso, errno, "recover save");
++		return;
++	}
++	struct stat st;
++	const bool had_old = stat(save.path.c_str(), &st) == 0;
++	if (had_old ? !S_ISREG(st.st_mode) : errno != ENOENT) {
++		nx_throw_errno_error(iso, had_old ? EINVAL : errno, "check save target");
++		return;
++	}
++	if (createDirectoryRecursively(save.pending_dir.data(), 0777) == -1 ||
++	    createDirectoryRecursively(save.backup_dir.data(), 0777) == -1) {
++		nx_throw_errno_error(iso, errno, "create save transaction directory");
++		return;
++	}
++	FILE *file = fopen(save.pending.c_str(), "wb");
++	if (!file) {
++		nx_throw_errno_error(iso, errno, "open save");
++		return;
++	}
++	int err = 0;
++	if (fwrite(buffer, 1, size, file) != size || fflush(file) != 0 || fsync(fileno(file)) != 0)
++		err = errno ? errno : EIO;
++	if (fclose(file) != 0 && !err) err = errno ? errno : EIO;
++	if (!err && had_old && rename(save.path.c_str(), save.backup.c_str()) != 0)
++		err = errno;
++	if (err) {
++		unlink(save.pending.c_str());
++		nx_throw_errno_error(iso, err, "prepare save");
++		return;
++	}
++	if (rename(save.pending.c_str(), save.path.c_str()) != 0) {
++		err = errno;
++		if (had_old) rename(save.backup.c_str(), save.path.c_str());
++		unlink(save.pending.c_str());
++		nx_throw_errno_error(iso, err, "commit save");
++		return;
++	}
++	// If cleanup fails, recovery can retry it without rolling back the commit.
++	if (had_old) unlink(save.backup.c_str());
++}
++
+ // ===================== openDir / readDirNext / closeDir =====================
+ void opendir_do(nx_work_t *req) {
+ 	opendir_t *d = (opendir_t *)req->data;
+@@ -969,5 +1091,7 @@ void nx_init_fs(Isolate *iso, Local<Object> init_obj) {
+ 	NX_SET_FUNC(init_obj, "statSync", nx_stat_sync);
+ 	NX_SET_FUNC(init_obj, "writeFile", nx_write_file);
+ 	NX_SET_FUNC(init_obj, "writeFileSync", nx_write_file_sync);
++	NX_SET_FUNC(init_obj, "nxrpgRecoverSaveSync", nx_recover_save_sync);
++	NX_SET_FUNC(init_obj, "nxrpgWriteSaveSync", nx_write_save_sync);
+ 	NX_SET_FUNC(init_obj, "appendFileSync", nx_append_file_sync);
+ }

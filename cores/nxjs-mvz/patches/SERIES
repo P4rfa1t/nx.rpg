@@ -24,3 +24,8 @@
 0023-switch-canvas-image-data-bounds.patch
 0024-switch-libuv-wakeup-diagnostics.patch
 0025-switch-v8-large-page-diagnostics.patch
+0026-switch-reuse-large-raster-uploads.patch
+0027-switch-offline-runtime.patch
+0028-switch-wuffs-image-decoder.patch
+0029-switch-recoverable-save-writes.patch
+0030-switch-frame-window-and-exit-diagnostics.patch

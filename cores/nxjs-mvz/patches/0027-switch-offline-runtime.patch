@@ -1,0 +1,2192 @@
+diff --git a/Makefile b/Makefile
+index 2f5ed63..ffffef4 100644
+--- a/Makefile
++++ b/Makefile
+@@ -63,9 +63,8 @@ CONFIG_JSON	:=	npdm.json
+ #---------------------------------------------------------------------------------
+ ARCH	:=	-march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
+ 
+-# V8 must NOT see V8_COMPRESS_POINTERS defined (checked by presence). libuv's
+-# pkg-config force-includes nx-prelude.h and adds _GNU_SOURCE / SSIZE_MAX.
+-UV_CFLAGS	:=	$(shell $(PKG_CONFIG) --cflags libuv)
++# V8 expects V8_COMPRESS_POINTERS to be undefined.
++CFLAGS	:=	$(shell $(PKG_CONFIG) --cflags libuv)
+ UV_LIBS		:=	$(shell $(PKG_CONFIG) --libs libuv)
+ 
+ CFLAGS	:=	-g -Wall -O2 -ffunction-sections \
+@@ -73,11 +72,11 @@ CFLAGS	:=	-g -Wall -O2 -ffunction-sections \
+ 			-DLIBNX_VERSION="\"$(LIBNX_VERSION)\"" \
+ 			-DLIBTURBOJPEG_VERSION="\"$(LIBTURBOJPEG_VERSION)\""
+ 
+-CFLAGS	+=	$(INCLUDE) -D__SWITCH__ -D_DEFAULT_SOURCE $(UV_CFLAGS) \
++CFLAGS	+=	$(INCLUDE) -D__SWITCH__ -D_DEFAULT_SOURCE -D_GNU_SOURCE \
+ 			`$(PKG_CONFIG) freetype2 --cflags`
+ 
+-# Skia (Ganesh GL). Source-root include dir; SK_GL selects the GL backend.
+-SKIA_CFLAGS	:=	-DSK_GL -DSK_BUILD_FOR_UNIX -I$(PORTLIBS)/include/skia
++# CPU-only Skia headers. EGL/GLES belongs to the WebGL renderer.
++SKIA_CFLAGS	:=	-DSK_BUILD_FOR_UNIX -I$(PORTLIBS)/include/skia
+ 
+ # V8's API is C++; nx.js native modules are C++ (.cc), no exceptions/RTTI, C++20.
+ # Third-party header noise we can't fix in our code:
+@@ -91,7 +90,7 @@ CXXFLAGS	:=	$(CFLAGS) $(SKIA_CFLAGS) -fno-rtti -fno-exceptions -std=c++20 \
+ 
+ ASFLAGS	:=	-g $(ARCH)
+ LDFLAGS	=	-specs=${DEVKITPRO}/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
+-LDFLAGS += -Wl,--wrap=open,--wrap=fopen,--wrap=write
++LDFLAGS += -Wl,--wrap=open,--wrap=fopen
+ # Allocation diagnostics for the pinned Switch V8 archive (see nxrpg_v8_page_diag.cc).
+ LDFLAGS += -Wl,--wrap=_ZN2v88internal15MemoryAllocator17AllocateLargePageEPNS0_16LargeObjectSpaceEmNS0_13ExecutabilityENS0_14AllocationHintE
+ LDFLAGS += -Wl,--wrap=_ZN2v88internal11MemoryChunkC1ENS_4base5FlagsINS1_4FlagEmmEEPNS0_8BasePageE
+@@ -100,26 +99,18 @@ LDFLAGS += -Wl,--wrap=_ZN2v88internal11MemoryChunkC1ENS_4base5FlagsINS1_4FlagEmm
+ # archive in $(BUILD) (libc-horizon symbols weakened) takes precedence via -L.
+ V8_LIBS	:=	-Wl,--start-group -lv8_monolith -labsl -lchrome_zlib -lcompression_utils_portable -Wl,--end-group
+ 
+-# Skia (Ganesh GL) link stack: the horizon port object, then the GL-suffixed
+-# Skia archives in a group, then the EGL/GLES/Mesa stack. Matches the validated
+-# trifecta link recipe (MIGRATION-NOTES §269-438).
++# Use the raster Skia archives. The runtime supplies font shaping separately.
+ SKIA_LIBS	:=	$(PORTLIBS)/lib/skia-horizon-port.o \
+-			-Wl,--start-group -lskia-gl -lskcms-gl -lskshaper-gl \
+-			-lskunicode_core-gl -lskunicode_libgrapheme-gl -Wl,--end-group
++			-Wl,--start-group -lskia -lskcms -Wl,--end-group
+ GL_LIBS		:=	-lEGL -lGLESv2 -lglapi -ldrm_nouveau
+ 
+-# Link order (proven): Skia -> V8 -> libuv -> GL -> freetype/harfbuzz -> codecs.
+-# -lharfbuzz (system) satisfies switch-freetype's autohinter; Skia bundles its
+-# own ICU-free HarfBuzz internally. png/z are explicit (were formerly pulled via
+-# cairo). Cairo and pixman are fully removed in Phase 2.1 (Skia is the sole
+-# rendering backend).
+ # ffmpeg (media decode for the Video element + decodeAudioData): demux/codec/
+ # scale/resample only (no avfilter/avdevice). dav1d backs ffmpeg's AV1 decode.
+ FFMPEG_LIBS	:=	-lavformat -lavcodec -lswscale -lswresample -lavutil -ldav1d
+ 
+-LIBS	:=  $(SKIA_LIBS) $(V8_LIBS) $(UV_LIBS) $(GL_LIBS) \
++LIBS	:=  $(SKIA_LIBS) $(V8_LIBS) $(GL_LIBS) \
+ 			$(FFMPEG_LIBS) \
+-			-lmbedtls -lmbedx509 -lmbedcrypto \
++			-lmbedcrypto \
+ 			-Wl,--start-group -lfreetype -lharfbuzz -Wl,--end-group \
+ 			-lturbojpeg -lwebp -lwebpdemux -ljpeg -lpng -lbz2 -lz -lm -lzstd \
+ 			-lada \
+@@ -149,7 +140,7 @@ export DEPSDIR	:=	$(CURDIR)/$(BUILD)
+ 
+ CFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c)))
+ CPPFILES	:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cpp)))
+-CCFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cc)))
++CCFILES		:=	$(filter-out account.cc dns.cc nifm.cc ns.cc skia_gpu.cc tcp.cc tls.cc udp.cc web.cc,$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cc))))
+ SFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.s)))
+ BINFILES	:=	$(foreach dir,$(DATA),$(notdir $(wildcard $(dir)/*.*)))
+ 
+diff --git a/packages/runtime/src/fetch/fetch.ts b/packages/runtime/src/fetch/fetch.ts
+index 5397e0d..2cdb4da 100644
+--- a/packages/runtime/src/fetch/fetch.ts
++++ b/packages/runtime/src/fetch/fetch.ts
+@@ -1,395 +1,11 @@
+ import { dataUriToBuffer } from 'data-uri-to-buffer';
+-import {
+-	type CompressionFormat,
+-	DecompressionStream,
+-} from '../compression-streams';
+-import { DOMException } from '../dom-exception';
+ import { readFile } from '../fs';
+-import { INTERNAL_SYMBOL } from '../internal';
+-import { navigator } from '../navigator';
+-import { decoder } from '../polyfills/text-decoder';
+-import { encoder } from '../polyfills/text-encoder';
+ import { objectUrls, URL } from '../polyfills/url';
+-import { connect, Socket } from '../tcp';
+ import { def } from '../utils';
+ import { Headers } from './headers';
+ import { Request, type RequestInit } from './request';
+ import { Response } from './response';
+ 
+-function indexOfEol(arr: ArrayLike<number>, offset: number): number {
+-	for (let i = offset; i < arr.length - 1; i++) {
+-		if (arr[i] === 13 && arr[i + 1] === 10) {
+-			return i;
+-		}
+-	}
+-	return -1;
+-}
+-
+-function concat(a: Uint8Array, b: Uint8Array) {
+-	const c = new Uint8Array(a.length + b.length);
+-	c.set(a, 0);
+-	c.set(b, a.length);
+-	return c;
+-}
+-
+-async function* headersIterator(
+-	reader: ReadableStreamDefaultReader<Uint8Array>,
+-): AsyncGenerator<{ line: string } | { line: null; leftover: Uint8Array }> {
+-	let leftover: Uint8Array | null = null;
+-	while (true) {
+-		const next = await reader.read();
+-		if (next.done) throw new Error('Stream closed before end of headers');
+-		const chunk: Uint8Array = leftover
+-			? concat(leftover, next.value)
+-			: next.value;
+-		let pos = 0;
+-		while (true) {
+-			const eol = indexOfEol(chunk, pos);
+-			if (eol === -1) {
+-				leftover = chunk.slice(pos);
+-				break;
+-			}
+-			const line = decoder.decode(chunk.slice(pos, eol));
+-			pos = eol + 2;
+-			if (line) {
+-				yield { line };
+-			} else {
+-				// end of headers
+-				leftover = chunk.slice(pos);
+-				yield { line: null, leftover };
+-				reader.releaseLock();
+-				return;
+-			}
+-		}
+-	}
+-}
+-
+-function createChunkedParseStream() {
+-	let dataSize = -1;
+-	let buffer: Uint8Array | null = null;
+-
+-	return new TransformStream<Uint8Array, Uint8Array>({
+-		transform(chunk, controller) {
+-			buffer = buffer ? concat(buffer, chunk) : chunk;
+-
+-			if (dataSize !== -1) {
+-				if (buffer.length >= dataSize + 2) {
+-					const chunkData = buffer.slice(0, dataSize);
+-					buffer = buffer.slice(dataSize + 2);
+-					controller.enqueue(chunkData);
+-					dataSize = -1;
+-				} else {
+-					return; // not enough data, wait for more
+-				}
+-			}
+-
+-			let pos;
+-			while ((pos = indexOfEol(buffer, 0)) >= 0) {
+-				// while we can find a chunk boundary
+-				if (pos === 0) {
+-					// skip empty chunks
+-					buffer = buffer.slice(2);
+-					continue;
+-				}
+-
+-				const size = parseInt(decoder.decode(buffer.slice(0, pos)), 16);
+-				if (isNaN(size)) {
+-					throw new Error('Invalid chunk size');
+-				}
+-				buffer = buffer.slice(pos + 2);
+-
+-				if (buffer.length >= size + 2) {
+-					// we got a whole chunk
+-					const chunkData = buffer.slice(0, size);
+-					buffer = buffer.slice(size + 2);
+-					controller.enqueue(chunkData);
+-				} else {
+-					dataSize = size;
+-					break; // not enough data, wait for more
+-				}
+-			}
+-		},
+-
+-		flush(controller) {
+-			// in case there's unprocessed data left in the buffer when the stream is closed
+-			if (buffer && buffer.length > 0) {
+-				controller.enqueue(buffer);
+-				buffer = null;
+-			}
+-		},
+-	});
+-}
+-
+-function createContentLengthStream(contentLength: number) {
+-	let bytesRead = 0;
+-	return new TransformStream<Uint8Array, Uint8Array>({
+-		transform(chunk, controller) {
+-			if (bytesRead + chunk.byteLength < contentLength) {
+-				controller.enqueue(chunk);
+-				bytesRead += chunk.byteLength;
+-			} else {
+-				controller.enqueue(chunk.subarray(0, contentLength - bytesRead));
+-				controller.terminate();
+-			}
+-		},
+-	});
+-}
+-
+-// List of supported content encodings.
+-// These values must be accepted by the `DecompressionStream` class.
+-const ACCEPT_ENCODINGS = new Set(['zstd', 'gzip', 'deflate']);
+-const ACCEPT_ENCODING_HEADER = [...ACCEPT_ENCODINGS].join(', ');
+-
+-const MAX_REDIRECTS = 20;
+-
+-function isSameOrigin(a: URL, b: URL): boolean {
+-	return (
+-		a.protocol === b.protocol && a.hostname === b.hostname && a.port === b.port
+-	);
+-}
+-
+-async function fetchHttp(
+-	req: Request,
+-	url: URL,
+-	redirectCount = 0,
+-	bodyBytes?: Uint8Array | null,
+-): Promise<Response> {
+-	if (redirectCount > MAX_REDIRECTS) {
+-		throw new TypeError('Failed to fetch: too many redirects');
+-	}
+-
+-	const isHttps = url.protocol === 'https:';
+-	const { hostname } = url;
+-	const port = +url.port || (isHttps ? 443 : 80);
+-	const hasContentLength = req.headers.has('content-length');
+-	const socket = new Socket(
+-		// @ts-expect-error Internal constructor
+-		INTERNAL_SYMBOL,
+-		{ hostname, port },
+-		{ secureTransport: isHttps ? 'on' : 'off', connect },
+-	);
+-
+-	// Wire AbortSignal to socket — propagate AbortError so pending I/O rejects
+-	if (req.signal) {
+-		if (req.signal.aborted) {
+-			socket.close();
+-			throw new DOMException('The operation was aborted.', 'AbortError');
+-		}
+-		req.signal.addEventListener(
+-			'abort',
+-			() => {
+-				const err =
+-					req.signal.reason ??
+-					new DOMException('The operation was aborted.', 'AbortError');
+-				// `cancel()`/`abort()` throw on a locked stream; `close()`
+-				// guards the locks and the body pipe aborts via its `signal`.
+-				if (!socket.readable.locked) {
+-					socket.readable.cancel(err);
+-				}
+-				if (!socket.writable.locked) {
+-					socket.writable.abort(err);
+-				}
+-				socket.close(err);
+-			},
+-			{ once: true },
+-		);
+-	}
+-
+-	if (!req.headers.has('host')) {
+-		req.headers.set('host', url.host);
+-	}
+-	if (!req.headers.has('user-agent')) {
+-		req.headers.set('user-agent', navigator.userAgent);
+-	}
+-	if (!req.headers.has('accept')) {
+-		req.headers.set('accept', '*/*');
+-	}
+-
+-	// Enable response compression by default.
+-	// To opt-out, set `accept-encoding` to "identity".
+-	// https://developer.mozilla.org/docs/Web/HTTP/Headers/Accept-Encoding
+-	if (!req.headers.has('accept-encoding')) {
+-		req.headers.set('accept-encoding', ACCEPT_ENCODING_HEADER);
+-	}
+-
+-	if (!req.body || hasContentLength) {
+-		req.headers.set('connection', 'close');
+-	} else {
+-		req.headers.set('connection', 'keep-alive');
+-		req.headers.set('transfer-encoding', 'chunked');
+-	}
+-
+-	const headerParts = [`${req.method} ${url.pathname}${url.search} HTTP/1.1`];
+-	for (const [name, value] of req.headers) {
+-		headerParts.push(`${name}: ${value}`);
+-	}
+-	headerParts.push('', '');
+-	const header = headerParts.join('\r\n');
+-	const w = socket.writable.getWriter();
+-	await w.write(encoder.encode(header));
+-
+-	// Buffer the request body on the first call so it can be replayed on 307/308 redirects.
+-	// On subsequent redirects, `bodyBytes` is passed in directly.
+-	if (req.body && bodyBytes === undefined) {
+-		const chunks: Uint8Array[] = [];
+-		for await (const chunk of req.body) {
+-			chunks.push(chunk);
+-		}
+-		const totalLength = chunks.reduce((sum, c) => sum + c.byteLength, 0);
+-		bodyBytes = new Uint8Array(totalLength);
+-		let offset = 0;
+-		for (const c of chunks) {
+-			bodyBytes.set(c, offset);
+-			offset += c.byteLength;
+-		}
+-	}
+-
+-	// Flush the request body
+-	if (bodyBytes && bodyBytes.byteLength > 0) {
+-		if (hasContentLength) {
+-			await w.write(bodyBytes);
+-		} else {
+-			await w.write(encoder.encode(`${bodyBytes.byteLength.toString(16)}\r\n`));
+-			await w.write(bodyBytes);
+-			await w.write(encoder.encode('\r\n0\r\n\r\n'));
+-		}
+-		w.releaseLock();
+-	} else {
+-		w.releaseLock();
+-	}
+-
+-	const resHeaders = new Headers();
+-	const r = socket.readable.getReader();
+-
+-	const hi = headersIterator(r);
+-
+-	// Parse response status line — use indexOf to preserve multi-word status text
+-	const firstLine = await hi.next();
+-	if (firstLine.done || !firstLine.value.line) {
+-		throw new Error('Failed to read response header');
+-	}
+-	const statusLine = firstLine.value.line;
+-	const firstSpace = statusLine.indexOf(' ');
+-	if (firstSpace === -1) {
+-		throw new Error(`Invalid HTTP response status line: ${statusLine}`);
+-	}
+-	const secondSpace = statusLine.indexOf(' ', firstSpace + 1);
+-	const statusStr =
+-		secondSpace === -1
+-			? statusLine.slice(firstSpace + 1)
+-			: statusLine.slice(firstSpace + 1, secondSpace);
+-	const statusText =
+-		secondSpace === -1 ? '' : statusLine.slice(secondSpace + 1);
+-	const status = +statusStr;
+-	if (isNaN(status)) {
+-		throw new Error(`Invalid HTTP status code: ${statusStr}`);
+-	}
+-
+-	// Parse response headers — use append() to support multi-value headers (e.g. Set-Cookie)
+-	let leftover: Uint8Array | undefined;
+-	for await (const v of hi) {
+-		if (typeof v.line === 'string') {
+-			const col = v.line.indexOf(':');
+-			const name = v.line.slice(0, col);
+-			const value = v.line.slice(col + 1).trim();
+-			resHeaders.append(name, value);
+-		} else {
+-			leftover = v.leftover;
+-		}
+-	}
+-
+-	// Redirect
+-	if (((status / 100) | 0) === 3) {
+-		if (req.redirect === 'error') {
+-			socket.close();
+-			throw new TypeError(
+-				`URI requested responds with a redirect, redirect mode is set to error: ${url}`,
+-			);
+-		}
+-
+-		if (req.redirect === 'follow') {
+-			socket.close();
+-			const loc = resHeaders.get('location');
+-			if (!loc) {
+-				throw new Error(
+-					`No "Location" header in ${status} redirect from "${url}"`,
+-				);
+-			}
+-			const redirectUrl = new URL(loc, req.url);
+-			let method: RequestInit['method'] = 'GET';
+-			let redirectBody: Uint8Array | null = null;
+-			if (status === 307 || status === 308) {
+-				method = req.method;
+-				redirectBody = bodyBytes ?? null;
+-			}
+-
+-			// Forward headers, but strip Authorization on cross-origin redirects
+-			const redirectHeaders = new Headers(req.headers);
+-			redirectHeaders.delete('host');
+-			if (!isSameOrigin(url, redirectUrl)) {
+-				redirectHeaders.delete('authorization');
+-			}
+-
+-			const redirect = new Request(redirectUrl, {
+-				method,
+-				body: redirectBody,
+-				headers: redirectHeaders,
+-				redirect: req.redirect,
+-				signal: req.signal,
+-			});
+-			const res = await fetchHttp(
+-				redirect,
+-				redirectUrl,
+-				redirectCount + 1,
+-				redirectBody,
+-			);
+-			res.redirected = true;
+-			return res;
+-		}
+-
+-		// For "manual", just continue with the regular logic
+-	}
+-
+-	const resContentLength = resHeaders.get('content-length');
+-	const resStream =
+-		typeof resContentLength === 'string'
+-			? createContentLengthStream(Number(resContentLength))
+-			: resHeaders.get('transfer-encoding') === 'chunked'
+-				? createChunkedParseStream()
+-				: new TransformStream<Uint8Array, Uint8Array>();
+-
+-	if (leftover) {
+-		const w = resStream.writable.getWriter();
+-		w.write(leftover);
+-		w.releaseLock();
+-		leftover = undefined;
+-	}
+-	let resBody = socket.readable.pipeThrough(
+-		resStream,
+-		req.signal ? { signal: req.signal } : undefined,
+-	);
+-
+-	// Decompress the response if the "content-encoding"
+-	// header is set to a supported decompression format
+-	const contentEncoding = resHeaders.get('content-encoding');
+-	if (
+-		typeof contentEncoding === 'string' &&
+-		ACCEPT_ENCODINGS.has(contentEncoding)
+-	) {
+-		resBody = resBody.pipeThrough(
+-			new DecompressionStream(contentEncoding as CompressionFormat),
+-		);
+-	}
+-
+-	const res = new Response(resBody, {
+-		status,
+-		statusText,
+-		headers: resHeaders,
+-	});
+-	res.url = url.href;
+-	return res;
+-}
+-
+ async function fetchBlob(req: Request, url: URL) {
+ 	if (req.method !== 'GET') {
+ 		throw new Error(
+@@ -443,8 +59,6 @@ async function fetchFile(req: Request, url: URL) {
+ 
+ const fetchers = new Map<string, (req: Request, url: URL) => Promise<Response>>(
+ 	[
+-		['http:', fetchHttp],
+-		['https:', fetchHttp],
+ 		['blob:', fetchBlob],
+ 		['data:', fetchData],
+ 		['file:', fetchFile],
+@@ -453,35 +67,8 @@ const fetchers = new Map<string, (req: Request, url: URL) => Promise<Response>>(
+ 	],
+ );
+ 
+-/**
+- * The global `fetch()` method starts the process of fetching a resource from the network, returning a promise which is fulfilled once the response is available.
+- *
+- * ### Supported Protocols
+- *
+- * | Protocol | Description                                                                 |
+- * |----------|-----------------------------------------------------------------------------|
+- * | `http:`  | Fetch data from the network using the HTTP protocol                         |
+- * | `https:` | Fetch data from the network using the HTTPS protocol                        |
+- * | `blob:`  | Fetch data from a URL constructed by {@link URL.createObjectURL | `URL.createObjectURL()`}                |
+- * | `data:`  | Fetch data from a [Data URI](https://developer.mozilla.org/docs/Web/HTTP/Basics_of_HTTP/Data_URLs) (possibly base64-encoded)                        |
+- * | `sdmc:`  | Fetch data from a local file on the SD card                                 |
+- * | `romfs:` | Fetch data from the RomFS partition of the nx.js application                |
+- * | `file:`  | Same as `sdmc:`                                                             |
+- *
+- * @example
+- *
+- * ```typescript
+- * fetch('http://jsonip.com')
+- *   .then(res => res.json())
+- *   .then(data => {
+- *     console.log(`Current IP address: ${data.ip}`);
+- *   });
+- * ```
+- *
+- * @see https://developer.mozilla.org/docs/Web/API/fetch
+- */
+-// NOTE: Intentionally not an async function so that `Object.prototype.toString` returns "[object Function]"
+-export function fetch(
++/** Fetches a local resource or an in-memory URL. */
++export async function fetch(
+ 	input: string | URL | Request,
+ 	init?: RequestInit,
+ ): Promise<Response> {
+@@ -489,7 +76,7 @@ export function fetch(
+ 	const url = new URL(req.url);
+ 	const fetcher = fetchers.get(url.protocol);
+ 	if (!fetcher) {
+-		throw new Error(`scheme '${url.protocol.slice(0, -1)}' not supported`);
++		throw new TypeError(`Offline runtime does not support ${url.protocol} fetch`);
+ 	}
+ 	return fetcher(req, url).then((res) => {
+ 		if (!res.url) res.url = url.href;
+diff --git a/packages/runtime/src/index.ts b/packages/runtime/src/index.ts
+index a7ef789..e8e698c 100644
+--- a/packages/runtime/src/index.ts
++++ b/packages/runtime/src/index.ts
+@@ -69,10 +69,6 @@ export type {
+ export type * from './types';
+ export type * from './uint8array';
+ 
+-import './storage';
+-
+-export type * from './storage';
+-
+ /**
+  * The `WebAssembly` JavaScript object acts as the namespace for all
+  * {@link https://developer.mozilla.org/docs/WebAssembly | WebAssembly}-related functionality.
+@@ -312,17 +308,6 @@ import './compression-streams';
+ 
+ export type * from './compression-streams';
+ 
+-import './websocket';
+-
+-export type {
+-	BinaryType,
+-	CloseEvent,
+-	CloseEventInit,
+-	MessageEvent,
+-	MessageEventInit,
+-	WebSocket,
+-} from './websocket';
+-
+ import { dispatchKeyboardEvents } from './keyboard';
+ import { dispatchTouchEvents } from './touchscreen';
+ import { sweepGamepadConnections } from './navigator/gamepad';
+diff --git a/packages/runtime/src/navigator.ts b/packages/runtime/src/navigator.ts
+index 0c7a008..4f4e3ad 100644
+--- a/packages/runtime/src/navigator.ts
++++ b/packages/runtime/src/navigator.ts
+@@ -8,7 +8,7 @@ import {
+ 	type VirtualKeyboard,
+ 	create as newVirtualKeyboard,
+ } from './navigator/virtual-keyboard';
+-import { Application, type Vibration } from './switch';
++import type { Vibration } from './switch';
+ import { bluetooth } from './navigator/bluetooth';
+ import { usb } from './navigator/usb';
+ 
+@@ -64,40 +64,9 @@ export class Navigator {
+ 		return 'Horizon arm64';
+ 	}
+ 
+-	/**
+-	 * The value used for the `User-Agent` request header for
+-	 * HTTP requests initiated with {@link fetch | `fetch()`}.
+-	 *
+-	 * @example "my-app/0.0.1 (Switch; en-us; rv:14.1.2|AMS 1.5.4|E) nx.js/0.0.18"
+-	 * @see https://developer.mozilla.org/docs/Web/API/Navigator/userAgent
+-	 */
++	/** Local platform identification for game libraries. */
+ 	get userAgent() {
+-		if (!state.ua) {
+-			let name: string;
+-			let version: string;
+-			try {
+-				name = Application.self.name;
+-				version = Application.self.version;
+-			} catch {
+-				name = 'unknown';
+-				version = '0.0.0';
+-			}
+-			const rv = [$.version.hos];
+-			try {
+-				const ams = $.version.ams;
+-				if (ams) {
+-					rv.push(`AMS ${ams}`);
+-					const emummc = $.version.emummc;
+-					if (typeof emummc === 'boolean') rv.push(emummc ? 'E' : 'S');
+-				}
+-			} catch (error) {
+-				$.printErr(`[nxjs] Optional User-Agent metadata unavailable: ${error}\n`);
+-			}
+-			state.ua = `${name}/${version} (Switch; en-us; rv:${rv.join(
+-				'|',
+-			)}) nx.js/${$.version.nxjs}`;
+-		}
+-		return state.ua;
++		return `nx.rpg (Switch; Horizon ${$.version.hos}) nx.js/${$.version.nxjs}`;
+ 	}
+ 
+ 	/**
+diff --git a/packages/runtime/src/switch/index.ts b/packages/runtime/src/switch/index.ts
+index 42bc7c8..72a9de8 100644
+--- a/packages/runtime/src/switch/index.ts
++++ b/packages/runtime/src/switch/index.ts
+@@ -1,38 +1,24 @@
+ import { $ } from '../$';
+ import { INTERNAL_SYMBOL } from '../internal';
+ import { Event } from '../polyfills/event';
+-import {
+-	createServer,
+-	parseAddress,
+-	Server,
+-	Socket,
+-	connect as tcpConnect,
+-} from '../tcp';
++import type { Socket } from '../tcp';
+ import { pathToString } from '../utils';
+ import { Env } from './env';
+ 
+ export const nxrpgForm = (initial: string, max: number, mode: number) => $.nxrpgForm(initial, max, mode);
+ export const nxrpgUtf8 = (data: Uint8Array) => $.nxrpgUtf8(data);
+ export * from '../fs';
+-export type { DatagramEventInit, DatagramOptions } from '../udp';
+-export {
+-	DatagramEvent,
+-	DatagramSocket,
+-	listenDatagram,
+-} from '../udp';
+ export * from './album';
+-export * from './dns';
+ export * from './env';
+ export * from './file-system';
+ export * from './inspect';
+ export * from './irsensor';
+-export * from './nifm';
+-export * from './ns';
+-export * from './profile';
+-export * from './savedata';
+ export * from './service';
+-export { Socket, Server };
+-export { WebApplet, type WebAppletOptions } from '../web-applet';
++
++// Internal binding declarations still refer to these upstream types.
++export type { Application } from './ns';
++export type { Profile, ProfileUid } from './profile';
++export type { SaveData, SaveDataCreationInfo } from './savedata';
+ 
+ export type PathLike = string | URL;
+ 
+@@ -353,39 +339,6 @@ export function chdir(dir: PathLike) {
+ 	$.chdir(pathToString(dir));
+ }
+ 
+-/**
+- * Creates a TCP connection to the specified `address`.
+- *
+- * @param address Hostname and port number of the destination TCP server to connect to.
+- * @param opts Socket options, for example to create a secure TLS connection.
+- * @see https://sockets-api.proposal.wintercg.org
+- */
+-export function connect<Host extends string, Port extends string>(
+-	address: `${Host}:${Port}` | SocketAddress,
+-	opts?: SocketOptions,
+-) {
+-	return new Socket(
+-		// @ts-expect-error Internal constructor
+-		INTERNAL_SYMBOL,
+-		typeof address === 'string' ? parseAddress(address) : address,
+-		{ ...opts, connect: tcpConnect },
+-	);
+-}
+-
+-/**
+- * Creates a TCP server bound to the specified `port` number.
+- *
+- * @param opts Object containing the port number and other configuration properties.
+- */
+-export function listen(opts: ListenOptions) {
+-	const { ip = '0.0.0.0', port, accept } = opts;
+-	const server = createServer(ip, port);
+-	if (accept) {
+-		server.addEventListener('accept', accept);
+-	}
+-	return server;
+-}
+-
+ /**
+  * Returns the "applet type" of the running application.
+  *
+diff --git a/source/async.cc b/source/async.cc
+index 577758e..3b6d599 100644
+--- a/source/async.cc
++++ b/source/async.cc
+@@ -48,111 +48,169 @@ static void nx_async_relieve_native_pressure(Isolate *iso) {
+ 	}
+ }
+ 
+-// Runs on a libuv worker thread. NO V8 API allowed here.
+-static void nx_uv_work_cb(uv_work_t *uvreq) {
+-	nx_work_t *req = reinterpret_cast<nx_work_t *>(uvreq);
+-	req->work_cb(req);
+-}
+-
+-// Runs on the loop thread after the worker finishes. V8 API allowed.
+-static void nx_uv_after_work_cb(uv_work_t *uvreq, int status) {
+-	nx_work_t *req = reinterpret_cast<nx_work_t *>(uvreq);
+-	Isolate *iso = req->iso;
+-	nx_context_t *ctx = nx_ctx(iso);
++namespace {
++constexpr unsigned max_workers = 8;
++constexpr u64 completion_budget_ns = 2'000'000;
++
++struct WorkList {
++	nx_work_t *first = nullptr;
++	nx_work_t *last = nullptr;
++
++	void push(nx_work_t *work) {
++		work->next = nullptr;
++		if (last) last->next = work;
++		else first = work;
++		last = work;
++	}
+ 
+-	{
+-		Isolate::Scope iso_scope(iso);
+-		HandleScope scope(iso);
+-		// During teardown (Switch.exit / + / HOME mid-flight) the main loop's
+-		// Context::Scope has already been popped, so the isolate has no current
+-		// context. A queued work item's after-work callback can still fire here
+-		// (the exit path drains the loop with uv_run before disposing the
+-		// isolate), and entering an empty context would Data Abort @ 0x0 inside
+-		// v8::Context::Enter(). Fall back to the context captured on the work
+-		// request; if neither is available, the runtime is going away — drop the
+-		// result (free data + delete req below) instead of resolving.
+-		Local<Context> context = iso->GetCurrentContext();
+-		if (context.IsEmpty() && !req->context.IsEmpty()) {
+-			context = req->context.Get(iso);
++	nx_work_t *pop() {
++		nx_work_t *work = first;
++		if (work) {
++			first = work->next;
++			if (!first) last = nullptr;
+ 		}
+-		if (context.IsEmpty()) {
+-			req->resolver.Reset();
+-			req->context.Reset();
+-			if (req->data) {
+-				if (req->data_dtor) {
+-					req->data_dtor(req->data);
+-				} else {
+-					free(req->data);
+-				}
+-			}
+-			delete req;
+-			return;
+-		}
+-		Context::Scope ctx_scope(context);
+-
+-		Local<Promise::Resolver> resolver = req->resolver.Get(iso);
++		return work;
++	}
++};
++
++struct WorkPool {
++	Mutex mutex;
++	CondVar ready;
++	Thread threads[max_workers];
++	WorkList pending;
++	WorkList complete;
++	unsigned workers = 0;
++	bool closing = false;
++	bool abandon_pending = false;
++};
++WorkPool pool;
++
++void worker(void *) {
++	mutexLock(&pool.mutex);
++	for (;;) {
++		while (!pool.pending.first && !pool.closing)
++			condvarWait(&pool.ready, &pool.mutex);
++		if (pool.closing && (pool.abandon_pending || !pool.pending.first)) break;
++		nx_work_t *work = pool.pending.pop();
++		mutexUnlock(&pool.mutex);
++		work->work_cb(work);
++		mutexLock(&pool.mutex);
++		pool.complete.push(work);
++	}
++	mutexUnlock(&pool.mutex);
++}
+ 
+-		TryCatch try_catch(iso);
+-		MaybeLocal<Value> maybe_result = req->after_work_cb(iso, req);
++void release(nx_work_t *work) {
++	work->resolver.Reset();
++	work->context.Reset();
++	if (work->data_dtor) work->data_dtor(work->data);
++	else free(work->data);
++	delete work;
++}
+ 
+-		if (try_catch.HasCaught() || maybe_result.IsEmpty()) {
+-			// after_work_cb left an exception pending -> reject.
+-			Local<Value> err = try_catch.Exception();
+-			if (err.IsEmpty()) {
+-				err = Exception::Error(nx_str(iso, "async operation failed"));
++void complete(nx_work_t *work, bool deliver) {
++	Isolate *iso = work->iso;
++	Isolate::Scope entered(iso);
++	HandleScope handles(iso);
++	Local<Context> context = work->context.Get(iso);
++	Context::Scope scoped_context(context);
++	{
++		TryCatch caught(iso);
++		// Native completion also transfers or destroys payloads owned by the
++		// work item. Run it while the isolate is alive, even during shutdown.
++		MaybeLocal<Value> result = work->after_work_cb(iso, work);
++		if (deliver) {
++			Local<Promise::Resolver> resolver = work->resolver.Get(iso);
++			if (caught.HasCaught() || result.IsEmpty()) {
++				Local<Value> error = caught.Exception();
++				if (error.IsEmpty()) error = Exception::Error(nx_str(iso, "async operation failed"));
++				[[maybe_unused]] auto rejected = resolver->Reject(context, error);
++			} else {
++				[[maybe_unused]] auto resolved = resolver->Resolve(context, result.ToLocalChecked());
+ 			}
+-			resolver->Reject(context, err).Check();
+-		} else {
+-			resolver->Resolve(context, maybe_result.ToLocalChecked()).Check();
+ 		}
+ 	}
++	release(work);
++	if (deliver) {
++		iso->PerformMicrotaskCheckpoint();
++		nx_async_relieve_native_pressure(iso);
++	}
++}
+ 
+-	req->resolver.Reset();
+-	req->context.Reset();
+-	if (req->data) {
+-		if (req->data_dtor) {
+-			req->data_dtor(req->data);
+-		} else {
+-			free(req->data);
++nx_work_t *take_completion() {
++	mutexLock(&pool.mutex);
++	nx_work_t *work = pool.complete.pop();
++	mutexUnlock(&pool.mutex);
++	return work;
++}
++} // namespace
++
++unsigned nx_async_start(unsigned workers, size_t stack_size) {
++	mutexInit(&pool.mutex);
++	condvarInit(&pool.ready);
++	while (pool.workers < workers && pool.workers < max_workers) {
++		Thread *thread = &pool.threads[pool.workers];
++		Result rc = threadCreate(thread, worker, nullptr, nullptr, stack_size, 0x2c, -2);
++		if (R_FAILED(rc)) break;
++		rc = threadStart(thread);
++		if (R_FAILED(rc)) {
++			threadClose(thread);
++			break;
+ 		}
++		++pool.workers;
+ 	}
+-	delete req;
+-
+-	// Drain microtasks scheduled by the resolve/reject (the loop also does
+-	// this each frame, but doing it here keeps short async chains snappy).
+-	iso->PerformMicrotaskCheckpoint();
++	return pool.workers;
++}
+ 
+-	// If the native heap is running low (high-rate ArrayBuffer producers
+-	// outpacing GC), ask V8 to reclaim unreferenced external backing stores
+-	// now, before the loop starts the next op. See the helper above.
+-	nx_async_relieve_native_pressure(iso);
++void nx_async_pump() {
++	const u64 start = armGetSystemTick();
++	do {
++		nx_work_t *work = take_completion();
++		if (!work) return;
++		complete(work, true);
++	} while (armTicksToNs(armGetSystemTick() - start) < completion_budget_ns);
++}
+ 
+-	(void)ctx;
+-	(void)status;
++void nx_async_shutdown(bool safely) {
++	mutexLock(&pool.mutex);
++	if (pool.closing) {
++		mutexUnlock(&pool.mutex);
++		return;
++	}
++	pool.closing = true;
++	pool.abandon_pending = !safely;
++	condvarWakeAll(&pool.ready);
++	mutexUnlock(&pool.mutex);
++	for (unsigned n = 0; n < pool.workers; ++n) {
++		threadWaitForExit(&pool.threads[n]);
++		threadClose(&pool.threads[n]);
++	}
++	if (safely) {
++		while (nx_work_t *work = take_completion()) complete(work, false);
++	}
+ }
+ 
+ Local<Promise> nx_queue_async(Isolate *iso, nx_work_t *req, nx_work_cb work_cb,
+                               nx_after_work_cb after_work_cb) {
+ 	Local<Context> context = iso->GetCurrentContext();
+-	Local<Promise::Resolver> resolver =
+-	    Promise::Resolver::New(context).ToLocalChecked();
+-
++	Local<Promise::Resolver> resolver = Promise::Resolver::New(context).ToLocalChecked();
+ 	req->iso = iso;
+ 	req->resolver.Reset(iso, resolver);
+-	// Capture the context the work was queued in, so the after-work callback
+-	// can still resolve/reject even if it fires after the main loop's
+-	// Context::Scope was popped during teardown (see nx_uv_after_work_cb).
+ 	req->context.Reset(iso, context);
+ 	req->work_cb = work_cb;
+ 	req->after_work_cb = after_work_cb;
+-	req->failed = false;
+ 
+-	nx_context_t *ctx = nx_ctx(iso);
+-	const int rc = uv_queue_work(ctx->loop, &req->req, nx_uv_work_cb, nx_uv_after_work_cb);
+-	if (rc < 0) {
+-		fprintf(stderr, "[libuv] uv_queue_work failed rc=%d (%s)\n", rc, uv_err_name(rc));
+-		fflush(stderr);
++	mutexLock(&pool.mutex);
++	const bool accepted = !pool.closing && pool.workers;
++	if (accepted) {
++		pool.pending.push(req);
++		condvarWakeOne(&pool.ready);
++	}
++	mutexUnlock(&pool.mutex);
++	if (!accepted) {
++		release(req);
++		[[maybe_unused]] auto rejected = resolver->Reject(context,
++		    Exception::Error(nx_str(iso, "Offline I/O workers unavailable")));
+ 	}
+-
+ 	return resolver->GetPromise();
+ }
+diff --git a/source/async.h b/source/async.h
+index 7fe2db7..40561ba 100644
+--- a/source/async.h
++++ b/source/async.h
+@@ -18,7 +18,7 @@
+ 	req->data = data;                                                          \
+ 	req->data_dtor = [](void *p) { delete static_cast<type *>(p); };
+ 
+-// Create a Promise, queue `work_cb` on the libuv threadpool, and return the
++// Create a Promise, queue `work_cb` on the native worker pool, and return the
+ // promise to JS synchronously. When the work finishes, `after_work_cb` runs on
+ // the loop thread to build the resolution value (or leaves an exception pending
+ // to reject). The framework frees `req->data` and `req`.
+@@ -27,3 +27,8 @@
+ v8::Local<v8::Promise> nx_queue_async(v8::Isolate *iso, nx_work_t *req,
+                                       nx_work_cb work_cb,
+                                       nx_after_work_cb after_work_cb);
++
++// Workers perform native work only. Pump and normal shutdown run on V8's thread.
++unsigned nx_async_start(unsigned workers, size_t stack_size);
++void nx_async_pump();
++void nx_async_shutdown(bool safely);
+diff --git a/source/canvas.cc b/source/canvas.cc
+index 4510a4d..db7f323 100644
+--- a/source/canvas.cc
++++ b/source/canvas.cc
+@@ -115,29 +115,10 @@ static sk_sp<SkSurface> make_raster_surface(uint8_t *data, uint32_t w,
+ 	return SkSurfaces::WrapPixels(info, data, (size_t)w * 4, nullptr);
+ }
+ 
+-// Return a readable premultiplied-BGRA buffer for the whole canvas (stride =
+-// width*4). For a raster canvas this is `data` directly (no copy: *owned set
+-// false). For a GPU canvas it reads the surface back into a freshly malloc'd
+-// buffer (*owned set true; caller must free). Returns nullptr on failure.
++// A raster surface exposes its premultiplied BGRA backing directly.
+ static uint8_t *canvas_readable_pixels(nx_canvas_t *canvas, bool *owned) {
+ 	*owned = false;
+-	if (!canvas->gpu)
+-		return canvas->data;
+-	if (!canvas->surface || canvas->width == 0 || canvas->height == 0)
+-		return nullptr;
+-	size_t stride = (size_t)canvas->width * 4;
+-	uint8_t *buf = (uint8_t *)malloc(stride * canvas->height);
+-	if (!buf)
+-		return nullptr;
+-	SkImageInfo info =
+-	    SkImageInfo::Make(canvas->width, canvas->height,
+-	                      kBGRA_8888_SkColorType, kPremul_SkAlphaType);
+-	if (!canvas->surface->readPixels(info, buf, stride, 0, 0)) {
+-		free(buf);
+-		return nullptr;
+-	}
+-	*owned = true;
+-	return buf;
++	return canvas->data;
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -267,14 +248,6 @@ bool get_doubles(const FunctionCallbackInfo<Value> &info, double *args, int n,
+ static void nx_canvas_ensure_surface(Isolate *iso,
+                                      nx_canvas_context_2d_t *context) {
+ 	nx_canvas_t *canvas = context->canvas;
+-	// GPU-backed (screen) canvas: the surface + ctx are owned/managed by the
+-	// GPU module (FBO 0), not recreated here. Just ensure ctx is wired.
+-	if (canvas->gpu) {
+-		if (canvas->surface)
+-			context->ctx = canvas->surface->getCanvas();
+-		canvas->surface_dirty = false;
+-		return;
+-	}
+ 	if (!canvas->surface_dirty)
+ 		return;
+ 
+@@ -2389,7 +2362,6 @@ void nx_canvas_context_2d_put_image_data(
+ 	    !info[1]->Int32Value(jsctx).To(&dx) ||
+ 	    !info[2]->Int32Value(jsctx).To(&dy))
+ 		return;
+-	bool gpu = context->canvas->gpu;
+ 	int srcStride = image_data_width * 4;
+ 	int argc = info.Length();
+ 	if (argc == 3) {
+@@ -2421,21 +2393,8 @@ void nx_canvas_context_2d_put_image_data(
+ 		return;
+ 	src += sy * srcStride + sx * 4;
+ 
+-	// Destination: for a raster canvas, blit straight into canvas->data. For a
+-	// GPU canvas, premultiply+swizzle into a tight cols*rows scratch buffer and
+-	// upload it to the sub-rect via SkSurface::writePixels.
+-	int dstStride = gpu ? cols * 4 : (int)context->canvas->width * 4;
+-	uint8_t *dstBase;
+-	uint8_t *scratch = nullptr;
+-	if (gpu) {
+-		scratch = (uint8_t *)malloc((size_t)dstStride * rows);
+-		if (!scratch)
+-			return;
+-		dstBase = scratch;
+-	} else {
+-		dstBase = context->canvas->data + dstStride * dy + 4 * dx;
+-	}
+-	uint8_t *dst = dstBase;
++	const size_t dstStride = size_t(context->canvas->width) * 4;
++	uint8_t *dst = context->canvas->data + dstStride * dy + size_t(dx) * 4;
+ 	for (int y = 0; y < rows; ++y) {
+ 		uint8_t *dstRow = dst;
+ 		uint8_t *srcRow = src;
+@@ -2454,13 +2413,6 @@ void nx_canvas_context_2d_put_image_data(
+ 		dst += dstStride;
+ 		src += srcStride;
+ 	}
+-	if (gpu) {
+-		SkImageInfo ii = SkImageInfo::Make(cols, rows, kBGRA_8888_SkColorType,
+-		                                   kPremul_SkAlphaType);
+-		SkPixmap pm(ii, scratch, (size_t)dstStride);
+-		context->canvas->surface->writePixels(pm, dx, dy);
+-		free(scratch);
+-	}
+ }
+ 
+ // ---- getImageData (premultiplied BGRA -> unpremultiplied RGBA) ----
+@@ -3024,34 +2976,6 @@ uint8_t *nx_canvas_pixels(nx_canvas_t *c) { return c ? c->data : nullptr; }
+ uint32_t nx_canvas_width(nx_canvas_t *c) { return c ? c->width : 0; }
+ uint32_t nx_canvas_height(nx_canvas_t *c) { return c ? c->height : 0; }
+ 
+-void nx_canvas_set_gpu_surface(nx_canvas_t *c, sk_sp<SkSurface> surface) {
+-	if (!c)
+-		return;
+-	// Release the raster backing; adopt the GPU surface.
+-	c->surface.reset();
+-	if (c->data) {
+-		nx_rasters -= c->raster_bytes;
+-		c->raster_bytes = 0;
+-		free(c->data);
+-		c->data = nullptr;
+-	}
+-	c->surface = std::move(surface);
+-	c->gpu = true;
+-	c->surface_dirty = true;  // ensure_surface() will (re)wire context->ctx
+-}
+-
+-void nx_canvas_release_gpu_surface(nx_canvas_t *c) {
+-	if (!c || !c->gpu)
+-		return;
+-	// Drop the GPU surface BEFORE the GL/Ganesh teardown destroys its
+-	// GrDirectContext, and flag the surface dirty so the next 2D draw (if
+-	// any) lazily recreates a raster backing instead of touching a surface
+-	// whose GPU context is gone.
+-	c->surface.reset();
+-	c->gpu = false;
+-	c->surface_dirty = true;
+-}
+-
+ void nx_init_canvas(Isolate *iso, Local<Object> init_obj) {
+ 	NX_SET_FUNC(init_obj, "nxrpgAddGameFace", add_game_face);
+ 	NX_SET_FUNC(init_obj, "canvasNew", nx_canvas_new);
+diff --git a/source/canvas.h b/source/canvas.h
+index 5f37053..2246a3c 100644
+--- a/source/canvas.h
++++ b/source/canvas.h
+@@ -19,11 +19,7 @@
+ /**
+  * `Screen` / `OffscreenCanvas` / `Image` / `ImageBitmap`
+  *
+- * Phase 2.1: raster-backed Skia. `data` is the backing pixel buffer
+- * (kBGRA_8888 / premultiplied, byte layout identical to the former
+- * CAIRO_FORMAT_ARGB32), wrapped by a raster `SkSurface` via MakeRasterDirect.
+- * Keeping `data` lets the screen present path stay a plain memcpy and
+- * get/putImageData stay cheap CPU ops. GPU backing is a Phase 2.2 follow-up.
++ * Skia draws into a premultiplied BGRA raster backing.
+  */
+ // See NX_IMAGE_MAGIC in image.h — discriminates wrapped canvases from
+ // wrapped images in `nx_get_canvas`/`nx_get_image`.
+@@ -37,11 +33,6 @@ typedef struct nx_canvas_s {
+ 	sk_sp<SkSurface> surface;
+ 	size_t raster_bytes = 0;
+ 	bool surface_dirty;
+-	// Phase 2.2: when true, `surface` is a GPU-backed SkSurface (the screen's
+-	// EGL FBO 0) rather than a raster surface over `data`. getImageData/encode
+-	// read it back via SkSurface::readPixels; ensure_surface must not recreate
+-	// it as raster. `data` may be null in this mode.
+-	bool gpu;
+ } nx_canvas_t;
+ 
+ nx_canvas_t *nx_get_canvas(v8::Isolate *iso, v8::Local<v8::Value> obj);
+@@ -58,17 +49,6 @@ uint8_t *nx_canvas_pixels(nx_canvas_t *c);
+ uint32_t nx_canvas_width(nx_canvas_t *c);
+ uint32_t nx_canvas_height(nx_canvas_t *c);
+ 
+-// Phase 2.2: make `c` GPU-backed by adopting `surface` (the screen's EGL FBO 0
+-// SkSurface). The canvas's raster `data`/surface are released; subsequent draws
+-// target the GPU surface and getImageData reads it back. Used by main.cc for
+-// the screen canvas only.
+-void nx_canvas_set_gpu_surface(nx_canvas_t *c, sk_sp<SkSurface> surface);
+-
+-// Reverse of nx_canvas_set_gpu_surface: drop the (about-to-be-destroyed) GPU
+-// surface and demote `c` back to (lazily recreated) raster. Used when a WebGL2
+-// context takes over the screen from a console-initialized 2D present path.
+-void nx_canvas_release_gpu_surface(nx_canvas_t *c);
+-
+ typedef struct nx_rgba_s {
+ 	double r, g, b, a;
+ } nx_rgba_t;
+diff --git a/source/main.cc b/source/main.cc
+index b982a13..15fa5bc 100644
+--- a/source/main.cc
++++ b/source/main.cc
+@@ -17,7 +17,6 @@
+ #include <png.h>
+ #include <switch.h>
+ #include <turbojpeg.h>
+-#include <uv.h>
+ #include <v8.h>
+ #include <webp/decode.h>
+ #include <zlib.h>
+@@ -27,7 +26,7 @@
+ #include "error.h"
+ #include "hidsys.h"
+ #include "module.h"
+-#include "skia_gpu.h"
++#include "async.h"
+ #include "types.h"
+ #include "native_budget.h"
+ #include "util.h"
+@@ -35,14 +34,7 @@
+ #include "nxrpg_fps_overlay.hpp"
+ 
+ #include "include/core/SkMilestone.h"
+-#include "include/core/SkSurface.h"
+-
+-// Phase 2.2: the screen canvas is backed by a GPU SkSurface (EGL FBO 0) and
+-// presented via eglSwapBuffers when GPU bringup succeeds. If it fails (e.g.
+-// Mesa starved for memory in applet mode), we fall back to a raster SkSurface
+-// presented by blitting into the libnx framebuffer (the proven Phase 2.1
+-// path). `screen_is_gpu` records which path is active for the present loop.
+-static bool screen_is_gpu = false;
++
+ // Memory regime, set in main() before the loop: true in applet mode (~512 MiB
+ // grant). Gates GPU MSAA sample count (applet can't afford 4x MSAA).
+ static bool g_tight_memory = false;
+@@ -52,7 +44,6 @@ static bool g_tight_memory = false;
+ #define NX_MODULE(name)                                                        \
+ 	void nx_init_##name(v8::Isolate *, v8::Local<v8::Object>)
+ void nx_swkbd_teardown();
+-NX_MODULE(account);
+ NX_MODULE(album);
+ NX_MODULE(applet);
+ NX_MODULE(audio);
+@@ -61,7 +52,6 @@ NX_MODULE(bluetooth);
+ NX_MODULE(canvas);
+ NX_MODULE(compression);
+ NX_MODULE(crypto);
+-NX_MODULE(dns);
+ NX_MODULE(dommatrix);
+ NX_MODULE(error);
+ NX_MODULE(font);
+@@ -71,18 +61,12 @@ NX_MODULE(gamepad);
+ NX_MODULE(image);
+ NX_MODULE(irs);
+ NX_MODULE(memory);
+-NX_MODULE(nifm);
+-NX_MODULE(ns);
+ NX_MODULE(path2d);
+ NX_MODULE(service);
+ NX_MODULE(swkbd);
+-NX_MODULE(tcp);
+-NX_MODULE(tls);
+-NX_MODULE(udp);
+ NX_MODULE(url);
+ NX_MODULE(usb);
+ NX_MODULE(video);
+-NX_MODULE(web);
+ NX_MODULE(window);
+ #undef NX_MODULE
+ 
+@@ -118,6 +102,7 @@ extern "C" char *fake_heap_start;
+ extern "C" char *fake_heap_end;
+ 
+ static void nx_emergency_teardown(void);
++namespace { void stop_boot_guard(); }
+ 
+ // ---------------------------------------------------------------------------
+ // V8 fatal error / OOM handlers.
+@@ -167,7 +152,7 @@ static void nx_v8_oom_cb(const char *location, const v8::OOMDetails &details) {
+ }
+ 
+ // ---------------------------------------------------------------------------
+-// Rendering state (Phase 1: Cairo raster -> libnx framebuffer memcpy).
++// Rendering state for the CPU canvas and the startup console.
+ // ---------------------------------------------------------------------------
+ static PrintConsole *print_console = NULL;
+ static NWindow *win = NULL;
+@@ -193,9 +178,6 @@ static int is_running = 1;
+ static bool g_nv_early_ref = false;
+ static void *g_display_parachute = NULL;
+ static nx_context_t *g_nx_ctx = NULL;
+-static uv_loop_t *g_loop = NULL;
+-static bool g_loop_initialized = false;
+-static bool g_socket_initialized = false;
+ static bool g_pl_initialized = false;
+ static bool g_romfs_nxjs_mounted = false;
+ static bool g_romfs_app_mounted = false;
+@@ -203,29 +185,6 @@ static bool g_mman_teardown_done = false;
+ static bool g_emergency_teardown_started = false;
+ static FILE *g_debug_fd = NULL;
+ 
+-// The Switch libuv port wakes its loop with a one-byte socket write and
+-// aborts on an unexpected result. Preserve that result and errno verbatim.
+-static std::atomic<int> g_uv_wake_fd{-1};
+-static std::atomic<const char *> g_uv_phase{"startup"};
+-
+-extern "C" ssize_t __real_write(int fd, const void *buf, size_t size);
+-extern "C" ssize_t __wrap_write(int fd, const void *buf, size_t size) {
+-	const ssize_t result = __real_write(fd, buf, size);
+-	if (size == 1 && result != 1 && fd >= 0 &&
+-	    fd == g_uv_wake_fd.load(std::memory_order_relaxed)) {
+-		const int saved_errno = errno;
+-		if (result != -1 || (saved_errno != EINTR && saved_errno != EAGAIN &&
+-		                     saved_errno != EWOULDBLOCK)) {
+-			fprintf(stderr, "[libuv] wake write fd=%d returned=%zd errno=%d phase=%s\n",
+-			        fd, result, result < 0 ? saved_errno : 0,
+-			        g_uv_phase.load(std::memory_order_relaxed));
+-			fflush(stderr);
+-		}
+-		errno = saved_errno;
+-	}
+-	return result;
+-}
+-
+ static void nx_display_parachute_release(void) {
+ 	if (g_display_parachute != NULL) {
+ 		free(g_display_parachute);
+@@ -256,29 +215,6 @@ void nx_framebuffer_exit() {
+ 	}
+ }
+ 
+-static void nx_close_uv_handles(uv_loop_t *loop, bool drain) {
+-	uv_walk(
+-	    loop,
+-	    [](uv_handle_t *handle, void *) {
+-		    if (uv_is_closing(handle))
+-			    return;
+-		    if (handle->type == UV_POLL) {
+-			    uv_os_fd_t fd = -1;
+-			    if (uv_fileno(handle, &fd) == 0 && fd >= 0) {
+-				    close(fd);
+-			    }
+-		    }
+-		    uv_close(handle, nullptr);
+-	    },
+-	    nullptr);
+-
+-	if (drain) {
+-		// Pump until no active/closing handles remain (bounded to avoid a hang).
+-		for (int i = 0; i < 1000 && uv_run(loop, UV_RUN_NOWAIT) != 0; i++) {
+-		}
+-	}
+-}
+-
+ static void nx_teardown_mman_once(void) {
+ 	if (!g_mman_teardown_done) {
+ 		g_mman_teardown_done = true;
+@@ -292,30 +228,19 @@ static void nx_emergency_teardown(void) {
+ 	g_emergency_teardown_started = true;
+ 	is_running = 0;
+ 
+-	g_uv_phase.store("emergency-teardown", std::memory_order_relaxed);
++	stop_boot_guard();
++	nx_async_shutdown(false);
+ 	fprintf(stderr, "[fatal] emergency native teardown before exit\n");
+ 	fflush(stderr);
+ 
+ 	// Release whatever owns the applet display before returning to hbmenu.
+ 	if (nx_webgl_active()) {
+ 		nx_webgl_exit();
+-	} else if (screen_is_gpu) {
+-		nx_skia_gpu_screen_exit();
+-		screen_is_gpu = false;
+ 	} else if (framebuffer != NULL) {
+ 		nx_framebuffer_exit();
+ 	}
+ 	nx_console_exit();
+ 
+-	if (g_loop_initialized && g_loop != NULL) {
+-		// Do not drain here: close callbacks may run JS-facing async completion
+-		// code, and fatal/OOM callbacks run while V8 is unrecoverable. Closing poll
+-		// fds plus uv_library_shutdown() below is enough to avoid leaving live BSD
+-		// sessions for socketExit().
+-		nx_close_uv_handles(g_loop, false);
+-	}
+-	uv_library_shutdown();
+-
+ 	if (g_nx_ctx != NULL) {
+ 		if (g_nx_ctx->spl_initialized) {
+ 			splExit();
+@@ -327,10 +252,6 @@ static void nx_emergency_teardown(void) {
+ 			mbedtls_entropy_free(&g_nx_ctx->entropy);
+ 			g_nx_ctx->mbedtls_initialized = false;
+ 		}
+-		if (g_nx_ctx->ca_certs_loaded) {
+-			mbedtls_x509_crt_free(&g_nx_ctx->ca_chain);
+-			g_nx_ctx->ca_certs_loaded = false;
+-		}
+ 		if (g_nx_ctx->ft_library) {
+ 			FT_Done_FreeType(g_nx_ctx->ft_library);
+ 			g_nx_ctx->ft_library = NULL;
+@@ -354,10 +275,6 @@ static void nx_emergency_teardown(void) {
+ 		romfsUnmount("nxjs");
+ 		g_romfs_nxjs_mounted = false;
+ 	}
+-	if (g_socket_initialized) {
+-		socketExit();
+-		g_socket_initialized = false;
+-	}
+ 	if (g_debug_fd) {
+ 		fclose(g_debug_fd);
+ 		g_debug_fd = NULL;
+@@ -374,30 +291,13 @@ nx_canvas_s *nx_get_canvas(Isolate *iso, Local<Value> obj);
+ uint8_t *nx_canvas_pixels(nx_canvas_s *c);
+ u32 nx_canvas_width(nx_canvas_s *c);
+ u32 nx_canvas_height(nx_canvas_s *c);
+-void nx_canvas_set_gpu_surface(nx_canvas_s *c, sk_sp<SkSurface> surface);
+-void nx_canvas_release_gpu_surface(nx_canvas_s *c);
+-
+ // Memory-regime accessor for webgl.cc (g_tight_memory is static here).
+ bool nx_tight_memory(void) { return g_tight_memory; }
+ 
+-// Called by webgl.cc before bringing up its own EGL/ES3 context: release
+-// whatever currently owns the default NWindow / display path — the libnx
+-// PrintConsole, the raster framebuffer, or the Skia GPU (EGL) screen path.
+-// `screen` is the screen canvas wrapper (demoted back to raster backing when
+-// it had adopted the Skia GPU surface, so a stale 2D context can't draw into
+-// a surface whose GrDirectContext is destroyed).
+-void nx_screen_release_for_webgl(Isolate *iso, Local<Value> screen) {
++// Release the previous owner of the default display before creating EGL.
++void nx_screen_release_for_webgl(Isolate *, Local<Value>) {
+ 	nx_console_exit();
+-	if (screen_is_gpu) {
+-		nx_canvas_s *canvas = nx_get_canvas(iso, screen);
+-		if (canvas) {
+-			nx_canvas_release_gpu_surface(canvas);
+-		}
+-		nx_skia_gpu_screen_exit();
+-		screen_is_gpu = false;
+-	} else {
+-		nx_framebuffer_exit();
+-	}
++	nx_framebuffer_exit();
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -550,9 +450,9 @@ static void js_env_to_object(const FunctionCallbackInfo<Value> &info) {
+ // through the usual launcher return path. No timed-out game is resumed.
+ namespace {
+ struct BootGuard {
+-	uv_thread_t thread;
+-	uv_mutex_t lock;
+-	uv_cond_t wake;
++	Thread thread;
++	Mutex lock;
++	CondVar wake;
+ 	Isolate *isolate = nullptr;
+ 	uint64_t deadline = 0;
+ 	bool stop = false;
+@@ -561,45 +461,47 @@ struct BootGuard {
+ static BootGuard guard;
+ 
+ static void watch_boot(void *) {
+-	uv_mutex_lock(&guard.lock);
++	mutexLock(&guard.lock);
+ 	while (!guard.stop) {
+ 		if (!guard.deadline) {
+-			uv_cond_wait(&guard.wake, &guard.lock);
++			condvarWait(&guard.wake, &guard.lock);
+ 			continue;
+ 		}
+-		uint64_t now = uv_hrtime();
++		uint64_t now = armTicksToNs(armGetSystemTick());
+ 		if (now < guard.deadline) {
+-			uv_cond_timedwait(&guard.wake, &guard.lock, guard.deadline - now);
++			condvarWaitTimeout(&guard.wake, &guard.lock, guard.deadline - now);
+ 			continue;
+ 		}
+ 		guard.expired = true;
+ 		guard.deadline = 0;
+ 		guard.isolate->TerminateExecution();
+ 	}
+-	uv_mutex_unlock(&guard.lock);
++	mutexUnlock(&guard.lock);
+ }
+ 
+ static bool start_boot_guard(Isolate *iso) {
+-	if (uv_mutex_init(&guard.lock)) return false;
+-	if (!uv_cond_init(&guard.wake)) {
+-		guard.isolate = iso;
+-		if (!uv_thread_create(&guard.thread, watch_boot, nullptr)) return true;
+-		guard.isolate = nullptr;
+-		uv_cond_destroy(&guard.wake);
+-	}
+-	uv_mutex_destroy(&guard.lock);
++	mutexInit(&guard.lock);
++	condvarInit(&guard.wake);
++	guard.isolate = iso;
++	Result rc = threadCreate(&guard.thread, watch_boot, nullptr, nullptr,
++	                         128 * 1024, 0x2b, -2);
++	if (R_SUCCEEDED(rc)) {
++		rc = threadStart(&guard.thread);
++		if (R_SUCCEEDED(rc)) return true;
++		threadClose(&guard.thread);
++	}
++	guard.isolate = nullptr;
+ 	return false;
+ }
+ 
+-static void stop_boot_guard() {
++void stop_boot_guard() {
+ 	if (!guard.isolate) return;
+-	uv_mutex_lock(&guard.lock);
++	mutexLock(&guard.lock);
+ 	guard.stop = true;
+-	uv_cond_signal(&guard.wake);
+-	uv_mutex_unlock(&guard.lock);
+-	uv_thread_join(&guard.thread);
+-	uv_cond_destroy(&guard.wake);
+-	uv_mutex_destroy(&guard.lock);
++	condvarWakeOne(&guard.wake);
++	mutexUnlock(&guard.lock);
++	threadWaitForExit(&guard.thread);
++	threadClose(&guard.thread);
+ 	guard.isolate = nullptr;
+ }
+ 
+@@ -610,22 +512,22 @@ static void nxrpg_run_startup_script(const FunctionCallbackInfo<Value> &info) {
+ 		iso->ThrowException(Exception::Error(String::NewFromUtf8Literal(iso, "Cannot start script timer")));
+ 		return;
+ 	}
+-	uv_mutex_lock(&guard.lock);
++	mutexLock(&guard.lock);
+ 	if (guard.deadline || guard.expired) {
+-		uv_mutex_unlock(&guard.lock);
++		mutexUnlock(&guard.lock);
+ 		info.GetReturnValue().Set(false);
+ 		return;
+ 	}
+-	guard.deadline = uv_hrtime() + 30000000000ULL;
+-	uv_cond_signal(&guard.wake);
+-	uv_mutex_unlock(&guard.lock);
++	guard.deadline = armTicksToNs(armGetSystemTick()) + 30000000000ULL;
++	condvarWakeOne(&guard.wake);
++	mutexUnlock(&guard.lock);
+ 	TryCatch caught(iso);
+ 	Local<Value> result;
+ 	bool ok = info[0].As<Function>()->Call(iso->GetCurrentContext(), Undefined(iso), 0, nullptr).ToLocal(&result);
+-	uv_mutex_lock(&guard.lock);
++	mutexLock(&guard.lock);
+ 	guard.deadline = 0;
+ 	bool expired = guard.expired;
+-	uv_mutex_unlock(&guard.lock);
++	mutexUnlock(&guard.lock);
+ 	if (expired) {
+ 		iso->CancelTerminateExecution();
+ 		caught.Reset();
+@@ -692,104 +594,18 @@ static void nx_framebuffer_init(const FunctionCallbackInfo<Value> &info) {
+ 	u32 width = nx_canvas_width(canvas);
+ 	u32 height = nx_canvas_height(canvas);
+ 
+-	// Phase 2.2: renderer choice is per memory regime, using whichever is both
+-	// correct AND fits:
+-	//   - application mode (GiBs free): GPU (EGL FBO 0) with 4x MSAA. MSAA is
+-	//     required because Ganesh's coverage-AA path renderer drops some large
+-	//     concave fills without it; 4x fits easily here.
+-	//   - applet mode (~137 MiB): raster. No MSAA level fits in applet memory,
+-	//     and non-MSAA GPU drops those complex fills, so GPU there would be
+-	//     incorrect. Raster is fully correct and fits. (This also avoids the
+-	//     EGL-mid-loop HID issue that only affected applet+GPU.)
+-	// A failed GPU init in application mode still falls back to raster below.
+-	//
+-	// nxjs.ini [renderer] mode overrides this: `auto` keeps the regime default;
+-	// `cpu` forces raster; `gpu` attempts GPU even in applet mode. GPU init that
+-	// returns null ALWAYS falls back to raster (never a hard failure), so `gpu`
+-	// can't crash startup.
+-	bool want_gpu;
+-	switch (ctx->config.renderer) {
+-	case NX_RENDER_CPU:
+-		want_gpu = false;
+-		break;
+-	case NX_RENDER_GPU:
+-		want_gpu = true;
+-		break;
+-	case NX_RENDER_AUTO:
+-	default:
+-		want_gpu = !g_tight_memory;
+-		break;
+-	}
+-	// Resolve the GPU resource-cache budget (MiB; 0 = leave Skia's default).
+-	// AUTO: Pixi manages its own GL textures. Bound the separate Skia 2D
+-	// cache to 96 MiB, Skia default in applet mode (tight RAM — a big cache
+-	// would starve Mesa). An explicit `[renderer] gpu_cache` overrides.
+-	uint32_t gpu_cache_mib = ctx->config.gpu_cache_mib;
+-	if (gpu_cache_mib == NX_GPU_CACHE_AUTO)
+-		gpu_cache_mib = g_tight_memory ? 0u : 96u;
+-	sk_sp<SkSurface> gpu =
+-	    want_gpu ? nx_skia_gpu_screen_init(width, height, /*samples=*/4,
+-	                                       gpu_cache_mib)
+-	             : nullptr;
+-	if (gpu) {
+-		nx_canvas_set_gpu_surface(canvas, gpu);
+-		screen_is_gpu = true;
+-		js_framebuffer = nullptr;
+-		// Bringing up EGL/Mesa (which claims the NWindow + nvidia driver
+-		// resources) can leave HID not delivering input when it runs AFTER the
+-		// pads were configured — notably for async entry modules (top-level
+-		// await), where getContext()/GPU init runs mid-loop rather than before
+-		// it. Re-configure + re-initialize the pads here so button input flows
+-		// regardless of when GPU init happened.
+-		padConfigureInput(8, HidNpadStyleSet_NpadStandard |
+-		                         HidNpadStyleTag_NpadGc);
+-		padInitializeDefault(&ctx->pads[0]);
+-		for (int i = 1; i < 8; i++) {
+-			padInitialize(&ctx->pads[i], (HidNpadIdType)(HidNpadIdType_No1 + i));
+-		}
+-	} else {
+-		// Explain why raster was chosen. If the app explicitly asked for GPU
+-		// but init failed, log it as a config value that wasn't honored.
+-		if (ctx->config.renderer == NX_RENDER_GPU) {
+-			fprintf(stderr,
+-			        "[config] renderer.mode=gpu not honored: GPU/EGL init "
+-			        "failed, falling back to CPU raster\n");
+-		} else {
+-			fprintf(stderr, "[skia] using raster path (%s)\n",
+-			        ctx->config.renderer == NX_RENDER_CPU
+-			            ? "renderer.mode=cpu"
+-			            : (g_tight_memory ? "applet regime"
+-			                              : "GPU init failed, falling back"));
+-		}
+-		fflush(stderr);
+-		screen_is_gpu = false;
+-		js_framebuffer = nx_canvas_pixels(canvas);
+-		js_fb_width = width;
+-		js_fb_height = height;
+-		// Release the display parachute (reserved at boot in the applet
+-		// regime) so the libnx framebuffer allocations below — ~7.5 MiB
+-		// block-linear swapchain + ~3.7 MiB linear staging buffer — are
+-		// guaranteed to be fundable even when the rest of applet memory is
+-		// nearly exhausted (see the parachute allocation in main()).
+-		nx_display_parachute_release();
+-		framebuffer = (Framebuffer *)malloc(sizeof(Framebuffer));
+-		Result fbrc = framebufferCreate(framebuffer, win, width, height,
+-		                                PIXEL_FORMAT_BGRA_8888, 2);
+-		if (R_SUCCEEDED(fbrc)) {
+-			fbrc = framebufferMakeLinear(framebuffer);
+-		}
+-		if (R_FAILED(fbrc)) {
+-			// Out of memory (or display in a bad state): present nothing
+-			// rather than crash. The loop's framebufferBegin() null-guard
+-			// skips the blit; the app keeps running and `+` still exits.
+-			fprintf(stderr,
+-			        "[fb] raster framebuffer init failed: 0x%x (out of "
+-			        "memory?); the screen will stay black\n",
+-			        fbrc);
+-			fflush(stderr);
+-			framebufferClose(framebuffer);
+-			free(framebuffer);
+-			framebuffer = NULL;
++	js_framebuffer = nx_canvas_pixels(canvas);
++	js_fb_width = width;
++	js_fb_height = height;
++	nx_display_parachute_release();
++	framebuffer = static_cast<Framebuffer *>(calloc(1, sizeof(Framebuffer)));
++	if (framebuffer) {
++		Result rc = framebufferCreate(framebuffer, win, width, height,
++		                              PIXEL_FORMAT_BGRA_8888, 2);
++		if (R_SUCCEEDED(rc)) rc = framebufferMakeLinear(framebuffer);
++		if (R_FAILED(rc)) {
++			fprintf(stderr, "[fb] CPU raster framebuffer failed: 0x%x\n", rc);
++			nx_framebuffer_exit();
+ 		}
+ 	}
+ 	ctx->rendering_mode = NX_RENDERING_MODE_CANVAS;
+@@ -1077,22 +893,11 @@ static bool run_script(Isolate *iso, Local<Context> context, const char *src,
+ // ---------------------------------------------------------------------------
+ // `$` bridge construction.
+ // ---------------------------------------------------------------------------
+-// Defined below (after the socket configs); reports the tcp_rx_buf_size of the
+-// SocketInitConfig actually selected for the current memory regime, so the JS
+-// socket layer can size its read buffer to match the native configuration
+-// (1 MiB in application mode, 128 KiB in the lean applet config) instead of
+-// hard-coding 1 MiB and over-allocating the limited ArrayBuffer pool.
+-static u32 nx_selected_tcp_rx_buf_size(void);
+-// The effective SocketInitConfig passed to socketInitialize() (regime base +
+-// nxjs.ini overrides). Forward-declared so build_init_object() can expose it on
+-// `$.config.socket`; defined alongside the socket configs below.
+-static const SocketInitConfig *nx_effective_socket_cfg(void);
+ 
+ static void build_init_object(Isolate *iso, Local<Context> context,
+                               Local<Object> init_obj, const char *entrypoint,
+                               int argc, char *argv[],
+                               const nx_config_t *cfg) {
+-	nx_init_account(iso, init_obj);
+ 	nx_init_album(iso, init_obj);
+ 	nx_init_applet(iso, init_obj);
+ 	nx_init_audio(iso, init_obj);
+@@ -1101,7 +906,6 @@ static void build_init_object(Isolate *iso, Local<Context> context,
+ 	nx_init_canvas(iso, init_obj);
+ 	nx_init_compression(iso, init_obj);
+ 	nx_init_crypto(iso, init_obj);
+-	nx_init_dns(iso, init_obj);
+ 	nx_init_dommatrix(iso, init_obj);
+ 	nx_init_error(iso, init_obj);
+ 	nx_init_font(iso, init_obj);
+@@ -1112,18 +916,12 @@ static void build_init_object(Isolate *iso, Local<Context> context,
+ 	nx_init_image(iso, init_obj);
+ 	nx_init_irs(iso, init_obj);
+ 	nx_init_memory(iso, init_obj);
+-	nx_init_nifm(iso, init_obj);
+-	nx_init_ns(iso, init_obj);
+ 	nx_init_path2d(iso, init_obj);
+ 	nx_init_service(iso, init_obj);
+ 	nx_init_swkbd(iso, init_obj);
+-	nx_init_tcp(iso, init_obj);
+-	nx_init_tls(iso, init_obj);
+-	nx_init_udp(iso, init_obj);
+ 	nx_init_url(iso, init_obj);
+ 	nx_init_usb(iso, init_obj);
+ 	nx_init_video(iso, init_obj);
+-	nx_init_web(iso, init_obj);
+ 	nx_init_webgl(iso, init_obj);
+ 	nx_init_window(iso, init_obj);
+ 
+@@ -1238,14 +1036,6 @@ static void build_init_object(Isolate *iso, Local<Context> context,
+ 	}
+ 	init_obj->Set(context, nx_str(iso, "selfNroPath"), self_nro_path).Check();
+ 
+-	// The configured bsdsocket TCP receive buffer size (regime-dependent). The
+-	// JS socket layer sizes its per-socket read buffer to this instead of a
+-	// hard-coded 1 MiB, so applet mode (128 KiB) does not over-allocate.
+-	init_obj
+-	    ->Set(context, nx_str(iso, "tcpRxBufSize"),
+-	          Integer::NewFromUnsigned(iso, nx_selected_tcp_rx_buf_size()))
+-	    .Check();
+-
+ 	// Switch-side config (`$.config`): the EFFECTIVE values applied from
+ 	// nxjs.ini (after clamping/regime defaults), for diagnostics. Mirrors the
+ 	// `version` object pattern above.
+@@ -1259,33 +1049,10 @@ static void build_init_object(Isolate *iso, Local<Context> context,
+ 		     Number::New(iso, (double)cfg->effective_heap_limit));
+ 		cset("codeHeadroomMb",
+ 		     Integer::NewFromUnsigned(iso, cfg->effective_code_headroom_mb));
+-		const char *rmode = cfg->renderer == NX_RENDER_CPU   ? "cpu"
+-		                    : cfg->renderer == NX_RENDER_GPU ? "gpu"
+-		                                                     : "auto";
+-		cset("renderer", nx_str(iso, rmode));
+-		cset("v8Flags",
+-		     nx_str_lossy(iso, cfg->v8_flags ? cfg->v8_flags : ""));
+-
+-		const SocketInitConfig *esc = nx_effective_socket_cfg();
+-		Local<Object> sock = Object::New(iso);
+-		auto sset = [&](const char *k, u32 v) {
+-			sock->Set(context, nx_str(iso, k),
+-			          Integer::NewFromUnsigned(iso, v))
+-			    .Check();
+-		};
+-		sset("tcpTxBufSize", esc->tcp_tx_buf_size);
+-		sset("tcpRxBufSize", esc->tcp_rx_buf_size);
+-		sset("tcpTxBufMaxSize", esc->tcp_tx_buf_max_size);
+-		sset("tcpRxBufMaxSize", esc->tcp_rx_buf_max_size);
+-		sset("udpTxBufSize", esc->udp_tx_buf_size);
+-		sset("udpRxBufSize", esc->udp_rx_buf_size);
+-		sset("sbEfficiency", esc->sb_efficiency);
+-		sset("numBsdSessions", esc->num_bsd_sessions);
+-		sset("serviceType", (u32)esc->bsd_service_type);
+-		conf->Set(context, nx_str(iso, "socket"), sock).Check();
+-
+-		// `$.config.threadpool`: effective libuv worker pool settings (the
+-		// values exported via UV_THREADPOOL_SIZE / UV_THREADPOOL_STACK_SIZE).
++		cset("renderer", nx_str(iso, "cpu"));
++		cset("offline", True(iso));
++		cset("v8Flags", nx_str_lossy(iso, cfg->v8_flags ? cfg->v8_flags : ""));
++
+ 		{
+ 			Local<Object> tp = Object::New(iso);
+ 			tp->Set(context, nx_str(iso, "size"),
+@@ -1363,69 +1130,6 @@ static void build_init_object(Isolate *iso, Local<Context> context,
+ // BsdServiceType_Auto (tries bsd:s first) is intentional: bsd:s is required to
+ // bind privileged ports (e.g. a TCP server on port 80).
+ //
+-// The socket layer reserves transfer memory per socket sized roughly as
+-// (tcp_tx_buf_size + tcp_rx_buf_size) * sb_efficiency, drawn from a shared pool
+-// of ~(tcp_tx_max + tcp_rx_max + udp_tx + udp_rx) * sb_efficiency. A previous
+-// config used 1 MiB tx/rx buffers with sb_efficiency=8, reserving ~16 MiB PER
+-// socket — so only ~4 sockets could exist concurrently before connect() failed
+-// with ENOBUFS ("No buffer space available"). That breaks any concurrent
+-// fetch / redirect-follow workload. Use a moderate per-socket footprint
+-// (256 KiB initial, autotuning up to 1 MiB) so 20+ sockets coexist while
+-// preserving high single-stream throughput. The lean config (below) is used in
+-// applet mode (~137 MiB total) where a large reservation starves Mesa/V8 and
+-// bsdsocket faults on libuv's loopback self-wake socketpair (User Break at
+-// bsdsocket+0xe7064).
+-static SocketInitConfig const s_socketInitConfigFull = {
+-    .tcp_tx_buf_size = 256 * 1024,
+-    .tcp_rx_buf_size = 256 * 1024,
+-    .tcp_tx_buf_max_size = 1 * 1024 * 1024,
+-    .tcp_rx_buf_max_size = 1 * 1024 * 1024,
+-    .udp_tx_buf_size = 0x2400,
+-    .udp_rx_buf_size = 0xA500,
+-    .sb_efficiency = 6,
+-    .num_bsd_sessions = 3,
+-    .bsd_service_type = BsdServiceType_Auto,
+-};
+-
+-// Lean config for tight-memory (applet) mode. The previous lean config used
+-// 128 KiB initial / 256 KiB max buffers with sb_efficiency=4, which reserved
+-// ~1 MiB PER socket and a total pool of only ~2 MiB — barely two concurrent
+-// sockets, so a redirect-following fetch (whose two hops briefly overlap during
+-// the socket handoff) failed the second connect() with ENOBUFS. Shrink the
+-// per-socket *initial* buffers (64 KiB, matching libnx's default rx size) so
+-// each socket's footprint is small, while raising sb_efficiency to grow the
+-// shared pool enough for ~15+ concurrent sockets. Total reservation is roughly
+-// (tx_max + rx_max + udp_tx + udp_rx) * sb_efficiency ~= 512 KiB * 8 ~= 4 MiB,
+-// still small enough to leave room for the GPU/Mesa + V8 stack in applet mode
+-// (~137 MiB total).
+-static SocketInitConfig const s_socketInitConfigLean = {
+-    .tcp_tx_buf_size = 64 * 1024,
+-    .tcp_rx_buf_size = 64 * 1024,
+-    .tcp_tx_buf_max_size = 256 * 1024,
+-    .tcp_rx_buf_max_size = 256 * 1024,
+-    .udp_tx_buf_size = 0x2400,
+-    .udp_rx_buf_size = 0xA500,
+-    .sb_efficiency = 8,
+-    .num_bsd_sessions = 3,
+-    .bsd_service_type = BsdServiceType_Auto,
+-};
+-
+-// The SocketInitConfig actually passed to socketInitialize() — the
+-// regime-selected base after any [socket] nxjs.ini overrides + clamping. Set
+-// once in main() before socketInitialize. Initialized to the full config so a
+-// read before assignment (shouldn't happen) is still sane.
+-static SocketInitConfig g_effective_socket_cfg = s_socketInitConfigFull;
+-
+-// tcp_rx_buf_size of the config socketInitialize() actually used (so the JS
+-// socket layer sizes its read buffer to match the native config).
+-static u32 nx_selected_tcp_rx_buf_size(void) {
+-	return g_effective_socket_cfg.tcp_rx_buf_size;
+-}
+-
+-static const SocketInitConfig *nx_effective_socket_cfg(void) {
+-	return &g_effective_socket_cfg;
+-}
+-
+ // Resolve the user entrypoint and (for standalone / bootstrap-.nro launches)
+ // mount `romfs:`. Hoisted out of main()'s body so it can run BEFORE V8 init:
+ // the entrypoint directory is needed to locate `nxjs.ini`, whose [v8]/[memory]
+@@ -1596,8 +1300,7 @@ int main(int argc, char *argv[]) {
+ 	                   &user_code_size, &user_path_needs_free);
+ 
+ 	// Parse `nxjs.ini` (next to the entrypoint) into the per-isolate config.
+-	// Missing/unreadable file -> defaults, silently. Done before socket init +
+-	// V8 init so every setting can take effect.
++	// Missing/unreadable file: use defaults before worker and V8 startup.
+ 	nx_config_defaults(&nx_ctx->config);
+ 	if (user_code_path) {
+ 		char *ini_path = nx_config_ini_path_for(user_code_path);
+@@ -1607,60 +1310,17 @@ int main(int argc, char *argv[]) {
+ 		}
+ 	}
+ 
+-	// libuv worker thread pool: initialized lazily inside libuv on the FIRST
+-	// async native op (fs/crypto/zstd/image/dns), and a failed worker thread
+-	// create there is a hard abort() that skips the applet exit handshake
+-	// (poisoning system applets until reboot). Upstream libuv's 4 x 8 MiB
+-	// stacks (32 MiB committed) is exactly what applet mode can't afford next
+-	// to the JIT code arena, so export Switch-appropriate values (defaults
+-	// 2 x 1 MiB applet / 4 x 1 MiB application, [threadpool] overrides) via
+-	// the env vars libuv reads — UV_THREADPOOL_STACK_SIZE is a switch-libuv
+-	// port extension. Must happen before any uv_queue_work; doing it here
+-	// (pre-V8) is the earliest safe spot after the ini parse.
+ 	nx_config_apply_threadpool(&nx_ctx->config, tight_memory);
+-	{
+-		char buf[16];
+-		snprintf(buf, sizeof(buf), "%u",
+-		         nx_ctx->config.effective_threadpool_size);
+-		setenv("UV_THREADPOOL_SIZE", buf, 1);
+-		snprintf(buf, sizeof(buf), "%u",
+-		         nx_ctx->config.effective_threadpool_stack_size);
+-		setenv("UV_THREADPOOL_STACK_SIZE", buf, 1);
+-	}
+-
+-	// Socket buffers: start from the regime-selected base, then apply any
+-	// [socket] overrides from nxjs.ini (clamped + logged).
+-	SocketInitConfig socket_cfg =
+-	    s_socketInitConfigLean; // SD assets, libuv wakeups and plugin requests
+-	nx_config_apply_socket(&socket_cfg, &nx_ctx->config, tight_memory);
+-	g_effective_socket_cfg = socket_cfg;
+-	fprintf(stderr, "[nx.rpg] lean sockets rx=%u tx=%u efficiency=%u\n",
+-	        unsigned(socket_cfg.tcp_rx_buf_size), unsigned(socket_cfg.tcp_tx_buf_size),
+-	        unsigned(socket_cfg.sb_efficiency));
+-	rc = socketInitialize(&socket_cfg);
+-	if (R_FAILED(rc))
+-		diagAbortWithResult(rc);
+-	g_socket_initialized = true;
+ 
+ 	rc = plInitialize(PlServiceType_User);
+ 	if (R_FAILED(rc))
+ 		diagAbortWithResult(rc);
+ 	g_pl_initialized = true;
+ 
+-	// libuv loop.
+-	uv_loop_t loop;
+-	const int loop_init_rc = uv_loop_init(&loop);
+-	if (loop_init_rc == 0) {
+-		g_uv_wake_fd.store(loop.async_wfd, std::memory_order_relaxed);
+-		g_uv_phase.store("running", std::memory_order_relaxed);
+-	} else {
+-		fprintf(stderr, "[libuv] uv_loop_init failed rc=%d (%s)\n",
+-		        loop_init_rc, uv_err_name(loop_init_rc));
+-		fflush(stderr);
+-	}
+-	nx_ctx->loop = &loop;
+-	g_loop = &loop;
+-	g_loop_initialized = true;
++	const unsigned workers = nx_async_start(nx_ctx->config.effective_threadpool_size,
++	                                      nx_ctx->config.effective_threadpool_stack_size);
++	fprintf(stderr, "[offline] libnx workers=%u, CPU Canvas2D, GLES3\n", workers);
++	nx_ctx->config.effective_threadpool_size = workers;
+ 
+ 	// V8 platform + isolate (single-threaded, matching the switch-v8 port).
+ 	// NewSingleThreadedDefaultPlatform: the multi-threaded default spins worker
+@@ -1673,9 +1333,8 @@ int main(int argc, char *argv[]) {
+ 	// code range (~128 MiB real). In applet mode (~137 MiB free) that starves
+ 	// the GPU/Mesa stack, so by default we fall back to jitless (interpreter) +
+ 	// raster canvas when free memory is tight; application mode (~3 GiB) runs
+-	// full JIT + GPU. mem_free / tight_memory were probed before
+-	// socketInitialize above. ~300 MiB headroom: code arena (128 MiB real) +
+-	// GPU/Mesa + JS heap.
++	// full JIT and can use WebGL2. Allow ~300 MiB for the code arena
++	// (128 MiB real), Mesa and the JS heap.
+ 	//
+ 	// nxjs.ini [v8] jit overrides this: `auto` keeps the regime default; `on`
+ 	// forces full JIT; `off` forces jitless. JIT is honored verbatim (no clamp)
+@@ -1972,7 +1631,12 @@ int main(int argc, char *argv[]) {
+ 		Context::Scope context_scope(context);
+ 		Local<Object> global = context->Global();
+ 
+-		if (user_code == NULL) {
++		if (!workers) {
++			nx_console_init(nx_ctx);
++			fprintf(stderr, "[offline] Could not start native I/O workers\n");
++			printf("Could not start native I/O workers.\n");
++			nx_ctx->had_error = 1;
++		} else if (user_code == NULL) {
+ 			// A more specific error may already have been reported (e.g. an
+ 			// argv[1] `.nro` whose romfs failed to mount, leaving had_error set
+ 			// and user_code_path NULL). Only print the generic errno message
+@@ -2054,7 +1718,7 @@ int main(int argc, char *argv[]) {
+ 		// rely on it to detect an OS-initiated close).
+ 		while (is_running) {
+ 			++nx_frame_number;
+-			const uint64_t frame_start_ns = uv_hrtime();
++			const uint64_t frame_start_ns = armTicksToNs(armGetSystemTick());
+ 			bool applet_active = appletMainLoop();
+ 			// When the screen is GPU-backed, EGL owns the NWindow and
+ 			// appletMainLoop() can return false immediately, which would end the
+@@ -2062,11 +1726,11 @@ int main(int argc, char *argv[]) {
+ 			// arenas and corrupting the next launch). So only honor its false
+ 			// return as an exit signal on the raster framebuffer path; GPU mode
+ 			// exits via + / Switch.exit() (handled below).
+-			if (!screen_is_gpu && !nx_webgl_active() && !applet_active)
++			if (!nx_webgl_active() && !applet_active)
+ 				break;
+ 			if (!nx_ctx->had_error) {
+-				// libuv: sockets, fs, dns, threadpool afters, timers.
+-				uv_run(&loop, UV_RUN_NOWAIT);
++				// Publish file and decoder results on the V8 thread.
++				nx_async_pump();
+ 				// Drain V8 microtasks (promise reactions).
+ 				iso->PerformMicrotaskCheckpoint();
+ 				nx_budget_tick(iso);
+@@ -2115,14 +1779,14 @@ int main(int argc, char *argv[]) {
+ 
+ 			// Give V8 a short cooperative deadline only on light frames. Never
+ 			// wait for work, force a collection or run JS inside a weak callback.
+-			const uint64_t idle_start_ns = uv_hrtime();
++			const uint64_t idle_start_ns = armTicksToNs(armGetSystemTick());
+ 			if (!nx_ctx->had_error && !nx_ctx->frame_handler.IsEmpty() &&
+ 			    idle_start_ns - frame_start_ns < 10000000ULL) {
+ 				// Give incremental work more room only on lightly loaded frames.
+ 				const bool pressure = nx_images + nx_rasters >= (192u << 20);
+ 				if (pressure) ++rpg_idle_pressure;
+ 				platform::RunIdleTasks(platform.get(), iso, pressure ? 0.002 : 0.00075);
+-				const size_t spent = (uv_hrtime() - idle_start_ns) / 1000;
++				const size_t spent = (armTicksToNs(armGetSystemTick()) - idle_start_ns) / 1000;
+ 				++nx_idle_slices;
+ 				nx_idle_us += spent;
+ 				if (spent > nx_idle_max_us) nx_idle_max_us = spent;
+@@ -2136,13 +1800,6 @@ int main(int argc, char *argv[]) {
+ 					// the EGL back buffer (FBO 0); swap if it drew anything
+ 					// since the last present.
+ 					nx_webgl_present();
+-				} else if (screen_is_gpu) {
+-					// Composite the persistent canvas surface into the EGL back
+-					// buffer + swap. Presenting every frame is correct because
+-					// the persistent surface always holds full current content
+-					// (see nx_skia_gpu_present); double buffering no longer
+-					// causes flicker.
+-					nx_skia_gpu_present();
+ 				} else if (framebuffer != NULL && js_framebuffer != NULL) {
+ 					u32 stride;
+ 					u8 *fb = (u8 *)framebufferBegin(framebuffer, &stride);
+@@ -2152,8 +1809,9 @@ int main(int argc, char *argv[]) {
+ 					// leaves `framebuffer` NULL). Skip the frame rather than
+ 					// memcpy() into NULL.
+ 					if (fb != NULL) {
+-						memcpy(fb, js_framebuffer,
+-						       js_fb_width * js_fb_height * 4);
++						const size_t row_bytes = size_t(js_fb_width) * 4;
++						for (u32 row = 0; row < js_fb_height; ++row)
++							memcpy(fb + row * stride, js_framebuffer + row * row_bytes, row_bytes);
+ 						if (nxrpg_show_fps) {
+ 							static nxrpg::FpsOverlay overlay;
+ 							overlay.drawMemory(rpg_heap_mib, rpg_image_mib, rpg_pcm_mib, js_fb_width, js_fb_height, [fb, stride](int x, int y, int w, int h, bool white) {
+@@ -2183,13 +1841,12 @@ int main(int argc, char *argv[]) {
+ 		}
+ 	}
+ 
++	nx_async_shutdown(true);
+ 	if (nx_ctx->rendering_mode == NX_RENDERING_MODE_CONSOLE) {
+ 		nx_console_exit();
+ 	} else if (nx_ctx->rendering_mode == NX_RENDERING_MODE_CANVAS) {
+ 		if (nx_webgl_active()) {
+ 			nx_webgl_exit();
+-		} else if (screen_is_gpu) {
+-			nx_skia_gpu_screen_exit();
+ 		} else {
+ 			nx_framebuffer_exit();
+ 		}
+@@ -2206,25 +1863,6 @@ int main(int argc, char *argv[]) {
+ 	nx_ctx->unhandled_rejected_promise.Reset();
+ 	nx_ctx->init_obj.Reset();
+ 
+-	// Force-close any libuv handles still on the loop (e.g. socket poll handles
+-	// left over from an app that was exited mid-flight). uv_poll_t does NOT own
+-	// its fd, so for poll handles we ALSO close the underlying BSD fd here --
+-	// otherwise socketExit() below would tear down the bsdsocket session with
+-	// live sessions still open, which faults the bsdsocket sysmodule (User
+-	// Break) and corrupts the next launch. Then run the loop until all close
+-	// callbacks fire so uv_loop_close() succeeds (it returns EBUSY otherwise).
+-	g_uv_phase.store("loop-drain", std::memory_order_relaxed);
+-	nx_close_uv_handles(&loop, true);
+-	const int loop_close_rc = uv_loop_close(&loop);
+-	if (loop_close_rc < 0) {
+-		fprintf(stderr, "[libuv] uv_loop_close failed rc=%d (%s)\n",
+-		        loop_close_rc, uv_err_name(loop_close_rc));
+-		fflush(stderr);
+-	}
+-	g_uv_phase.store("post-loop-close", std::memory_order_relaxed);
+-	g_loop_initialized = false;
+-	g_loop = NULL;
+-
+ 	stop_boot_guard();
+ 	{ Isolate::Scope scope(iso); nx_budget_tick(iso, true); }
+ 	iso->Dispose();
+@@ -2246,9 +1884,6 @@ int main(int argc, char *argv[]) {
+ 		mbedtls_ctr_drbg_free(&nx_ctx->ctr_drbg);
+ 		mbedtls_entropy_free(&nx_ctx->entropy);
+ 	}
+-	if (nx_ctx->ca_certs_loaded) {
+-		mbedtls_x509_crt_free(&nx_ctx->ca_chain);
+-	}
+ 	if (nx_ctx->spl_initialized) {
+ 		splExit();
+ 	}
+@@ -2257,13 +1892,6 @@ int main(int argc, char *argv[]) {
+ 	free(nx_ctx);
+ 	g_nx_ctx = NULL;
+ 
+-	// Must run while the socket layer is still up: libuv's async self-wakeup
+-	// pipe is a loopback TCP socket pair (libnx has no anonymous pipes), and
+-	// uv_library_shutdown() closes those socket fds. The switch-libuv port
+-	// disables the destructor that would otherwise call it at libc teardown
+-	// (which runs after socketExit), so the embedder must call it here.
+-	uv_library_shutdown();
+-
+ 	// Close libnx services in reverse init order, while memory is still valid.
+ 	nx_display_parachute_release();
+ 	if (g_nv_early_ref) {
+@@ -2285,10 +1913,6 @@ int main(int argc, char *argv[]) {
+ 		romfsUnmount("romfs");
+ 		g_romfs_app_mounted = false;
+ 	}
+-	if (g_socket_initialized) {
+-		socketExit();
+-		g_socket_initialized = false;
+-	}
+ 
+ 	if (g_debug_fd) {
+ 		fclose(g_debug_fd);
+diff --git a/source/memory.cc b/source/memory.cc
+index 1e55b48..3015624 100644
+--- a/source/memory.cc
++++ b/source/memory.cc
+@@ -87,7 +87,7 @@ void nx_memory_usage(const FunctionCallbackInfo<Value> &info) {
+ 	set("canvasBytes", nx_rasters);
+ 	set("canvasPeakBytes", nx_canvas_peak);
+ 	set("pcmBytes", nx_pcm.load());
+-	set("skiaBytes", nx_skia_budget(0));
++	set("skiaBytes", 0);
+ 	set("rasterRetries", nx_retries);
+ 	set("totalHeapSize", stats.total_heap_size());
+ 	set("totalHeapSizeExecutable", stats.total_heap_size_executable());
+@@ -166,7 +166,7 @@ void nx_budget_tick(Isolate *iso, bool shutdown) {
+ 	const auto now = Clock::now();
+ 	if (level && (level > prior || last == Clock::time_point::min() ||
+ 	              now - last >= std::chrono::seconds(10))) {
+-		nx_skia_budget(level);
++
+ 		if (level >= 2) iso->MemoryPressureNotification(level == 3 ?
+ 		    MemoryPressureLevel::kCritical : MemoryPressureLevel::kModerate);
+ 		last = now;
+@@ -178,7 +178,7 @@ uint8_t *nx_raster_alloc(Isolate *iso, size_t bytes) {
+ 	auto *p = (uint8_t *)calloc(1, bytes);
+ 	if (!p) {
+ 		++nx_retries;
+-		nx_skia_budget(3);
++
+ 		iso->LowMemoryNotification();
+ 		p = (uint8_t *)calloc(1, bytes);
+ 	}
+diff --git a/source/native_budget.h b/source/native_budget.h
+index be431b2..1577e78 100644
+--- a/source/native_budget.h
++++ b/source/native_budget.h
+@@ -6,7 +6,6 @@
+ // stores can die on another thread and are already accounted for by V8.
+ inline size_t nx_images = 0, nx_rasters = 0, nx_retries = 0;
+ inline std::atomic<size_t> nx_pcm{0};
+-size_t nx_skia_budget(int level);
+ void nx_budget_tick(v8::Isolate *iso, bool shutdown = false);
+ uint8_t *nx_raster_alloc(v8::Isolate *iso, size_t bytes);
+ inline size_t nx_idle_slices = 0, nx_idle_us = 0, nx_idle_max_us = 0;
+diff --git a/source/types.h b/source/types.h
+index 2b26744..980bac7 100644
+--- a/source/types.h
++++ b/source/types.h
+@@ -1,23 +1,14 @@
+ #pragma once
+ 
+-// nx.js native types — V8 + libuv era.
+-//
+-// See BINDINGS.md for the full house style. Key points reflected here:
+-//   - The engine is V8 (C++); every native module is compiled as C++ (.cc).
+-//   - The event loop + threadpool + async I/O are libuv (uv_loop_t / uv_work_t).
+-//   - QuickJS, wasm3, the hand-rolled poll.c/thpool.c are gone.
+-//   - Rendering is Skia (raster in Phase 2.1; GPU in Phase 2.2). FreeType +
+-//     HarfBuzz remain for font face loading + shaping.
++// Native V8 bindings and offline work requests.
+ 
+ #include <ft2build.h>
+ #include FT_FREETYPE_H
+ #include <mbedtls/ctr_drbg.h>
+ #include <mbedtls/entropy.h>
+-#include <mbedtls/x509_crt.h>
+ #include <stdbool.h>
+ #include <stdint.h>
+ #include <switch.h>
+-#include <uv.h>
+ #include <v8.h>
+ 
+ #include "config.h"
+@@ -116,7 +107,7 @@ typedef v8::MaybeLocal<v8::Value> (*nx_after_work_cb)(v8::Isolate *iso,
+ typedef void (*nx_data_dtor)(void *data);
+ 
+ struct nx_work_s {
+-	uv_work_t req; // first member: uv hands this struct back to us
++	nx_work_s *next = nullptr;
+ 	v8::Isolate *iso;
+ 	v8::Global<v8::Promise::Resolver> resolver;
+ 	// Context the work was queued in. Lets the after-work callback resolve the
+@@ -125,7 +116,6 @@ struct nx_work_s {
+ 	v8::Global<v8::Context> context;
+ 	nx_work_cb work_cb;
+ 	nx_after_work_cb after_work_cb;
+-	bool failed;          // set by work_cb to force rejection
+ 	void *data;           // module-specific payload (freed by the framework)
+ 	nx_data_dtor data_dtor; // if non-null, called to destroy `data`
+ 	                        // instead of free()
+@@ -147,7 +137,6 @@ typedef struct nx_context_s {
+ 	int had_error;
+ 	enum nx_rendering_mode rendering_mode;
+ 
+-	uv_loop_t *loop; // the libuv event loop (owned by main.cc)
+ 	v8::Isolate *iso;
+ 
+ 	FT_Library ft_library;
+@@ -177,16 +166,11 @@ typedef struct nx_context_s {
+ 	// Joy-Con / handheld pair aggregates two 0x10-byte serials.
+ 	char gamepad_id_cache[8][96];
+ 
+-	// mbedtls structures shared by all TLS connections
++	// Random generator for local Web Crypto operations
+ 	bool mbedtls_initialized;
+ 	mbedtls_entropy_context entropy;
+ 	mbedtls_ctr_drbg_context ctr_drbg;
+ 
+-	// System CA certificate chain (loaded lazily from Switch SSL service)
+-	bool ca_certs_loaded;
+-	int ca_cert_count; // number of system CA certs parsed into ca_chain
+-	mbedtls_x509_crt ca_chain;
+-
+ 	bool spl_initialized;
+ 
+ 	// Parsed `nxjs.ini` application config (effective values after clamping).
+diff --git a/source/webgl.cc b/source/webgl.cc
+index 5c66ee6..852b94c 100644
+--- a/source/webgl.cc
++++ b/source/webgl.cc
+@@ -1155,7 +1155,7 @@ FN(w_upload_image) {
+ 	auto *img = nx_get_image(info.GetIsolate(), info[0]);
+ 	if (!img) {
+ 		auto *canvas = nx_get_canvas(info.GetIsolate(), info[0]);
+-		if (!canvas || canvas->gpu || canvas->surface_dirty || !canvas->surface ||
++		if (!canvas || canvas->surface_dirty || !canvas->surface ||
+ 		    !canvas->data || !canvas->raster_bytes || !canvas->width || !canvas->height ||
+ 		    canvas->raster_bytes != size_t(canvas->width) * canvas->height * 4) return;
+ 		raster.width = canvas->width;

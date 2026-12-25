@@ -1,0 +1,90 @@
+--- a/source/rpg_frames.h
++++ b/source/rpg_frames.h
+@@ -8,9 +8,13 @@
+ struct RpgFrames {
+     uint64_t last = 0, elapsed = 0;
+     uint64_t total = 0;
++    uint64_t webgl_swap_us = 0, webgl_no_draw_us = 0, webgl_swap_failures = 0;
+     // Read-only diagnostics must never consume the rolling performance sample.
+     template<class Set> void snapshot(Set set, uint64_t now) const {
+         set("totalPresents", total);
++        set("webglSwapUs", webgl_swap_us);
++        set("webglNoDrawUs", webgl_no_draw_us);
++        set("webglSwapFailures", webgl_swap_failures);
+         if (total && now >= last) set("lastPresentAgeMs", (now - last) / 1000);
+     }
+     unsigned count = 0, samples = 0, slow = 0, gaps = 0;
+--- a/source/webgl.cc
++++ b/source/webgl.cc
+@@ -3063,12 +3063,18 @@
+ 			glScissor(scissor[0], scissor[1], scissor[2], scissor[3]);
+ 			if (!scissorEnabled) glDisable(GL_SCISSOR_TEST);
+ 		}
+-		if (eglSwapBuffers(st->dpy, st->surf)) rpg_present();
++		const auto start = armGetSystemTick();
++		const bool presented = eglSwapBuffers(st->dpy, st->surf) == EGL_TRUE;
++		rpg_frames.webgl_swap_us += armTicksToNs(armGetSystemTick() - start) / 1000;
++		if (presented) rpg_present();
++		else ++rpg_frames.webgl_swap_failures;
+ 		st->dirty = false;
+ 	} else {
+ 		// Nothing new to present: sleep ~1 vblank so the main loop doesn't
+ 		// spin hot (eglSwapBuffers would otherwise provide the pacing).
++		const auto start = armGetSystemTick();
+ 		svcSleepThread(16666667ULL);
++		rpg_frames.webgl_no_draw_us += armTicksToNs(armGetSystemTick() - start) / 1000;
+ 	}
+ }
+ 
+--- a/source/main.cc
++++ b/source/main.cc
+@@ -1716,6 +1716,7 @@
+ 		// loop for applet message processing; its return value is only honored as
+ 		// an exit signal when NOT driving a GPU surface (legacy framebuffer apps
+ 		// rely on it to detect an OS-initiated close).
++		const char *exit_reason = "exit_requested";
+ 		while (is_running) {
+ 			++nx_frame_number;
+ 			const uint64_t frame_start_ns = armTicksToNs(armGetSystemTick());
+@@ -1726,8 +1727,10 @@
+ 			// arenas and corrupting the next launch). So only honor its false
+ 			// return as an exit signal on the raster framebuffer path; GPU mode
+ 			// exits via + / Switch.exit() (handled below).
+-			if (!nx_webgl_active() && !applet_active)
++			if (!nx_webgl_active() && !applet_active) {
++				exit_reason = "applet_inactive";
+ 				break;
++			}
+ 			if (!nx_ctx->had_error) {
+ 				// Publish file and decoder results on the V8 thread.
+ 				nx_async_pump();
+@@ -1752,8 +1755,10 @@
+ 				break;
+ 
+ 			if (nx_ctx->had_error) {
+-				if (plusDown)
++				if (plusDown) {
++					exit_reason = "error_screen_plus";
+ 					break;
++				}
+ 			} else if (!nx_ctx->frame_handler.IsEmpty()) {
+ 				HandleScope frame_scope(iso);
+ 				TryCatch try_catch(iso);
+@@ -1774,6 +1779,7 @@
+ 				// the loop ran forever and the only way out was a force-quit,
+ 				// which skips teardown and leaks V8's svcMapMemory arenas ->
+ 				// the NEXT launch crashes in Arena::CommitRange/_malloc_r.
++				exit_reason = "no_frame_handler_plus";
+ 				break;
+ 			}
+ 
+@@ -1829,6 +1835,9 @@
+ 			}
+ 		}
+ 
++		fprintf(stderr, "[exit] loop ended: reason=%s hadError=%d\n", exit_reason, int(nx_ctx->had_error));
++		fflush(stderr);
++
+ 		// ---- Exit handler ------------------------------------------------
+ 		if (!nx_ctx->exit_handler.IsEmpty()) {
+ 			HandleScope exit_scope(iso);

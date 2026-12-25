@@ -4,6 +4,7 @@ import { MvPass } from './mv';
 import { BitmapReuse } from '../bitmap-cache';
 import type { CaseInsensitiveVfsImpl } from '../vfs';
 import { PicturePass } from './pictures';
+import { observeMapTiming } from './map-timing';
 import type { CpuProfile } from '../types';
 
 /** PcvModuleId.CpuBus from @nx.js/clkrst */
@@ -40,6 +41,7 @@ export class PerformanceControllerImpl implements PerformanceController {
   resources?: ReturnType<typeof import('../resources').installResources>;
   private sessionSrv: any = null;
   private monitorId: any = null;
+  private mapLog?: (line: string) => void;
 
   applyCpuProfile(profile: CpuProfile): void {
     const hz = PROFILE_HZ[profile] ?? 0;
@@ -158,6 +160,7 @@ export class PerformanceControllerImpl implements PerformanceController {
   private worstLogic = 0;
   private worstChange = 0;
   private worstRender = 0;
+  private frameWindow = { frames: 0, slow: 0, logic: 0, change: 0, render: 0 };
 
   recordRead(ms: number, background: boolean): void {
     if (background) {
@@ -182,6 +185,7 @@ export class PerformanceControllerImpl implements PerformanceController {
     if (!manager) return;
     const monitor = this;
     this.pictures.install(runtime);
+    if (this.mapLog) observeMapTiming(runtime, this.mapLog);
     // Inclusive timings may overlap. Keep only two snapshots per log interval,
     // so an unrelated scene transition cannot obscure a dialogue stall.
     const active = new Set<string>();
@@ -357,8 +361,14 @@ export class PerformanceControllerImpl implements PerformanceController {
     if (this.previousFrame >= 0 && delta > 0 && delta < 2000) {
       this.frames++;
       this.elapsed += delta;
+      const window = this.frameWindow;
+      window.frames++;
+      window.logic += this.frameLogic;
+      window.change += this.frameChange;
+      window.render += this.frameRender;
       if (delta > 25) {
         this.slow++;
+        window.slow++;
         if (this.frameUploadMs >= 8) this.uploadSlowFrames++;
       }
       if (this.longestTick > this.maxLogicTick) {
@@ -401,6 +411,7 @@ export class PerformanceControllerImpl implements PerformanceController {
   }
 
   installMemoryPressureGuard(maxTextureSize: number, log?: (line: string) => void): void {
+    this.mapLog = log;
     const g = globalThis as any;
     if (maxTextureSize > 0) g.__nxrpgMaxTextureSize = maxTextureSize;
     if (this.monitorId !== null) clearInterval(this.monitorId);
@@ -416,11 +427,40 @@ export class PerformanceControllerImpl implements PerformanceController {
     let previousNative = 0;
     let previousGcUs = 0, previousGcCount = 0;
     let samples = 0, highSamples = 0, cooldown = 0, trims = 0;
+    let windowAt = performance.now(), shortWindows = 0;
+    let previousPresents = 0, previousSwapUs = 0, previousNoDrawUs = 0, previousSwapFailures = 0;
+    this.frameWindow = { frames: 0, slow: 0, logic: 0, change: 0, render: 0 };
     const mib = (bytes: number) => Math.round((bytes || 0) / 1048576);
     this.monitorId = setInterval(() => {
       try {
-        const mem = sw.memoryUsage((samples + 1) % 60 === 5);
+        const perfReport = (samples + 1) % 60 === 5;
+        const mem = sw.memoryUsage(perfReport);
         if (!mem) return;
+        const now = performance.now();
+        const wall = now - windowAt;
+        if (log && wall >= 5000 && (shortWindows < 12 || perfReport)) {
+          const w = this.frameWindow;
+          const presents = mem.totalPresents - previousPresents;
+          let native = '';
+          if (Number.isFinite(presents) && presents >= 0) {
+            native += ` presents=${presents} presentFps=${(presents * 1000 / wall).toFixed(2)}`;
+            previousPresents = mem.totalPresents;
+          }
+          if (Number.isFinite(mem.webglSwapUs)) {
+            native += ` swapMs=${Math.round((mem.webglSwapUs - previousSwapUs) / 1000)}` +
+              ` noDrawSleepMs=${Math.round((mem.webglNoDrawUs - previousNoDrawUs) / 1000)}` +
+              ` swapFailures=${mem.webglSwapFailures - previousSwapFailures}`;
+            previousSwapUs = mem.webglSwapUs;
+            previousNoDrawUs = mem.webglNoDrawUs;
+            previousSwapFailures = mem.webglSwapFailures;
+          }
+          const scene = g.SceneManager?._scene?.constructor?.name || 'unknown';
+          log(`[FRAME] endingScene=${scene} wallMs=${Math.round(wall)} frames=${w.frames} over25ms=${w.slow}` +
+            ` updateMs=${Math.round(w.logic)} changeMs=${Math.round(w.change)} renderMs=${Math.round(w.render)}${native}`);
+          shortWindows++;
+          windowAt = now;
+          this.frameWindow = { frames: 0, slow: 0, logic: 0, change: 0, render: 0 };
+        }
         peakJs = Math.max(peakJs, mib(mem.usedHeapSize));
         peakNative = Math.max(peakNative, mib(mem.nativeHeapUsed));
         peakExternal = Math.max(peakExternal, mib(mem.externalMemory));

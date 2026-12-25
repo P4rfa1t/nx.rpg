@@ -1,0 +1,148 @@
+diff --git a/source/image.cc b/source/image.cc
+index abc30f7..8f892a3 100644
+--- a/source/image.cc
++++ b/source/image.cc
+@@ -4,22 +4,19 @@
+ #include "error.h"
+ #include "util.h"
+ #include "wrap.h"
+-#include <png.h>
++#include <stddef.h>
+ #include <stdint.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <turbojpeg.h>
+ #include <webp/decode.h>
+ 
++extern "C" uint8_t *nx_wuffs_decode_png(uint8_t *, size_t, uint32_t *, uint32_t *);
++
+ using namespace v8;
+ 
+ namespace {
+ 
+-struct buffer_state {
+-	uint8_t *ptr;
+-	size_t size;
+-};
+-
+ void close_image(nx_image_t *image) {
+ 	// Drop the memoized SkImage (built from a copy of the pixels). Ordering
+ 	// vs. freeing `data` below doesn't strictly matter since the cache owns its
+@@ -44,13 +41,6 @@ void close_image(nx_image_t *image) {
+ 	image->width = image->height = 0;
+ }
+ 
+-void user_read_data(png_structp png_ptr, png_bytep data, png_size_t length) {
+-	struct buffer_state *state =
+-	    (struct buffer_state *)png_get_io_ptr(png_ptr);
+-	memcpy(data, state->ptr, length);
+-	state->ptr += length;
+-}
+-
+ enum ImageFormat identify_image_format(uint8_t *data, size_t size) {
+ 	if (size >= 8 && !memcmp(data, "\211PNG\r\n\032\n", 8))
+ 		return FORMAT_PNG;
+@@ -71,45 +61,6 @@ void premultiply_alpha(uint8_t *image_data, int width, int height) {
+ 	}
+ }
+ 
+-uint8_t *decode_png(uint8_t *input, size_t input_size, u32 *width,
+-                    u32 *height) {
+-	png_structp png_ptr =
+-	    png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
+-	png_infop info_ptr = png_create_info_struct(png_ptr);
+-	struct buffer_state state = {input, input_size};
+-	png_set_read_fn(png_ptr, &state, user_read_data);
+-	png_read_info(png_ptr, info_ptr);
+-	*width = png_get_image_width(png_ptr, info_ptr);
+-	*height = png_get_image_height(png_ptr, info_ptr);
+-	png_set_bgr(png_ptr);
+-	png_set_expand(png_ptr);
+-	bool has_alpha =
+-	    png_get_color_type(png_ptr, info_ptr) == PNG_COLOR_TYPE_RGBA;
+-	if (!has_alpha)
+-		png_set_add_alpha(png_ptr, 0xff, PNG_FILLER_AFTER);
+-	if (*width == 0 || *height == 0 || *width > 16384 || *height > 16384 ||
+-	    (size_t)(*width) > SIZE_MAX / 4 / (*height)) {
+-		png_destroy_read_struct(&png_ptr, &info_ptr, NULL);
+-		return NULL;
+-	}
+-	uint8_t *image_data = (uint8_t *)malloc(4 * (size_t)(*width) * (*height));
+-	png_bytep *rows = (png_bytep *)malloc(sizeof(png_bytep) * (*height));
+-	if (!image_data || !rows) {
+-		free(image_data);
+-		free(rows);
+-		png_destroy_read_struct(&png_ptr, &info_ptr, NULL);
+-		return NULL;
+-	}
+-	for (u32 i = 0; i < *height; ++i)
+-		rows[i] = image_data + i * 4 * (*width);
+-	png_read_image(png_ptr, rows);
+-	free(rows);
+-	png_destroy_read_struct(&png_ptr, &info_ptr, NULL);
+-	if (has_alpha)
+-		premultiply_alpha(image_data, *width, *height);
+-	return image_data;
+-}
+-
+ uint8_t *decode_webp(uint8_t *webp_data, size_t data_size, int *width,
+                      int *height) {
+ 	uint8_t *bgra_data = WebPDecodeBGRA(webp_data, data_size, width, height);
+@@ -136,7 +87,7 @@ void nx_decode_image_do(nx_work_t *req) {
+ 	decode_image_t *data = (decode_image_t *)req->data;
+ 	data->decoded.format = identify_image_format(data->input, data->input_size);
+ 	if (data->decoded.format == FORMAT_PNG) {
+-		data->decoded.data = decode_png(data->input, data->input_size,
++		data->decoded.data = nx_wuffs_decode_png(data->input, data->input_size,
+ 		                               &data->decoded.width,
+ 		                               &data->decoded.height);
+ 	} else if (data->decoded.format == FORMAT_JPEG) {
+diff --git a/source/nx_wuffs.c b/source/nx_wuffs.c
+new file mode 100644
+index 0000000..3c051e6
+--- /dev/null
++++ b/source/nx_wuffs.c
+@@ -0,0 +1,43 @@
++#include <stddef.h>
++#include <stdint.h>
++#include <stdlib.h>
++#define WUFFS_IMPLEMENTATION
++#define WUFFS_CONFIG__MODULES
++#define WUFFS_CONFIG__MODULE__BASE
++#define WUFFS_CONFIG__MODULE__ADLER32
++#define WUFFS_CONFIG__MODULE__CRC32
++#define WUFFS_CONFIG__MODULE__DEFLATE
++#define WUFFS_CONFIG__MODULE__ZLIB
++#define WUFFS_CONFIG__MODULE__PNG
++#include "vendor/wuffs-v0.3.c"
++
++uint8_t *nx_wuffs_decode_png(uint8_t *input, size_t size, uint32_t *width, uint32_t *height) {
++    wuffs_png__decoder *dec = wuffs_png__decoder__alloc();
++    uint8_t *pixels = NULL, *work = NULL;
++    if (!dec) return NULL;
++    wuffs_base__io_buffer src = wuffs_base__ptr_u8__reader(input, size, true);
++    wuffs_base__image_config config = {0};
++    wuffs_base__status status = wuffs_png__decoder__decode_image_config(dec, &config, &src);
++    if (!wuffs_base__status__is_ok(&status)) goto done;
++    uint32_t w = wuffs_base__pixel_config__width(&config.pixcfg);
++    uint32_t h = wuffs_base__pixel_config__height(&config.pixcfg);
++    if (!w || !h || w > 16384 || h > 16384 || (size_t)w > SIZE_MAX / 4 / h) goto done;
++    size_t bytes = (size_t)w * h * 4;
++    pixels = (uint8_t *)malloc(bytes);
++    if (!pixels) goto done;
++    wuffs_base__pixel_config__set(&config.pixcfg, WUFFS_BASE__PIXEL_FORMAT__BGRA_PREMUL, 0, w, h);
++    wuffs_base__pixel_buffer pb = {0};
++    status = wuffs_base__pixel_buffer__set_from_slice(&pb, &config.pixcfg, wuffs_base__make_slice_u8(pixels, bytes));
++    if (!wuffs_base__status__is_ok(&status)) goto fail;
++    uint64_t work_len = wuffs_png__decoder__workbuf_len(dec).max_incl;
++    if (work_len > SIZE_MAX) goto fail;
++    if (work_len) { work = (uint8_t *)malloc((size_t)work_len); if (!work) goto fail; }
++    status = wuffs_png__decoder__decode_frame(dec, &pb, &src, WUFFS_BASE__PIXEL_BLEND__SRC, wuffs_base__make_slice_u8(work, (size_t)work_len), NULL);
++    if (!wuffs_base__status__is_ok(&status)) goto fail;
++    *width = w; *height = h;
++    goto done;
++fail:
++    free(pixels); pixels = NULL;
++done:
++    free(work); free(dec); return pixels;
++}

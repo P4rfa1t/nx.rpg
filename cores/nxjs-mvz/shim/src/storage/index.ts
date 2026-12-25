@@ -1,6 +1,7 @@
 import {
   getDefaultRuntimeFs,
   joinPosix,
+  recoverSaveSync,
   writeFileAtomicSync,
   type RuntimeFs,
 } from '../fs-adapter';
@@ -34,6 +35,7 @@ export class IsolatedSaveStorageImpl implements IsolatedSaveStorage {
     this.data.clear();
     this.dirty = false;
 
+    recoverSaveSync(this.fs, this.storeFile);
     const raw = this.fs.readFileSync(this.storeFile);
     if (raw) {
       try {

@@ -15,6 +15,8 @@ export interface RuntimeFs {
   readFile?(path: string): Promise<ArrayBuffer | Uint8Array | null>;
   readFileSync(path: string): ArrayBuffer | Uint8Array | null;
   writeFileSync(path: string, data: ArrayBuffer | Uint8Array): void;
+  writeSaveSync?(path: string, data: Uint8Array): void;
+  recoverSaveSync?(path: string): void;
   appendFileSync?(path: string, data: Uint8Array): void;
   renameSync(fromPath: string, toPath: string): void;
   removeSync(path: string): void;
@@ -45,6 +47,8 @@ export function getDefaultRuntimeFs(): RuntimeFs {
             : d.buffer.slice(d.byteOffset, d.byteOffset + d.byteLength);
         sw.writeFileSync(p, buf);
       },
+      writeSaveSync: typeof sw.nxrpgWriteSaveSync === 'function' ? (p, d) => sw.nxrpgWriteSaveSync(p, d) : undefined,
+      recoverSaveSync: typeof sw.nxrpgRecoverSaveSync === 'function' ? (p) => sw.nxrpgRecoverSaveSync(p) : undefined,
       renameSync: (a, b) => sw.renameSync(a, b),
       removeSync: (p) => sw.removeSync(p),
       mkdirSync: (p, m = 0o777) => sw.mkdirSync(p, m),
@@ -77,11 +81,25 @@ export function joinPosix(...parts: string[]): string {
   return out;
 }
 
-/**
- * Atomic `<target>.tmp` -> write -> rename pattern for Horizon OS FAT32/exFAT safety.
- * Horizon fsdev rename() does NOT clobber an existing target (non-POSIX), so the
- * stale target is removed first — otherwise every rewrite after the first fails.
- */
+export const SAVE_TRANSACTION_DIR = '.nxrpg-save-txn';
+
+export function recoverSaveSync(fs: RuntimeFs, targetPath: string): void {
+  if (fs.recoverSaveSync) {
+    fs.recoverSaveSync(targetPath);
+    return;
+  }
+  const txn = joinPosix(dirnamePosix(targetPath), SAVE_TRANSACTION_DIR);
+  const name = targetPath.slice(targetPath.lastIndexOf('/') + 1);
+  const old = joinPosix(txn, 'old', name);
+  if (fs.statSync(old)) {
+    if (fs.statSync(targetPath)) fs.removeSync(old);
+    else fs.renameSync(old, targetPath);
+  }
+  const tmp = joinPosix(txn, 'new', name);
+  if (fs.statSync(tmp)) fs.removeSync(tmp);
+}
+
+/** Write a synced native save, with a recoverable fallback for injected filesystems. */
 export function writeFileAtomicSync(
   fs: RuntimeFs,
   targetPath: string,
@@ -93,12 +111,25 @@ export function writeFileAtomicSync(
   if (parent && parent !== '.' && !parent.endsWith(':')) {
     fs.mkdirSync(parent, 0o777);
   }
-  const tmpPath = `${targetPath}.tmp`;
-  fs.writeFileSync(tmpPath, bytes);
-  try {
-    fs.removeSync(targetPath);
-  } catch {
-    // target may not exist yet
+  if (fs.writeSaveSync) {
+    fs.writeSaveSync(targetPath, bytes);
+    return;
   }
-  fs.renameSync(tmpPath, targetPath);
+  recoverSaveSync(fs, targetPath);
+  const txn = joinPosix(parent, SAVE_TRANSACTION_DIR);
+  fs.mkdirSync(joinPosix(txn, 'new'));
+  fs.mkdirSync(joinPosix(txn, 'old'));
+  const name = targetPath.slice(targetPath.lastIndexOf('/') + 1);
+  const tmpPath = joinPosix(txn, 'new', name);
+  const oldPath = joinPosix(txn, 'old', name);
+  fs.writeFileSync(tmpPath, bytes);
+  const hadOld = fs.statSync(targetPath) !== null;
+  if (hadOld) fs.renameSync(targetPath, oldPath);
+  try {
+    fs.renameSync(tmpPath, targetPath);
+  } catch (error) {
+    if (hadOld) fs.renameSync(oldPath, targetPath);
+    throw error;
+  }
+  if (hadOld) fs.removeSync(oldPath);
 }

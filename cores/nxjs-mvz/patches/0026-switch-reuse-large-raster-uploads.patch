@@ -1,0 +1,83 @@
+diff --git a/source/webgl.cc b/source/webgl.cc
+--- a/source/webgl.cc
++++ b/source/webgl.cc
+@@ -97,8 +97,14 @@
+ 	GLuint id = 0;
+ 	uint32_t width = 0, height = 0;
+ };
++// Four recent canvases, including a 1280x720 raster, fit at most 16 MiB.
++static constexpr size_t raster_snapshot_slots = 4;
++static constexpr size_t raster_snapshot_max_bytes = 4 * 1024 * 1024;
+ struct WebGLState {
+-	RasterSnapshot recent[2];
++	RasterSnapshot recent[raster_snapshot_slots];
++	// Client memory is consumed before glTex(Sub)Image2D returns. Keep a
++	// bounded staging buffer for repeated conversions within this context.
++	std::unique_ptr<uint8_t, decltype(&free)> raster_upload{nullptr, free};
+ 	UploadStamp uploads[512]{};
+ 	EGLDisplay dpy = EGL_NO_DISPLAY;
+ 	EGLSurface surf = EGL_NO_SURFACE;
+@@ -1179,13 +1185,12 @@
+ 		src = static_cast<const uint8_t *>(pm.addr());
+ 	}
+ 	if (!src) return;
+-	// Two bounded snapshots for repeatedly updated MV window canvases.
+ 	// Only a successful full definition establishes a valid baseline. The
+ 	// existing texture invalidation table also fences these snapshots.
+ 	const size_t stride = size_t(img->width) * 4;
+-	auto &cache = st->recent[GLuint(id) % 2];
++	auto &cache = st->recent[GLuint(id) % raster_snapshot_slots];
+ 	const bool track = img == &raster && stamp.id == GLuint(id) &&
+-	    img->decoded_bytes >= 65536 && img->decoded_bytes <= 2*1024*1024;
++	    img->decoded_bytes >= 65536 && img->decoded_bytes <= raster_snapshot_max_bytes;
+ 	const bool compare = track && sub && stamp.serial == UINT64_MAX &&
+ 	    cache.id == GLuint(id) && cache.pixels && cache.width == img->width && cache.height == img->height;
+ 	size_t top = 0, bottom = img->height;
+@@ -1196,9 +1201,18 @@
+ 		while (bottom > top && same(bottom-1)) --bottom;
+ 	}
+ 	const size_t bytes = stride*(bottom-top);
+-	std::unique_ptr<uint8_t, decltype(&free)> rgba(static_cast<uint8_t *>(malloc(bytes)), free);
+-	if (!rgba) return;
+-	auto *dst = rgba.get();
++	std::unique_ptr<uint8_t, decltype(&free)> temporary(nullptr, free);
++	uint8_t *dst = nullptr;
++	if (img == &raster && bytes >= 65536 && bytes <= raster_snapshot_max_bytes) {
++		if (!st->raster_upload)
++			st->raster_upload.reset(static_cast<uint8_t *>(malloc(raster_snapshot_max_bytes)));
++		dst = st->raster_upload.get();
++	}
++	if (!dst) {
++		temporary.reset(static_cast<uint8_t *>(malloc(bytes)));
++		dst = temporary.get();
++		if (!dst) return;
++	}
+ 	const auto *input = src + top*stride;
+ 	size_t i = 0;
+ 	for (; i+64 <= bytes; i+=64) {
+@@ -1224,7 +1238,8 @@
+ 		if (err != GL_NO_ERROR) record_error(err);
+ 		else {
+ 			if (!compare) {
+-				cache.pixels.reset(static_cast<uint8_t *>(malloc(bytes)));
++				if (!cache.pixels || cache.width != img->width || cache.height != img->height)
++					cache.pixels.reset(static_cast<uint8_t *>(malloc(bytes)));
+ 				cache.id = GLuint(id); cache.width = img->width; cache.height = img->height;
+ 			}
+ 			if (cache.pixels) {
+diff --git a/packages/runtime/test/fixtures/canvas-image-data-bounds.ts b/packages/runtime/test/fixtures/canvas-image-data-bounds.ts
+--- a/packages/runtime/test/fixtures/canvas-image-data-bounds.ts
++++ b/packages/runtime/test/fixtures/canvas-image-data-bounds.ts
+@@ -35,3 +35,12 @@
+ 		t.equal(name, 'IndexSizeError');
+ 	}
+ });
++
++
++test('getImageData keeps the output origin when only one axis overlaps', (t) => {
++	t.deepEqual(snapshot(c.getImageData(0, 2, 2, -3)), [2, 3, ...clear, ...clear, ...red, ...clear, ...clear, ...blue]);
++	t.deepEqual(snapshot(c.getImageData(2, 0, -3, 2)), [3, 2, ...clear, ...red, ...clear, ...clear, ...clear, ...blue]);
++	t.deepEqual(snapshot(c.getImageData(3, 2, -2, -1)), [2, 1, ...blue, ...clear]);
++	t.deepEqual(snapshot(c.getImageData(0x7fffffff, 0, 2, 1)), [2, 1, ...clear, ...clear]);
++	t.deepEqual(snapshot(c.getImageData(-0x80000000, 0, -2, 1)), [2, 1, ...clear, ...clear]);
++});

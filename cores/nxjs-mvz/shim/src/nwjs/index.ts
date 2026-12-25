@@ -4,6 +4,8 @@ import {
   getDefaultRuntimeFs,
   isDirectoryMode,
   joinPosix,
+  recoverSaveSync,
+  SAVE_TRANSACTION_DIR,
   writeFileAtomicSync,
   type RuntimeFs,
 } from '../fs-adapter';
@@ -60,6 +62,7 @@ export class NwjsSandboxShimImpl implements NwjsSandboxShim {
     const saveLower = this.saveRoot.toLowerCase();
 
     if (clean.toLowerCase().startsWith(saveLower + '/') || clean.toLowerCase() === saveLower) {
+      this.checkSavePath(clean);
       return { writePath: clean, readFallback: null };
     }
 
@@ -74,6 +77,7 @@ export class NwjsSandboxShimImpl implements NwjsSandboxShim {
     const physical = this.vfs?.physicalPath(original) ?? original;
     const relLower = rel.toLowerCase();
     if (relLower === 'save' || relLower.startsWith('save/')) {
+      this.checkSavePath(rel);
       return {
         writePath: joinPosix(this.saveRoot, rel),
         readFallback: physical,
@@ -87,10 +91,22 @@ export class NwjsSandboxShimImpl implements NwjsSandboxShim {
     };
   }
 
+  private checkSavePath(path: string): void {
+    if (path.toLowerCase().split('/').includes(SAVE_TRANSACTION_DIR)) {
+      throw new Error('EACCES: reserved save transaction directory');
+    }
+  }
+
   private isInsideSaveRoot(absPath: string): boolean {
     const norm = absPath.toLowerCase();
     const save = this.saveRoot.toLowerCase();
     return norm === save || norm.startsWith(save + '/');
+  }
+
+  private recoverSave(path: string): void {
+    if (this.isInsideSaveRoot(path) && path.toLowerCase() !== this.saveRoot.toLowerCase()) {
+      recoverSaveSync(this.fs, path);
+    }
   }
 
   install(manifest: LaunchManifest): void {
@@ -132,6 +148,7 @@ export class NwjsSandboxShimImpl implements NwjsSandboxShim {
     const fsModule = {
       existsSync(target: string): boolean {
         const { writePath, readFallback } = self.resolvePath(target);
+        self.recoverSave(writePath);
         if (self.fs.statSync(writePath) !== null) return true;
         if (readFallback && self.fs.statSync(readFallback) !== null) return true;
         return false;
@@ -143,6 +160,7 @@ export class NwjsSandboxShimImpl implements NwjsSandboxShim {
       },
       readFileSync(target: string, opts?: string | { encoding?: string }): string | Uint8Array {
         const { writePath, readFallback } = self.resolvePath(target);
+        self.recoverSave(writePath);
         let raw = self.fs.readFileSync(writePath);
         if (!raw && readFallback) {
           raw = self.fs.readFileSync(readFallback);
@@ -185,6 +203,8 @@ export class NwjsSandboxShimImpl implements NwjsSandboxShim {
         if (!self.isInsideSaveRoot(from.writePath) || !self.isInsideSaveRoot(to)) {
           throw new Error(`EROFS: rename blocked outside isolated save directory '${source}' -> '${target}'`);
         }
+        recoverSaveSync(self.fs, from.writePath);
+        recoverSaveSync(self.fs, to);
         // MZ backs up an existing save before writing it. Legacy files stay read-only.
         if (!self.fs.statSync(from.writePath) && from.readFallback) {
           const legacy = self.fs.readFileSync(from.readFallback);
@@ -198,6 +218,7 @@ export class NwjsSandboxShimImpl implements NwjsSandboxShim {
       },
       unlinkSync(target: string): void {
         const { writePath, readFallback } = self.resolvePath(target);
+        self.recoverSave(writePath);
         if (!self.isInsideSaveRoot(writePath)) return;
         if (readFallback && !self.fs.statSync(writePath) && self.fs.statSync(readFallback)) return;
         self.fs.removeSync(writePath);
@@ -206,8 +227,19 @@ export class NwjsSandboxShimImpl implements NwjsSandboxShim {
         const { writePath, readFallback } = self.resolvePath(target);
         const merged = new Set<string>();
         const contents = (path: string) => {
+          if (self.isInsideSaveRoot(path)) {
+            const txn = joinPosix(path, SAVE_TRANSACTION_DIR);
+            const pending = new Set([
+              ...(self.fs.readDirSync(joinPosix(txn, 'old')) ?? []),
+              ...(self.fs.readDirSync(joinPosix(txn, 'new')) ?? []),
+            ]);
+            for (const name of pending) {
+              if (name !== '.' && name !== '..') recoverSaveSync(self.fs, joinPosix(path, name));
+            }
+            return (self.fs.readDirSync(path) ?? []).filter(name => name.toLowerCase() !== SAVE_TRANSACTION_DIR);
+          }
           const names = self.fs.readDirSync(path) ?? [];
-          return self.isInsideSaveRoot(path) ? names : self.vfs?.directoryNames(path, names) ?? names;
+          return self.vfs?.directoryNames(path, names) ?? names;
         };
         for (const n of contents(writePath)) merged.add(n);
         if (readFallback) {
@@ -217,6 +249,7 @@ export class NwjsSandboxShimImpl implements NwjsSandboxShim {
       },
       statSync(target: string) {
         const { writePath, readFallback } = self.resolvePath(target);
+        self.recoverSave(writePath);
         const st = self.fs.statSync(writePath) ?? (readFallback ? self.fs.statSync(readFallback) : null);
         if (!st) throw new Error(`ENOENT: '${target}'`);
         return {
@@ -356,6 +389,8 @@ export class NwjsSandboxShimImpl implements NwjsSandboxShim {
       if (id === 'process') return g.process;
       if (id === 'path') return pathModule;
       if (id === 'nw.gui') return g.nw;
+      // Plugins and the engine must share constructors and texture caches.
+      if (id === 'pixi.js' && g.PIXI != null) return g.PIXI;
       throw new Error(`Module '${id}' is not available in nx.rpg NW.js sandbox`);
     };
   }

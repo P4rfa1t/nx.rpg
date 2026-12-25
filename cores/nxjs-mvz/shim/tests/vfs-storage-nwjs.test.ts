@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { RpgmAssetDecryptorImpl } from '../src/crypto/rpgm-decryptor';
 import { DomShimControllerImpl } from '../src/dom';
 import { DEFAULT_MANIFEST_PATH, MvzBootstrapImpl } from '../src/index';
-import type { FsStat, RuntimeFs } from '../src/fs-adapter';
+import { recoverSaveSync, writeFileAtomicSync, type FsStat, type RuntimeFs } from '../src/fs-adapter';
 import { isExitComboPressed, SwitchInputBridgeImpl } from '../src/input';
 import { NwjsSandboxShimImpl } from '../src/nwjs';
 import { IsolatedSaveStorageImpl } from '../src/storage';
@@ -113,6 +113,37 @@ function makeManifest(): LaunchManifest {
 }
 
 describe('CaseInsensitiveVfsImpl, IsolatedSaveStorageImpl & NwjsSandboxShimImpl', () => {
+  it('records map reads separately from the boot diagnostic quota', async () => {
+    const mem = new MemoryRuntimeFs();
+    const json = new TextEncoder().encode('{"events":[]}');
+    mem.writeFileSync('sdmc:/test/data/Map001.json', json);
+    mem.writeFileSync('sdmc:/test/data/Actors.json', json);
+    const vfs = new CaseInsensitiveVfsImpl(new RpgmAssetDecryptorImpl(), mem);
+    const log = vi.fn();
+    vfs.onSlowRead = log;
+    await vfs.buildIndex('sdmc:/test');
+    vi.stubGlobal('fetch', globalThis.fetch);
+    vi.stubGlobal('XMLHttpRequest', globalThis.XMLHttpRequest);
+    let clock = 0;
+    const now = vi.spyOn(performance, 'now').mockImplementation(() => clock);
+    try {
+      vfs.installNetworkInterceptors();
+      function read(path: string, callbackMs: number) {
+        const xhr = new XMLHttpRequest();
+        xhr.open('GET', path, false);
+        xhr.onload = () => { clock += callbackMs; };
+        xhr.send();
+        expect(xhr.status).toBe(200);
+        expect(JSON.parse(xhr.responseText)).toEqual({ events: [] });
+      }
+      for (let n = 0; n < 10; n++) read('data/Actors.json', 110);
+      expect(log).toHaveBeenCalledTimes(10);
+      read('data/Map001.json', 12);
+      expect(log).toHaveBeenCalledTimes(11);
+      expect(log).toHaveBeenLastCalledWith('xhr kind=map readWaitMs=0 bytes=13 prepareMs=0 handlersMs=12 decodeMs=0 nativeUtf8=false');
+    } finally { now.mockRestore(); vi.unstubAllGlobals(); }
+  });
+
   it('decodes large JSON through the native view with Unicode, BOM and fallback', async () => {
     const mem = new MemoryRuntimeFs();
     const text = JSON.stringify(['中文かな😀'.repeat(5000)]);
@@ -902,6 +933,37 @@ describe('CaseInsensitiveVfsImpl, IsolatedSaveStorageImpl & NwjsSandboxShimImpl'
     expect(vfs.resolveAssetPath('audio/theme.ogg')).toBeNull();
   });
 
+  it('recovers interrupted replacements without resurrecting a deleted save', () => {
+    const mem = new MemoryRuntimeFs();
+    const path = 'sdmc:/saves/file';
+    const old = 'sdmc:/saves/.nxrpg-save-txn/old/file';
+    const tmp = 'sdmc:/saves/.nxrpg-save-txn/new/file';
+    mem.writeFileSync(`${path}.nxrpg-new`, new Uint8Array([42]));
+    const text = (p: string) => new TextDecoder().decode(mem.readFileSync(p) ?? new Uint8Array());
+    mem.writeFileSync(old, new TextEncoder().encode('old'));
+    mem.writeFileSync(tmp, new TextEncoder().encode('new'));
+    recoverSaveSync(mem, path);
+    expect(text(path)).toBe('old');
+    expect(mem.statSync(tmp)).toBeNull();
+    expect(mem.readFileSync(`${path}.nxrpg-new`)).toEqual(new Uint8Array([42]));
+    writeFileAtomicSync(mem, path, 'committed');
+    mem.writeFileSync(old, new TextEncoder().encode('old'));
+    recoverSaveSync(mem, path);
+    expect(text(path)).toBe('committed');
+    mem.removeSync(path);
+    recoverSaveSync(mem, path);
+    expect(mem.statSync(path)).toBeNull();
+
+    const manifest = makeManifest();
+    new NwjsSandboxShimImpl(mem).install(manifest);
+    const fs = (globalThis as any).require('fs');
+    const save = `${manifest.game.savePath}/save`;
+    mem.writeFileSync(`${save}/.nxrpg-save-txn/old/game.rmmzsave`, new Uint8Array([7]));
+    expect(fs.readdirSync(`${manifest.game.contentRoot}/save`)).toEqual(['game.rmmzsave']);
+    expect(fs.readFileSync(`${save}/game.rmmzsave`)).toEqual(new Uint8Array([7]));
+    expect(() => fs.writeFileSync(`${save}/.NXRPG-SAVE-TXN/old/game.rmmzsave`, 'bad')).toThrow(/EACCES/);
+  });
+
   it('persists localStorage atomically in saves/<id>/localstorage.json', async () => {
     const mem = new MemoryRuntimeFs();
     const manifest = makeManifest();
@@ -1017,6 +1079,18 @@ describe('CaseInsensitiveVfsImpl, IsolatedSaveStorageImpl & NwjsSandboxShimImpl'
     windowHandle.closeDevTools();
     expect(windowHandle.isDevToolsOpen()).toBe(false);
     expect(() => req('child_process')).toThrow(/not available/);
+    const originalPixi = g.PIXI;
+    try {
+      g.PIXI = undefined;
+      expect(() => req('pixi.js')).toThrow(/not available/);
+      const engine = { Texture: class Texture {} };
+      g.PIXI = engine;
+      expect(req('pixi.js')).toBe(engine);
+      expect(new (req('pixi.js').Texture)()).toBeInstanceOf(engine.Texture);
+    } finally {
+      if (originalPixi === undefined) delete g.PIXI;
+      else g.PIXI = originalPixi;
+    }
     expect(typeof g.nw.Clipboard.get().get).toBe('function');
     const start = g.process.hrtime();
     const [seconds, nanoseconds] = g.process.hrtime(start);

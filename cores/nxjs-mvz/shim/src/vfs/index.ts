@@ -227,6 +227,7 @@ export class CaseInsensitiveVfsImpl implements CaseInsensitiveVfs {
 
   onSlowRead?: (line: string) => void;
   private slowReports = 0;
+  private mapReports = 0;
   private reportRead(line: string) {
     if (this.slowReports >= 10 || !this.onSlowRead) return;
     this.slowReports++;
@@ -498,6 +499,8 @@ export class CaseInsensitiveVfsImpl implements CaseInsensitiveVfs {
         if (this.readyState !== 1 || this.sending) throw new Error('InvalidStateError');
         this.sending = true;
         const request = this.generation;
+        const mapRead = vfs.onSlowRead && vfs.mapReports < 24 && /(?:^|\/)data\/Map\d+\.json(?:[?#]|$)/i.test(this.url);
+        const submitted = mapRead ? performance.now() : 0;
         const complete = (type: string) => {
           this.sending = false;
           this.readyState = 4;
@@ -561,8 +564,14 @@ export class CaseInsensitiveVfsImpl implements CaseInsensitiveVfs {
           const beforeHandlers = performance.now();
           try { complete('load'); } finally {
             const now = performance.now();
-            if (now - started >= 100 || asset.bytes.byteLength >= 2097152) {
-              vfs.reportRead(`xhr kind=${vfs.category(asset.actualPath)} bytes=${asset.bytes.byteLength} prepareMs=${Math.round(beforeHandlers - started)} handlersMs=${Math.round(now - beforeHandlers)} decodeMs=${Math.round(decodeMs)} nativeUtf8=${nativeUtf8}`);
+            const phases = () => `bytes=${asset.bytes.byteLength} prepareMs=${Math.round(beforeHandlers - started)} handlersMs=${Math.round(now - beforeHandlers)} decodeMs=${Math.round(decodeMs)} nativeUtf8=${nativeUtf8}`;
+            if (mapRead && vfs.mapReports < 24) {
+              vfs.mapReports++;
+              try {
+                vfs.onSlowRead?.(`xhr kind=map readWaitMs=${Math.round(started - submitted)} ${phases()}`);
+              } catch { /* Map telemetry is independent of boot diagnostics. */ }
+            } else if (now - started >= 100 || asset.bytes.byteLength >= 2097152) {
+              vfs.reportRead(`xhr kind=${vfs.category(asset.actualPath)} ${phases()}`);
             }
           }
         };
