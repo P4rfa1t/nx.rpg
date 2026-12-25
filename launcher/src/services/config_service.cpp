@@ -209,6 +209,8 @@ std::optional<PerGameConfig> ConfigService::try_load_per_game(const fs::path& sd
   }
 
   if (const auto* mvz = pg.find("mvzOptions"); mvz && mvz->is_object()) {
+    if (const auto* s = mvz->find("runtime"); s && s->as_string()) cfg.mvz_runtime = *s->as_string();
+    if (const auto* s = mvz->find("gfxBackend"); s && s->as_string()) cfg.mvz_gfx_backend = *s->as_string();
     if (const auto* s = mvz->find("renderer"); s && s->as_string()) cfg.mvz_renderer = *s->as_string();
     if (const auto* b = mvz->find("pretendNwjs"); b && b->as_bool()) cfg.mvz_pretend_nwjs = *b->as_bool();
     if (const auto* i = mvz->find("maxTextureSize"); i && i->as_int64()) {
@@ -273,6 +275,8 @@ bool ConfigService::save_per_game(
   root.set("easyrpgOptions", std::move(er));
 
   JsonValue mvz = JsonValue::make_object();
+  if (!cfg.mvz_runtime.empty() && cfg.mvz_runtime != "inherit") mvz.set("runtime", cfg.mvz_runtime);
+  if (!cfg.mvz_gfx_backend.empty() && cfg.mvz_gfx_backend != "auto") mvz.set("gfxBackend", cfg.mvz_gfx_backend);
   mvz.set("renderer", cfg.mvz_renderer);
   mvz.set("pretendNwjs", cfg.mvz_pretend_nwjs);
   mvz.set("maxTextureSize", static_cast<std::int64_t>(cfg.mvz_max_texture_size));

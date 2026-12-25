@@ -108,8 +108,18 @@
     },
     "mvzOptions": {
       "type": "object",
-      "description": "Advanced overrides for nx.js (MV/MZ) core.",
+      "description": "Advanced overrides for MV/MZ cores (nxjs-mvz and jsc-mvz).",
       "properties": {
+        "runtime": {
+          "type": "string",
+          "enum": ["inherit", "nxjs-mvz", "jsc-mvz"],
+          "default": "inherit"
+        },
+        "gfxBackend": {
+          "type": "string",
+          "enum": ["auto", "gles3", "deko3d"],
+          "default": "auto"
+        },
         "renderer": {
           "type": "string",
           "enum": ["auto", "webgl2", "canvas2d"],

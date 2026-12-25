@@ -181,15 +181,17 @@ std::string LaunchManifest::to_json_string(bool pretty) const {
   input.write_to(input_obj);
   root.set("input", std::move(input_obj));
 
-  if (game.core == CoreKind::EasyRpg || game.core == CoreKind::NxjsMvz || game.core == CoreKind::MkxpZ) {
+  if (game.core == CoreKind::EasyRpg || is_mvz_core(game.core) || game.core == CoreKind::MkxpZ) {
     JsonValue core_opts = JsonValue::make_object();
     if (game.core == CoreKind::EasyRpg) {
       JsonValue er = JsonValue::make_object();
       er.set("soundfontPath", core_options.easyrpg.soundfont_path);
       er.set("disableRtp", core_options.easyrpg.disable_rtp);
       core_opts.set("easyrpg", std::move(er));
-    } else if (game.core == CoreKind::NxjsMvz) {
+    } else if (is_mvz_core(game.core)) {
       JsonValue mvz = JsonValue::make_object();
+      mvz.set("runtime", core_options.mvz.runtime.empty() ? std::string(to_string(game.core)) : core_options.mvz.runtime);
+      mvz.set("gfxBackend", core_options.mvz.gfx_backend.empty() ? "auto" : core_options.mvz.gfx_backend);
       mvz.set("renderer", core_options.mvz.renderer);
       mvz.set("pretendNwjs", core_options.mvz.pretend_nwjs);
       mvz.set("maxTextureSize", static_cast<std::int64_t>(core_options.mvz.max_texture_size));
@@ -325,6 +327,14 @@ std::optional<LaunchManifest> LaunchManifest::from_json_string(std::string_view 
     }
     if (const JsonValue* mvz = copts->find("mvz")) {
       if (!mvz->is_object()) return std::nullopt;
+      if (const auto* rt = get_str(*mvz, "runtime")) {
+        if (*rt != "nxjs-mvz" && *rt != "jsc-mvz") return std::nullopt;
+        m.core_options.mvz.runtime = *rt;
+      }
+      if (const auto* gb = get_str(*mvz, "gfxBackend")) {
+        if (*gb != "auto" && *gb != "gles3" && *gb != "deko3d") return std::nullopt;
+        m.core_options.mvz.gfx_backend = *gb;
+      }
       if (const auto* r = get_str(*mvz, "renderer")) {
         if (*r != "auto" && *r != "webgl2" && *r != "canvas2d") return std::nullopt;
         m.core_options.mvz.renderer = *r;

@@ -32,6 +32,13 @@ int main() {
         paths::kLaunchManifest);
     NXRPG_CHECK(argv == "sdmc:/switch/nx.rpg/cores/mkxp-z.nro --nxrpg-manifest sdmc:/switch/nx.rpg/runtime/launch.json");
   }
+  {
+    std::string argv = Chainloader::format_core_argv(
+        CoreKind::JscMvz,
+        paths::core_nro_path(CoreKind::JscMvz),
+        paths::kLaunchManifest);
+    NXRPG_CHECK(argv == "sdmc:/switch/nx.rpg/cores/jsc-mvz.nro --nxrpg-manifest sdmc:/switch/nx.rpg/runtime/launch.json");
+  }
 
   // Unknown core returns empty string
   NXRPG_CHECK(Chainloader::format_core_argv(CoreKind::Unknown, "x.nro", "m.json").empty());

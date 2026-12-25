@@ -22,6 +22,7 @@ std::string Chainloader::format_core_argv(
       return std::string(core_nro_path);
 
     case CoreKind::EasyRpg:
+    case CoreKind::JscMvz:
     case CoreKind::MkxpZ:
       if (manifest_path.empty()) {
         return std::string(core_nro_path);

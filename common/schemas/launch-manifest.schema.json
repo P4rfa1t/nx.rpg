@@ -58,7 +58,7 @@
         },
         "core": {
           "type": "string",
-          "enum": ["easyrpg", "nxjs-mvz", "mkxp-z"]
+          "enum": ["easyrpg", "nxjs-mvz", "jsc-mvz", "mkxp-z"]
         },
         "gamePath": {
           "type": "string"
@@ -202,6 +202,16 @@
         "mvz": {
           "type": "object",
           "properties": {
+            "runtime": {
+              "type": "string",
+              "enum": ["nxjs-mvz", "jsc-mvz"],
+              "default": "nxjs-mvz"
+            },
+            "gfxBackend": {
+              "type": "string",
+              "enum": ["auto", "gles3", "deko3d"],
+              "default": "auto"
+            },
             "renderer": {
               "type": "string",
               "enum": ["auto", "webgl2", "canvas2d"],

@@ -24,7 +24,7 @@ export interface LaunchManifest {
     id: string;
     title: string;
     engine: MvzEngineKind;
-    core: 'nxjs-mvz';
+    core: 'nxjs-mvz' | 'jsc-mvz';
     gamePath: string;
     contentRoot: string;
     savePath: string;
@@ -61,6 +61,8 @@ export interface LaunchManifest {
   };
   coreOptions?: {
     mvz?: {
+      runtime?: 'nxjs-mvz' | 'jsc-mvz';
+      gfxBackend?: 'auto' | 'gles3' | 'deko3d';
       renderer?: 'auto' | 'webgl2' | 'canvas2d';
       pretendNwjs?: boolean;
       maxTextureSize?: 0 | 2048 | 4096;

@@ -177,13 +177,25 @@ void recent_run(CompatibilityReport& report, const fs::path& log, const fs::path
   std::string tail(n, '\0');
   in.seekg(-n, std::ios::end);
   if (!in.read(tail.data(), n)) return;
-  if (core == CoreKind::NxjsMvz) {
-    auto session = tail.rfind("[INFO] nxjs-mvz session start game=");
+  if (is_mvz_core(core)) {
+    const std::string tag = (core == CoreKind::JscMvz) ? "jsc-mvz" : "nxjs-mvz";
+    auto session = tail.rfind("[INFO] " + tag + " session start game=");
+    if (session == tail.npos && core == CoreKind::JscMvz) {
+      session = tail.rfind("[INFO] nxjs-mvz session start game=");
+    }
     if (session == tail.npos) return;
     tail.erase(0, session);
-    const auto banner = "[INFO] nxjs-mvz session start game=" + paths::utf8(log.stem()) + " engine=";
-    if (!tail.starts_with(banner)) return;
-    const auto engine = tail.substr(banner.size(), 4);
+    const std::string prefix_jsc = "[INFO] jsc-mvz session start game=" + paths::utf8(log.stem()) + " engine=";
+    const std::string prefix_nxjs = "[INFO] nxjs-mvz session start game=" + paths::utf8(log.stem()) + " engine=";
+    std::size_t banner_len = 0;
+    if (tail.starts_with(prefix_jsc)) {
+      banner_len = prefix_jsc.size();
+    } else if (tail.starts_with(prefix_nxjs)) {
+      banner_len = prefix_nxjs.size();
+    } else {
+      return;
+    }
+    const auto engine = tail.substr(banner_len, 4);
     if (engine != "rmmv" && engine != "rmmz") return;
     for (auto scene : {"Scene_Map", "Scene_Title"}) {
       if (tail.find(std::string(engine == "rmmz" ? "[INFO] MZ started " : "[INFO] MV started ") + scene) == tail.npos) continue;

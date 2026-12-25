@@ -24,7 +24,12 @@ enum class CoreKind : std::uint8_t {
   EasyRpg,  // sdmc:/switch/nx.rpg/cores/easyrpg.nro
   NxjsMvz,  // sdmc:/switch/nx.rpg/cores/nxjs-mvz.nro
   MkxpZ,    // sdmc:/switch/nx.rpg/cores/mkxp-z.nro
+  JscMvz,   // sdmc:/switch/nx.rpg/cores/jsc-mvz.nro
 };
+
+[[nodiscard]] constexpr bool is_mvz_core(CoreKind core) noexcept {
+  return core == CoreKind::NxjsMvz || core == CoreKind::JscMvz;
+}
 
 /// Legacy text encoding override for INI/LDB/script metadata.
 enum class TextEncoding : std::uint8_t {

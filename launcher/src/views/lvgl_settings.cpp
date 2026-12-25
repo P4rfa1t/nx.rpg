@@ -493,6 +493,7 @@ void LvglHome::Screen::draw_compatibility(const DetectedGame& game) {
       game_toggle("settings.disable_rtp", &PerGameConfig::easyrpg_disable_rtp);
       break;
     case CoreKind::NxjsMvz:
+    case CoreKind::JscMvz:
       game_toggle("settings.pretend_nwjs", &PerGameConfig::mvz_pretend_nwjs);
       if (game.engine == EngineKind::Rmmv) {
         setting_choice("settings.mv_renderer", {tr("settings.renderer_auto"), "Canvas2D", "WebGL2"},

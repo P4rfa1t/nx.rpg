@@ -60,6 +60,8 @@ struct LaunchManifest {
     } easyrpg;
 
     struct MvzOpts {
+      std::string runtime = "nxjs-mvz";
+      std::string gfx_backend = "auto";
       std::string renderer = "auto";
       bool pretend_nwjs = true;
       std::uint32_t max_texture_size = 4096;

@@ -66,6 +66,8 @@ std::string core_nro_path(CoreKind core) {
       return std::string(kCoresDir) + "/easyrpg.nro";
     case CoreKind::NxjsMvz:
       return std::string(kCoresDir) + "/nxjs-mvz.nro";
+    case CoreKind::JscMvz:
+      return std::string(kCoresDir) + "/jsc-mvz.nro";
     case CoreKind::MkxpZ:
       return std::string(kCoresDir) + "/mkxp-z.nro";
     case CoreKind::Unknown:

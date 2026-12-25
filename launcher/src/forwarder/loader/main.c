@@ -182,7 +182,8 @@ static bool supported_path(const char *path) {
     return strcmp(path, NXRPG_SHORTCUT_LAUNCHER_PATH) == 0 ||
         strcmp(path, "sdmc:/switch/nx.rpg/cores/easyrpg.nro") == 0 ||
         strcmp(path, "sdmc:/switch/nx.rpg/cores/mkxp-z.nro") == 0 ||
-        strcmp(path, "sdmc:/switch/nx.rpg/cores/nxjs-mvz.nro") == 0;
+        strcmp(path, "sdmc:/switch/nx.rpg/cores/nxjs-mvz.nro") == 0 ||
+        strcmp(path, "sdmc:/switch/nx.rpg/cores/jsc-mvz.nro") == 0;
 }
 
 static bool read_image(NroHeader *header, u64 *mapped_size) {

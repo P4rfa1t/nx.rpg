@@ -352,14 +352,15 @@ struct Scan {
 CompatibilityReport inspect_game(const LaunchManifest& m, bool needs_rtp) {
   Scan s{m, paths::from_utf8(m.game.content_root), {}, {}, {}};
   s.result.checked = std::time(nullptr);
-  if (needs_rtp && m.game.core != CoreKind::NxjsMvz) {
+  if (needs_rtp && !is_mvz_core(m.game.core)) {
     bool found = !m.assets.rtp_path.empty() && assets::is_rtp(paths::from_utf8(m.assets.rtp_path));
     s.result.add(found ? C::Clear : C::Limited, found ? "found" : "rtp", "RTP / " + std::string(to_string(m.game.engine)));
   }
   switch (m.game.core) {
     case CoreKind::EasyRpg: s.legacy(); break;
     case CoreKind::MkxpZ: s.rgss(); break;
-    case CoreKind::NxjsMvz: s.mvz(); break;
+    case CoreKind::NxjsMvz:
+    case CoreKind::JscMvz: s.mvz(); break;
     default: s.truncated = true; break;
   }
   if (s.truncated) s.result.add(C::Unknown, "incomplete", "");

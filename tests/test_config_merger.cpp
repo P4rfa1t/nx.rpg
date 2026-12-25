@@ -106,8 +106,36 @@ int main() {
   LaunchManifest m2 = ConfigMerger::build_launch_manifest(game, global_cfg, mv_cfg, "sess-43");
   NXRPG_CHECK(m2.game.engine == EngineKind::Rmmz);
   NXRPG_CHECK(m2.game.core == CoreKind::NxjsMvz);
+  NXRPG_CHECK(m2.core_options.mvz.runtime == "nxjs-mvz");
+  NXRPG_CHECK(m2.core_options.mvz.gfx_backend == "auto");
   NXRPG_CHECK(m2.runtime.rgss_version == 0);
   NXRPG_CHECK(m2.runtime.cpu_profile == CpuProfile::Boost1581);
+
+  // Verify mvzOptions.runtime="jsc-mvz" switches core to CoreKind::JscMvz and round-trips gfxBackend
+  const auto jsc_cfg = root.path() / "games/jsc-mvz.json";
+  nxrpg::test::write_bytes(jsc_cfg, R"({
+    "schemaVersion": 1,
+    "engineOverride": "rmmv",
+    "mvzOptions": {
+      "runtime": "jsc-mvz",
+      "gfxBackend": "gles3",
+      "renderer": "webgl2",
+      "pretendNwjs": true,
+      "maxTextureSize": 4096
+    }
+  })");
+  LaunchManifest m3 = ConfigMerger::build_launch_manifest(game, global_cfg, jsc_cfg, "sess-43b");
+  NXRPG_CHECK(m3.game.engine == EngineKind::Rmmv);
+  NXRPG_CHECK(m3.game.core == CoreKind::JscMvz);
+  NXRPG_CHECK(m3.core_options.mvz.runtime == "jsc-mvz");
+  NXRPG_CHECK(m3.core_options.mvz.gfx_backend == "gles3");
+  auto m3_rt = LaunchManifest::from_json_string(m3.to_json_string());
+  NXRPG_CHECK(m3_rt.has_value());
+  if (m3_rt) {
+    NXRPG_CHECK(m3_rt->game.core == CoreKind::JscMvz);
+    NXRPG_CHECK(m3_rt->core_options.mvz.runtime == "jsc-mvz");
+    NXRPG_CHECK(m3_rt->core_options.mvz.gfx_backend == "gles3");
+  }
 
   // Keep valid bindings even if another binding in the same layer is malformed.
   nxrpg::test::write_bytes(global_cfg, R"({"input": {

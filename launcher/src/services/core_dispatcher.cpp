@@ -28,6 +28,8 @@ std::string core_filename_for(CoreKind core) {
       return "easyrpg.nro";
     case CoreKind::NxjsMvz:
       return "nxjs-mvz.nro";
+    case CoreKind::JscMvz:
+      return "jsc-mvz.nro";
     case CoreKind::MkxpZ:
       return "mkxp-z.nro";
     case CoreKind::Unknown:
@@ -81,7 +83,7 @@ LaunchManifest effective_manifest(const DetectedGame& game, const fs::path& sd_r
     }
   }
 
-  if (manifest.game.engine != game.engine && manifest.game.core != CoreKind::NxjsMvz)
+  if (manifest.game.engine != game.engine && !is_mvz_core(manifest.game.core))
     manifest.game.content_root = game.game_path;
   auto& rtp = manifest.assets.rtp_path;
   const auto sub = rtp_subdir_for(manifest.game.engine);
@@ -110,7 +112,7 @@ std::string missing_entry(const LaunchManifest& m) {
     const auto path = paths::resolve_case_insensitive(root, rel);
     return path && fs::is_regular_file(*path, ec);
   };
-  if (m.game.core == CoreKind::NxjsMvz) return exists("index.html") ? "" : "index.html";
+  if (is_mvz_core(m.game.core)) return exists("index.html") ? "" : "index.html";
   if (m.game.core == CoreKind::EasyRpg) {
     for (const auto* file : {"RPG_RT.ldb", "RPG_RT.lmt"}) if (!exists(file)) return file;
     return {};
@@ -156,7 +158,7 @@ LaunchPrecheckResult CoreDispatcher::precheck(
             "Missing core NRO: " + nxrpg::paths::utf8((sd_root / "cores" / core_file))};
   }
 
-  if (memory_mode == MemoryExecutionMode::AppletRestrictedRam && target_core == CoreKind::NxjsMvz) {
+  if (memory_mode == MemoryExecutionMode::AppletRestrictedRam && is_mvz_core(target_core)) {
     // The pinned nx.js normally disables WebGL in applet mode. Standard MZ
     // also needs the Effekseer WASM renderer, unlike MV with a 2D fallback.
     if (manifest.game.engine == EngineKind::Rmmz || manifest.core_options.mvz.renderer == "webgl2") {

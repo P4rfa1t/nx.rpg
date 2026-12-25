@@ -68,6 +68,8 @@ struct PerGameConfig {
   std::string easyrpg_soundfont_path;
   bool easyrpg_disable_rtp = false;
 
+  std::string mvz_runtime = "inherit";
+  std::string mvz_gfx_backend = "auto";
   std::string mvz_renderer = "auto";
   bool mvz_pretend_nwjs = true;
   std::uint32_t mvz_max_texture_size = 4096;

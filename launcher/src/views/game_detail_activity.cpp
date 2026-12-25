@@ -199,7 +199,7 @@ brls::View* GameDetailActivity::createContentView() {
     add_bool(i18n_->translate("settings.disable_rtp", "Disable Shared RTP"),
              cfg.easyrpg_disable_rtp,
              [](PerGameConfig& c, bool v) { c.easyrpg_disable_rtp = v; });
-  } else if (game.core == CoreKind::NxjsMvz) {
+  } else if (is_mvz_core(game.core)) {
     add_bool(i18n_->translate("settings.pretend_nwjs", "Emulate NW.js"),
              cfg.mvz_pretend_nwjs,
              [](PerGameConfig& c, bool v) { c.mvz_pretend_nwjs = v; });

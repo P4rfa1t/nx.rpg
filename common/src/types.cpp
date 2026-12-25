@@ -30,6 +30,8 @@ std::string_view to_string(CoreKind core) noexcept {
       return "easyrpg";
     case CoreKind::NxjsMvz:
       return "nxjs-mvz";
+    case CoreKind::JscMvz:
+      return "jsc-mvz";
     case CoreKind::MkxpZ:
       return "mkxp-z";
     case CoreKind::Unknown:
@@ -102,6 +104,7 @@ std::optional<EngineKind> parse_engine_kind(std::string_view text) noexcept {
 std::optional<CoreKind> parse_core_kind(std::string_view text) noexcept {
   if (text == "easyrpg") return CoreKind::EasyRpg;
   if (text == "nxjs-mvz") return CoreKind::NxjsMvz;
+  if (text == "jsc-mvz") return CoreKind::JscMvz;
   if (text == "mkxp-z") return CoreKind::MkxpZ;
   if (text == "unknown") return CoreKind::Unknown;
   return std::nullopt;

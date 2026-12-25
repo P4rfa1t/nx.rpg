@@ -207,6 +207,21 @@ LaunchManifest ConfigMerger::build_launch_manifest(
       }
     }
     if (const auto* mvz = pg.find("mvzOptions"); mvz && mvz->is_object()) {
+      if (const auto* s = mvz->find("runtime"); s && s->is_string()) {
+        const std::string& rt = *s->as_string();
+        if (rt == "nxjs-mvz" || rt == "jsc-mvz") {
+          m.core_options.mvz.runtime = rt;
+          if (m.game.engine == EngineKind::Rmmv || m.game.engine == EngineKind::Rmmz) {
+            m.game.core = (rt == "jsc-mvz") ? CoreKind::JscMvz : CoreKind::NxjsMvz;
+          }
+        }
+      }
+      if (const auto* s = mvz->find("gfxBackend"); s && s->is_string()) {
+        const std::string& gb = *s->as_string();
+        if (gb == "auto" || gb == "gles3" || gb == "deko3d") {
+          m.core_options.mvz.gfx_backend = gb;
+        }
+      }
       if (const auto* s = mvz->find("renderer"); s && s->is_string()) {
         m.core_options.mvz.renderer = *s->as_string();
       }
