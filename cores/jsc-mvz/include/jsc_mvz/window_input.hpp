@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -26,6 +27,9 @@ class IWindowInput {
   virtual bool initialize(std::uint32_t width, std::uint32_t height) = 0;
   virtual void shutdown() = 0;
 
+  /// Returns platform native window handle (`NWindow*` on Switch, `nullptr` on host stub).
+  [[nodiscard]] virtual void* native_window_handle() noexcept = 0;
+
   [[nodiscard]] virtual bool applet_main_loop() = 0;
   virtual InputFrameState poll_input() = 0;
   [[nodiscard]] virtual std::optional<std::string> show_software_keyboard(
@@ -33,5 +37,8 @@ class IWindowInput {
       std::string_view initial_text_utf8,
       std::uint32_t max_length) = 0;
 };
+
+/// Creates the pure libnx (nwindow/hid/swkbd) window/input driver on Switch, or a host stub on desktop.
+[[nodiscard]] std::unique_ptr<IWindowInput> create_window_input();
 
 }  // namespace nxrpg::jsc_mvz

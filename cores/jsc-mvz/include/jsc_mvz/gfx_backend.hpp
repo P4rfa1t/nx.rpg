@@ -72,6 +72,7 @@ class IGfxBackend {
 
   [[nodiscard]] virtual std::uint64_t create_texture(const TextureDesc& desc) = 0;
   virtual bool upload_texture(const TextureUploadRequest& req) = 0;
+  virtual bool blit_texture_to_screen(std::uint64_t texture_id) = 0;
   virtual void destroy_texture(std::uint64_t texture_id) = 0;
 
   virtual void begin_frame() = 0;
@@ -82,6 +83,9 @@ class IGfxBackend {
 
 /// Creates a host-testable NullHost graphics backend that tracks uploads, dirty rects, and skips.
 [[nodiscard]] std::unique_ptr<IGfxBackend> create_null_gfx_backend();
+
+/// Creates the Mesa EGL/GLES3 graphics backend bound to a libnx NWindow (returns nullptr on non-Switch hosts).
+[[nodiscard]] std::unique_ptr<IGfxBackend> create_gles3_gfx_backend(void* native_window);
 
 [[nodiscard]] GfxBackendKind parse_gfx_backend(std::string_view text) noexcept;
 [[nodiscard]] std::string_view to_string(GfxBackendKind kind) noexcept;

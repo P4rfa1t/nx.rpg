@@ -78,6 +78,10 @@ class NullHostGfxBackend final : public IGfxBackend {
     return true;
   }
 
+  bool blit_texture_to_screen(std::uint64_t texture_id) override {
+    return initialized_ && textures_.find(texture_id) != textures_.end();
+  }
+
   void destroy_texture(std::uint64_t texture_id) override {
     auto it = textures_.find(texture_id);
     if (it == textures_.end()) return;

@@ -2,6 +2,8 @@
 
 #include <utility>
 
+#include "jsc_mvz/memory_pool.hpp"
+
 namespace nxrpg::jsc_mvz {
 
 WorkerPool::WorkerPool(WorkerPoolConfig config)
@@ -90,13 +92,14 @@ void WorkerPool::stop_and_drain() {
 }
 
 void WorkerPool::worker_loop() {
+  GeneralHeap::thread_initialize();
   for (;;) {
     std::optional<Job> job;
     {
       std::unique_lock<std::mutex> lock(queue_mu_);
       queue_cv_.wait(lock, [this] { return job_count_ > 0 || stop_workers_; });
       if (job_count_ == 0 && stop_workers_) {
-        return;
+        break;
       }
       job = std::move(job_ring_[job_head_]);
       job_ring_[job_head_].reset();
@@ -115,6 +118,7 @@ void WorkerPool::worker_loop() {
       }
     }
   }
+  GeneralHeap::thread_finalize();
 }
 
 }  // namespace nxrpg::jsc_mvz

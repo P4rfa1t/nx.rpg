@@ -1,7 +1,10 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string_view>
+#include <vector>
 
 namespace nxrpg::jsc_mvz {
 
@@ -15,7 +18,7 @@ struct AudioPlayParams {
 };
 
 /// Audio mixing and output abstraction:
-/// Stage 1: miniaudio (over libnx audout) + FFmpeg full-PCM decode;
+/// Stage 1: miniaudio DSP resampler/mixer (over libnx audout on Switch) + FFmpeg full-PCM decode;
 /// Stage 2: stripped FFmpeg + streaming BGM decoding.
 class IAudioEngine {
  public:
@@ -27,9 +30,25 @@ class IAudioEngine {
   [[nodiscard]] virtual std::uint64_t play_file(
       std::string_view path_utf8,
       const AudioPlayParams& params) = 0;
+
+  /// Plays pre-decoded interleaved stereo 16-bit PCM directly (used for decoded caches and host tests).
+  [[nodiscard]] virtual std::uint64_t play_pcm(
+      std::vector<std::int16_t> interleaved_stereo_pcm,
+      std::uint32_t source_sample_rate_hz,
+      const AudioPlayParams& params) = 0;
+
   virtual void update_voice(std::uint64_t voice_id, const AudioPlayParams& params) = 0;
   virtual void stop_voice(std::uint64_t voice_id) = 0;
   virtual void stop_all() = 0;
+
+  /// Mixes `frame_count` interleaved stereo 16-bit frames into `interleaved_out`.
+  /// Called by the Switch `audout` thread or directly by host unit tests.
+  virtual void render_frames(std::int16_t* interleaved_out, std::size_t frame_count) = 0;
+
+  [[nodiscard]] virtual std::size_t active_voice_count() const noexcept = 0;
 };
+
+/// Creates the miniaudio + FFmpeg (+ Switch libnx audout) audio engine.
+[[nodiscard]] std::unique_ptr<IAudioEngine> create_miniaudio_engine();
 
 }  // namespace nxrpg::jsc_mvz

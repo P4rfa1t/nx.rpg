@@ -17,6 +17,31 @@ struct MemoryBudget {
   std::size_t jit_code_reserve_bytes = 64ULL * 1024 * 1024;
 };
 
+struct GeneralHeapStats {
+  std::size_t mapped_bytes = 0;
+  std::size_t mapped_peak_bytes = 0;
+  std::size_t cached_bytes = 0;
+  std::size_t huge_alloc_bytes = 0;
+};
+
+/// Process-wide rpmalloc general heap with Horizon-safe custom span mapping callbacks.
+class GeneralHeap {
+ public:
+  static bool initialize();
+  static void finalize();
+
+  static void thread_initialize();
+  static void thread_finalize();
+
+  [[nodiscard]] static void* allocate(std::size_t size);
+  [[nodiscard]] static void* aligned_allocate(std::size_t alignment, std::size_t size);
+  [[nodiscard]] static void* reallocate(void* ptr, std::size_t size);
+  static void deallocate(void* ptr) noexcept;
+
+  [[nodiscard]] static GeneralHeapStats stats() noexcept;
+  [[nodiscard]] static bool initialized() noexcept;
+};
+
 struct PoolStats {
   std::size_t capacity_bytes = 0;
   std::size_t used_bytes = 0;
@@ -26,8 +51,8 @@ struct PoolStats {
   std::uint64_t failed_allocations = 0;
 };
 
-/// Isolated pixel / raster / VRAM arena with deterministic coalescing free-list
-/// (TLSF-compatible boundary interface; ready to swap in upstream tlsf.c on Switch).
+/// O(1) Two-Level Segregated Fit (TLSF) isolated pixel / raster / VRAM arena.
+/// Decoded image rasters and Canvas2D buffers allocate here to avoid fragmenting the general heap.
 class IsolatedPixelPool {
  public:
   explicit IsolatedPixelPool(std::size_t capacity_bytes);
@@ -43,17 +68,9 @@ class IsolatedPixelPool {
   [[nodiscard]] PoolStats stats() const noexcept;
 
  private:
-  struct Block {
-    std::size_t offset = 0;
-    std::size_t size = 0;
-    bool free = true;
-  };
-
-  void coalesce_locked();
-
   mutable std::mutex mu_;
   std::vector<std::uint8_t> backing_;
-  std::vector<Block> blocks_;
+  void* tlsf_handle_ = nullptr;
   PoolStats stats_{};
 };
 

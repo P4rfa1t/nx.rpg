@@ -17,6 +17,11 @@
 ## MV/MZ 核心依赖
 
 - 离线 PNG 解码使用 Wuffs 0.3.4（Apache-2.0）。核心的 RomFS 随附许可。 [Wuffs 0.3.4](https://github.com/google/wuffs/tree/v0.3.4) · [许可文本](cores/nxjs-mvz/LICENSE.wuffs)
+- `cores/jsc-mvz` 阶段 1 底座使用：
+  - **TLSF**（`mattconte/tlsf` @ `046e3031`，BSD-3-Clause）
+  - **rpmalloc 1.4.5**（`mjansson/rpmalloc`，Public Domain / MIT）
+  - **miniaudio 0.11.26**（`mackron/miniaudio`，MIT-0 / Public Domain）
+  - **Wuffs v0.4.0-alpha.13**（`google/wuffs`，Apache-2.0 / MIT）
 
 ## Launcher 依赖
 
