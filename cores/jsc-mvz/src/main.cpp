@@ -141,15 +141,49 @@ int main(int argc, char** argv) {
   }
   const bool gfx_ok = gfx->initialize(1280, 720, manifest ? manifest->video.vsync : true);
 
-  auto js = create_stub_js_engine();
+  std::unique_ptr<IJsEngine> js = create_v8_js_engine();
   JsEngineConfig js_cfg;
-  js_cfg.kind = JsEngineKind::StubHost;
-  (void)js->initialize(js_cfg);
+  if (js) {
+    js_cfg.kind = JsEngineKind::SwitchV8;
+    js_cfg.enable_wasm = true;
+  } else {
+    js = create_stub_js_engine();
+    js_cfg.kind = JsEngineKind::StubHost;
+  }
+  const bool js_init_ok = js->initialize(js_cfg);
 
   ShimHostBridge bridge(
       HostBridgeConfig{content_root, save_root, log_path, return_to},
       HostBridgeSubsystems{&pixel_pool, &workers, gfx.get(), decoder.get(), &fonts, audio.get(), window.get(), &saves});
-  const bool bridge_ok = bridge.attach(*js);
+  const bool bridge_ok = js_init_ok && bridge.attach(*js);
+
+  // Verify real JS eval + HostBridge round-trip + native WebAssembly execution on switch-v8
+  bool js_eval_ok = false;
+  bool wasm_ok = false;
+  if (bridge_ok) {
+    if (js->kind() == JsEngineKind::SwitchV8) {
+      const auto ev = js->eval_script(
+          "(() => { const m = JSON.parse(__nxrpg_call('runtime.metrics', '{}')); "
+          "return (m.gfxBackend && ('底座检测试'.length === 5)) ? 'ok' : 'bad'; })()",
+          "selftest.js");
+      js_eval_ok = ev.ok && ev.value_utf8 == "ok";
+      const auto wm = js->eval_script(
+          "(() => { const bytes = new Uint8Array(["
+          "0x00,0x61,0x73,0x6d,0x01,0x00,0x00,0x00,"
+          "0x01,0x07,0x01,0x60,0x02,0x7f,0x7f,0x01,0x7f,"
+          "0x03,0x02,0x01,0x00,"
+          "0x07,0x07,0x01,0x03,0x61,0x64,0x64,0x00,0x00,"
+          "0x0a,0x09,0x01,0x07,0x00,0x20,0x00,0x20,0x01,0x6a,0x0b]);"
+          "const inst = new WebAssembly.Instance(new WebAssembly.Module(bytes));"
+          "return String(inst.exports.add(19, 23)); })()",
+          "wasm_selftest.js");
+      wasm_ok = wm.ok && wm.value_utf8 == "42";
+    } else {
+      const auto ev = js->eval_script("call:runtime.metrics:{}", "selftest.js");
+      js_eval_ok = ev.ok;
+      wasm_ok = true;
+    }
+  }
 
   // Run Stage 1 subsystem self-tests (safe even in production launch: touches only memory / temp save key)
   std::atomic<int> worker_sum{0};
@@ -206,8 +240,11 @@ int main(int argc, char** argv) {
     row(3, "Image: Wuffs v0.4 (PNG/GIF/JPEG) -> TLSF upload-and-release", png_ok && png_upload_release_ok && gif_ok && jpg_ok);
     row(4, "Audio: miniaudio DSP resampler + libnx audout 48kHz + FFmpeg", audio_ok);
     row(5, "Runtime: WorkerPool ring queue + 3-step RecoverableSave + HostBridge", workers_ok && save_ok && bridge_ok);
+    row(6, "JS Engine: " + std::string(js->name()) +
+               (js->kind() == JsEngineKind::SwitchV8 ? " (JS + HostBridge + WASM add(19,23)=42)" : " (host stub)"),
+        js_init_ok && js_eval_ok && wasm_ok);
 
-    hud->draw_text("[A] 播放 miniaudio 变调测试音   [Y] 测试系统软键盘 swkbd   [+ / L+R++] 安全退出返回", 64, 530, 22.0f, {160, 210, 255, 255});
+    hud->draw_text("[A] 播放 miniaudio 变调测试音   [Y] 测试系统软键盘 swkbd   [+ / L+R++] 安全退出返回", 64, 540, 22.0f, {160, 210, 255, 255});
     (void)hud->sync_to_texture(*gfx, hud_tex);
   }
 
@@ -224,6 +261,9 @@ int main(int argc, char** argv) {
       " engine=" + (manifest ? std::string(to_string(manifest->game.engine)) : std::string("rmmv")) +
       " gfx=" + std::string(gfx->name()) +
       " canvas=" + (hud ? std::string(hud->backend_name()) : std::string("none")) +
+      " js=" + std::string(js->name()) +
+      " js_ok=" + std::to_string(js_eval_ok) +
+      " wasm_ok=" + std::to_string(wasm_ok) +
       " fonts=" + std::to_string(fonts.font_count()) +
       " png=" + std::to_string(png_ok && png_upload_release_ok) +
       " gif=" + std::to_string(gif_ok) +

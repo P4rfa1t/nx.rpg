@@ -66,4 +66,8 @@ class IJsEngine {
 
 [[nodiscard]] std::unique_ptr<IJsEngine> create_stub_js_engine();
 
+/// Creates the Stage 1 transition switch-v8 engine implementing the same IJsEngine contract
+/// (returns nullptr on builds without switch-v8).
+[[nodiscard]] std::unique_ptr<IJsEngine> create_v8_js_engine();
+
 }  // namespace nxrpg::jsc_mvz

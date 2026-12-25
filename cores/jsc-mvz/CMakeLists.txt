@@ -19,6 +19,7 @@ add_library(nxrpg_jsc_mvz_core STATIC
   src/gfx_null_backend.cpp
   src/host_bridge.cpp
   src/js_stub_engine.cpp
+  src/js_v8_engine.cpp
   src/memory_pool.cpp
   src/miniaudio_impl.c
   src/recoverable_save.cpp
@@ -73,6 +74,24 @@ if(NINTENDO_SWITCH)
     target_compile_definitions(nxrpg_jsc_mvz_core PUBLIC NXRPG_HAS_SKIA=1)
     target_include_directories(nxrpg_jsc_mvz_core SYSTEM PRIVATE "${NXRPG_PORTLIBS}/include/skia")
     target_link_libraries(nxrpg_jsc_mvz_core PUBLIC skia)
+  endif()
+
+  # Optional Stage 1 transition switch-v8 (shares the same IJsEngine / ShimHostBridge contract)
+  option(NXRPG_ENABLE_SWITCH_V8 "Enable Stage 1 transition switch-v8 JS engine when installed" ON)
+  if(NXRPG_ENABLE_SWITCH_V8 AND EXISTS "${NXRPG_PORTLIBS}/lib/libv8_monolith.a" AND EXISTS "${NXRPG_PORTLIBS}/include/v8-isolate.h")
+    message(STATUS "Enabling Stage 1 transition switch-v8 (${NXRPG_PORTLIBS}/lib/libv8_monolith.a)")
+    target_compile_definitions(nxrpg_jsc_mvz_core PUBLIC NXRPG_HAS_SWITCH_V8=1 _DEFAULT_SOURCE)
+    # Match switch-v8 ABI (-fno-rtti -fno-exceptions) without defining V8_COMPRESS_POINTERS.
+    target_compile_options(nxrpg_jsc_mvz_core PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti>)
+    set_source_files_properties(src/js_v8_engine.cpp PROPERTIES COMPILE_OPTIONS "-fno-exceptions")
+    target_link_libraries(nxrpg_jsc_mvz_core PUBLIC
+      "-Wl,--start-group"
+      v8_monolith
+      absl
+      chrome_zlib
+      compression_utils_portable
+      "-Wl,--end-group"
+    )
   endif()
 
   target_link_libraries(nxrpg_jsc_mvz_core PUBLIC
