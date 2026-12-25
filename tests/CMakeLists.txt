@@ -12,6 +12,10 @@ if(NOT TARGET nxrpg_launcher_core)
   add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../launcher" "${CMAKE_CURRENT_BINARY_DIR}/launcher")
 endif()
 
+if(NOT TARGET nxrpg_jsc_mvz_core)
+  add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../cores/jsc-mvz" "${CMAKE_CURRENT_BINARY_DIR}/jsc-mvz")
+endif()
+
 foreach(test_name IN ITEMS
   test_engine_detector
   test_cover_extractor
@@ -32,6 +36,17 @@ foreach(test_name IN ITEMS
   endif()
   add_test(NAME ${test_name} COMMAND ${test_name})
 endforeach()
+
+add_executable(test_jsc_mvz_core ../cores/jsc-mvz/tests/test_jsc_mvz_core.cpp)
+target_link_libraries(test_jsc_mvz_core PRIVATE nxrpg_jsc_mvz_core nxrpg_common)
+target_include_directories(test_jsc_mvz_core PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_features(test_jsc_mvz_core PRIVATE cxx_std_20)
+if(MSVC)
+  target_compile_options(test_jsc_mvz_core PRIVATE /W4 /utf-8)
+else()
+  target_compile_options(test_jsc_mvz_core PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_test(NAME test_jsc_mvz_core COMMAND test_jsc_mvz_core)
 
 add_executable(test_launcher_services test_launcher_services.cpp)
 target_link_libraries(test_launcher_services PRIVATE nxrpg_launcher_core nxrpg_common)
