@@ -1,11 +1,15 @@
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <memory>
+#include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "jsc_mvz/audio_engine.hpp"
@@ -17,6 +21,7 @@
 #include "jsc_mvz/memory_pool.hpp"
 #include "jsc_mvz/recoverable_save.hpp"
 #include "jsc_mvz/ring_queue.hpp"
+#include "jsc_mvz/v8_runtime.hpp"
 #include "jsc_mvz/window_input.hpp"
 #include "nxrpg/chainload.hpp"
 #include "nxrpg/launch_manifest.hpp"
@@ -85,6 +90,246 @@ void write_log_line(const std::filesystem::path& path, const std::string& line) 
   }
 }
 
+std::optional<std::string> read_text_file(const std::filesystem::path& path) {
+  std::ifstream ifs(path, std::ios::binary);
+  if (!ifs) return std::nullopt;
+  return std::string(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+}
+
+#if defined(__SWITCH__) || defined(NINTENDO_SWITCH)
+class ScopedCpuProfile {
+ public:
+  explicit ScopedCpuProfile(nxrpg::CpuProfile profile) {
+    u32 hz = 0;
+    switch (profile) {
+      case nxrpg::CpuProfile::Stock1020: hz = 1020000000u; break;
+      case nxrpg::CpuProfile::Boost1581: hz = 1581000000u; break;
+      case nxrpg::CpuProfile::Boost1785: hz = 1785000000u; break;
+      case nxrpg::CpuProfile::SystemDefault:
+      default: return;
+    }
+    if (R_SUCCEEDED(clkrstInitialize())) {
+      inited_ = true;
+      if (R_SUCCEEDED(clkrstOpenSession(&session_, PcvModuleId_CpuBus, 3))) {
+        session_open_ = true;
+        if (R_SUCCEEDED(clkrstSetClockRate(&session_, hz))) {
+          applied_hz_ = hz;
+        }
+      }
+    }
+  }
+
+  ~ScopedCpuProfile() {
+    if (session_open_) {
+      if (applied_hz_ != 0) {
+        (void)clkrstSetClockRate(&session_, 1020000000u);
+      }
+      clkrstCloseSession(&session_);
+    }
+    if (inited_) {
+      clkrstExit();
+    }
+  }
+
+  ScopedCpuProfile(const ScopedCpuProfile&) = delete;
+  ScopedCpuProfile& operator=(const ScopedCpuProfile&) = delete;
+
+ private:
+  bool inited_ = false;
+  bool session_open_ = false;
+  u32 applied_hz_ = 0;
+  ClkrstSession session_{};
+};
+#endif
+
+int run_mvz_game_session(
+    const nxrpg::LaunchManifest& manifest,
+    const std::filesystem::path& save_root,
+    const std::filesystem::path& log_path) {
+  using namespace nxrpg;
+  using namespace nxrpg::jsc_mvz;
+
+#if defined(__SWITCH__) || defined(NINTENDO_SWITCH)
+  const bool romfs_ok = R_SUCCEEDED(romfsInit());
+  ScopedCpuProfile cpu_profile_guard(manifest.runtime.cpu_profile);
+#else
+  const bool romfs_ok = false;
+#endif
+
+  // Optional dev override on SD card, otherwise embedded romfs:/main.js
+  std::optional<std::string> shim_src =
+      read_text_file(paths::from_utf8("sdmc:/switch/nx.rpg/runtime/jsc-mvz-main.js"));
+  std::string shim_url = "sdmc:/switch/nx.rpg/runtime/jsc-mvz-main.js";
+  if (!shim_src && romfs_ok) {
+    shim_src = read_text_file("romfs:/main.js");
+    shim_url = "romfs:/main.js";
+  }
+
+  RecoverableSaveStore saves(save_root);
+  const auto recovery = saves.recover_all();
+
+  IsolatedPixelPool pixel_pool(256ULL * 1024 * 1024);
+  auto decoder = create_wuffs_image_decoder(4ULL * 1024 * 1024);
+  auto audio = create_miniaudio_engine();
+  const bool audio_ok = audio->initialize(48000, 2);
+
+  FontRegistry fonts;
+  (void)fonts.load_system_fonts();
+  if (!manifest.assets.fallback_font_path.empty()) {
+    (void)fonts.load_font_file(paths::from_utf8(manifest.assets.fallback_font_path));
+  }
+
+  WorkerPool workers({.worker_count = 2, .job_queue_capacity = 256, .completion_queue_capacity = 256});
+  (void)workers.start();
+
+  auto window = create_window_input();
+  const bool window_ok = window->initialize(1280, 720);
+
+  std::unique_ptr<IGfxBackend> gfx = create_gles3_gfx_backend(window->native_window_handle());
+  if (!gfx) gfx = create_null_gfx_backend();
+  const bool gfx_ok = gfx->initialize(1280, 720, manifest.video.vsync);
+
+  write_log_line(
+      log_path,
+      "[INFO] jsc-mvz game boot id=" + manifest.game.id +
+          " engine=" + std::string(to_string(manifest.game.engine)) +
+          " gfx=" + std::string(gfx->name()) +
+          " gfx_ok=" + std::to_string(gfx_ok) +
+          " audio_ok=" + std::to_string(audio_ok) +
+          " window_ok=" + std::to_string(window_ok) +
+          " fonts=" + std::to_string(fonts.font_count()) +
+          " shim=" + (shim_src ? shim_url : std::string("MISSING")) +
+          " recovered_tmp=" + std::to_string(recovery.recovered_from_tmp) +
+          " restored_bak=" + std::to_string(recovery.restored_from_backup));
+
+  WebGameRuntime runtime(WebRuntimeSubsystems{
+      &pixel_pool,
+      &workers,
+      gfx.get(),
+      decoder.get(),
+      &fonts,
+      audio.get(),
+      window.get(),
+      &saves,
+      save_root,
+      log_path,
+  });
+
+  std::string next_load = manifest.return_to.empty() ? std::string(paths::kLauncherNro) : manifest.return_to;
+  std::string next_argv = next_load + " --from-core";
+
+  if (!shim_src) {
+    write_log_line(log_path, "[nx.rpg][FATAL][core=jsc-mvz][code=SHIM_MISSING] romfs:/main.js not found");
+  } else if (!runtime.initialize(true)) {
+    write_log_line(log_path, "[nx.rpg][FATAL][core=jsc-mvz][code=V8_INIT] WebGameRuntime initialize failed");
+  } else {
+    std::string boot_err;
+    if (!runtime.run_script(*shim_src, shim_url, &boot_err)) {
+      write_log_line(log_path, "[nx.rpg][FATAL][core=jsc-mvz][code=JS_BOOT] " + boot_err);
+    } else {
+#if defined(__SWITCH__) || defined(NINTENDO_SWITCH)
+      auto button_mask_for_name = [](const std::string& name) -> std::uint64_t {
+        if (name == "A") return HidNpadButton_A;
+        if (name == "B") return HidNpadButton_B;
+        if (name == "X") return HidNpadButton_X;
+        if (name == "Y") return HidNpadButton_Y;
+        if (name == "L") return HidNpadButton_L;
+        if (name == "R") return HidNpadButton_R;
+        if (name == "ZL") return HidNpadButton_ZL;
+        if (name == "ZR") return HidNpadButton_ZR;
+        if (name == "PLUS") return HidNpadButton_Plus;
+        if (name == "MINUS") return HidNpadButton_Minus;
+        if (name == "LSTICK") return HidNpadButton_StickL;
+        if (name == "RSTICK") return HidNpadButton_StickR;
+        return 0;
+      };
+      std::uint64_t exit_chord_mask = 0;
+      for (const auto& btn : manifest.input.exit_combo) {
+        exit_chord_mask |= button_mask_for_name(btn);
+      }
+      if (exit_chord_mask == 0) {
+        exit_chord_mask = HidNpadButton_L | HidNpadButton_R | HidNpadButton_Plus;
+      }
+#endif
+      const auto t0 = std::chrono::steady_clock::now();
+      std::uint64_t frames = 0;
+      while (window->applet_main_loop() && !runtime.exit_requested()) {
+        const auto frame_start = std::chrono::steady_clock::now();
+        const InputFrameState inp = window->poll_input();
+
+#if defined(__SWITCH__) || defined(NINTENDO_SWITCH)
+        if ((inp.buttons_held & exit_chord_mask) == exit_chord_mask) {
+          write_log_line(log_path, "[INFO] jsc-mvz exit combo triggered");
+          break;
+        }
+#endif
+
+        const double now_ms =
+            std::chrono::duration<double, std::milli>(frame_start - t0).count();
+        const WebRuntimeFrameResult res = runtime.tick_frame(inp, now_ms);
+        if (res.drew_frame) {
+          (void)gfx->present();
+        }
+        if (res.exit_requested) {
+          if (!res.next_load_path.empty()) next_load = res.next_load_path;
+          if (!res.next_load_argv.empty()) next_argv = res.next_load_argv;
+          break;
+        }
+
+        const double frame_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - frame_start).count();
+        if (frame_ms < 11.0) {
+          runtime.run_idle_slice(750);
+        }
+        // Pace non-presenting frames (e.g. loading/skip frames) to 60 Hz so Core 0
+        // does not spin at 500+ FPS and starve Core 1/2 IO & image decoding.
+        if (!res.drew_frame) {
+          const double elapsed_ms =
+              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - frame_start).count();
+          if (elapsed_ms < 16.0) {
+            std::this_thread::sleep_for(
+                std::chrono::microseconds(static_cast<std::int64_t>((16.0 - elapsed_ms) * 1000.0)));
+          }
+        }
+        ++frames;
+      }
+
+      const auto p = pixel_pool.stats();
+      const auto h = GeneralHeap::stats();
+      const auto ds = decoder->stats();
+      const auto gs = gfx->stats();
+      write_log_line(
+          log_path,
+          "[INFO] jsc-mvz game exit frames=" + std::to_string(frames) +
+              " presents=" + std::to_string(gs.presents) +
+              " tlsf_peak_mib=" + std::to_string(static_cast<double>(p.peak_used_bytes) / (1024.0 * 1024.0)) +
+              " tlsf_live_mib=" + std::to_string(static_cast<double>(p.used_bytes) / (1024.0 * 1024.0)) +
+              " tlsf_fails=" + std::to_string(p.failed_allocations) +
+              " heap_peak_mib=" + std::to_string(static_cast<double>(h.mapped_peak_bytes) / (1024.0 * 1024.0)) +
+              " dec_png=" + std::to_string(ds.decoded_png) +
+              " dec_jpg=" + std::to_string(ds.decoded_jpeg) +
+              " dec_webp=" + std::to_string(ds.decoded_webp) +
+              " dec_fail=" + std::to_string(ds.decode_failures));
+    }
+  }
+
+  // Ordered teardown: stop workers -> V8 runtime -> audio -> GL -> window -> RomFS -> rpmalloc
+  workers.stop_and_drain();
+  runtime.shutdown();
+  audio->shutdown();
+  gfx->shutdown();
+  window->shutdown();
+#if defined(__SWITCH__) || defined(NINTENDO_SWITCH)
+  if (romfs_ok) romfsExit();
+#endif
+  GeneralHeap::finalize();
+
+  if (!next_load.empty()) {
+    (void)Chainloader::schedule_return_to_launcher(next_load);
+  }
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -102,18 +347,20 @@ int main(int argc, char** argv) {
     manifest.reset();
   }
 
-  const bool standalone_selftest = !manifest.has_value();
-  const std::filesystem::path save_root =
-      manifest ? paths::from_utf8(manifest->game.save_path)
-               : paths::from_utf8("sdmc:/switch/nx.rpg/runtime/jsc-selftest-saves");
-  const std::filesystem::path content_root =
-      manifest ? paths::from_utf8(manifest->game.content_root)
-               : paths::from_utf8("sdmc:/switch/nx.rpg/runtime");
-  const std::filesystem::path log_path =
-      manifest ? paths::from_utf8(manifest->log_path)
-               : paths::from_utf8("sdmc:/switch/nx.rpg/logs/jsc-mvz-selftest.log");
-  const std::string return_to =
-      manifest ? manifest->return_to : std::string(paths::kLauncherNro);
+  if (manifest.has_value()) {
+    const std::filesystem::path save_root = paths::from_utf8(manifest->game.save_path);
+    const std::filesystem::path log_path =
+        manifest->log_path.empty()
+            ? paths::from_utf8("sdmc:/switch/nx.rpg/logs/jsc-mvz.log")
+            : paths::from_utf8(manifest->log_path);
+    return run_mvz_game_session(*manifest, save_root, log_path);
+  }
+
+  // Standalone Stage 1 Hardware Self-Test HUD (direct hbmenu launch without jsc-mvz launch.json)
+  const std::filesystem::path save_root = paths::from_utf8("sdmc:/switch/nx.rpg/runtime/jsc-selftest-saves");
+  const std::filesystem::path content_root = paths::from_utf8("sdmc:/switch/nx.rpg/runtime");
+  const std::filesystem::path log_path = paths::from_utf8("sdmc:/switch/nx.rpg/logs/jsc-mvz-selftest.log");
+  const std::string return_to = std::string(paths::kLauncherNro);
 
   RecoverableSaveStore saves(save_root);
   const auto recovery = saves.recover_all();
@@ -125,9 +372,6 @@ int main(int argc, char** argv) {
 
   FontRegistry fonts;
   const bool sys_fonts_ok = fonts.load_system_fonts();
-  if (manifest && !manifest->assets.fallback_font_path.empty()) {
-    (void)fonts.load_font_file(paths::from_utf8(manifest->assets.fallback_font_path));
-  }
 
   WorkerPool workers({.worker_count = 2, .job_queue_capacity = 256, .completion_queue_capacity = 256});
   const bool workers_ok = workers.start();
@@ -139,7 +383,7 @@ int main(int argc, char** argv) {
   if (!gfx) {
     gfx = create_null_gfx_backend();
   }
-  const bool gfx_ok = gfx->initialize(1280, 720, manifest ? manifest->video.vsync : true);
+  const bool gfx_ok = gfx->initialize(1280, 720, true);
 
   std::unique_ptr<IJsEngine> js = create_v8_js_engine();
   JsEngineConfig js_cfg;
@@ -157,7 +401,6 @@ int main(int argc, char** argv) {
       HostBridgeSubsystems{&pixel_pool, &workers, gfx.get(), decoder.get(), &fonts, audio.get(), window.get(), &saves});
   const bool bridge_ok = js_init_ok && bridge.attach(*js);
 
-  // Verify real JS eval + HostBridge round-trip + native WebAssembly execution on switch-v8
   bool js_eval_ok = false;
   bool wasm_ok = false;
   if (bridge_ok) {
@@ -185,7 +428,6 @@ int main(int argc, char** argv) {
     }
   }
 
-  // Run Stage 1 subsystem self-tests (safe even in production launch: touches only memory / temp save key)
   std::atomic<int> worker_sum{0};
   for (int i = 1; i <= 8; ++i) {
     (void)workers.submit([&worker_sum, i] {
@@ -210,11 +452,10 @@ int main(int argc, char** argv) {
   const bool jpg_ok = decoder->decode_into_pool(kSelfTestJpeg, pixel_pool, d_jpg);
   release_decoded_image(d_jpg, pixel_pool);
 
-  const bool save_ok = standalone_selftest
-                           ? (saves.write_save("selftest.txt", "ok") &&
-                              saves.read_save("selftest.txt").value_or("") == "ok" &&
-                              saves.remove_save("selftest.txt"))
-                           : true;
+  const bool save_ok =
+      saves.write_save("selftest.txt", "ok") &&
+      saves.read_save("selftest.txt").value_or("") == "ok" &&
+      saves.remove_save("selftest.txt");
 
   auto hud = create_canvas2d(1280, 720, pixel_pool, &fonts);
   const std::uint64_t hud_tex =
@@ -241,14 +482,13 @@ int main(int argc, char** argv) {
     row(4, "Audio: miniaudio DSP resampler + libnx audout 48kHz + FFmpeg", audio_ok);
     row(5, "Runtime: WorkerPool ring queue + 3-step RecoverableSave + HostBridge", workers_ok && save_ok && bridge_ok);
     row(6, "JS Engine: " + std::string(js->name()) +
-               (js->kind() == JsEngineKind::SwitchV8 ? " (JS + HostBridge + WASM add(19,23)=42)" : " (host stub)"),
+               (js->kind() == JsEngineKind::SwitchV8 ? " (JS + HostBridge + WASM + RomFS shim)" : " (host stub)"),
         js_init_ok && js_eval_ok && wasm_ok);
 
     hud->draw_text("[A] 播放 miniaudio 变调测试音   [Y] 测试系统软键盘 swkbd   [+ / L+R++] 安全退出返回", 64, 540, 22.0f, {160, 210, 255, 255});
     (void)hud->sync_to_texture(*gfx, hud_tex);
   }
 
-  // Play a short audible 440Hz verification chime via miniaudio + audout on Switch
   if (audio_ok) {
     AudioPlayParams chime{};
     chime.volume = 0.6f;
@@ -257,9 +497,7 @@ int main(int argc, char** argv) {
   }
 
   const std::string banner =
-      "[INFO] jsc-mvz session start game=" + (manifest ? manifest->game.id : std::string("selftest")) +
-      " engine=" + (manifest ? std::string(to_string(manifest->game.engine)) : std::string("rmmv")) +
-      " gfx=" + std::string(gfx->name()) +
+      "[INFO] jsc-mvz selftest start gfx=" + std::string(gfx->name()) +
       " canvas=" + (hud ? std::string(hud->backend_name()) : std::string("none")) +
       " js=" + std::string(js->name()) +
       " js_ok=" + std::to_string(js_eval_ok) +
@@ -296,7 +534,6 @@ int main(int argc, char** argv) {
     }
 
     if (hud && hud_tex != 0 && (frame % 10 == 0)) {
-      // Partial dirty-rect update ONLY in the bottom status strip (verifies dirty_sub_uploads!)
       hud->fill_rect(56, 580, 1168, 96, {20, 28, 40, 255});
       const auto g = gfx->stats();
       const auto p = pixel_pool.stats();
@@ -323,7 +560,6 @@ int main(int argc, char** argv) {
 
   write_log_line(log_path, "[PERF] " + bridge.metrics_json());
 
-  // Ordered shutdown: stop accepting background work, drain workers, release Canvas/JS/Audio/GFX/Window.
   workers.stop_and_drain();
   if (hud_tex != 0) gfx->destroy_texture(hud_tex);
   hud.reset();
@@ -332,10 +568,5 @@ int main(int argc, char** argv) {
   gfx->shutdown();
   window->shutdown();
   GeneralHeap::finalize();
-
-  const std::string target_return = bridge.next_load_nro();
-  if (!standalone_selftest && !target_return.empty()) {
-    (void)Chainloader::schedule_return_to_launcher(target_return);
-  }
   return bridge.exit_code();
 }

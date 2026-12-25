@@ -62,6 +62,7 @@ class SwitchV8JsEngine final : public IJsEngine {
 
     // 32 MiB WASM headroom in Application mode (matches nx.rpg memory profile, avoids locking full RAM).
     horizon_mman_set_code_budget(config.enable_wasm ? 32u : 0u, 0u);
+    v8::V8::SetFlagsFromString("--single-threaded --no-memory-pool");
 
     // NewSingleThreadedDefaultPlatform is required on Horizon (multi-threaded abseil/pthread faults).
     platform_ = v8::platform::NewSingleThreadedDefaultPlatform(v8::platform::IdleTaskSupport::kEnabled);

@@ -44,18 +44,41 @@ constexpr std::uint32_t kDefaultSampleRate = 48000;
 constexpr std::uint32_t kStereoChannels = 2;
 
 #if defined(NXRPG_HAS_FFMPEG)
-bool decode_audio_file_ffmpeg(
-    std::string_view path_utf8,
+struct MemoryAvioState {
+  const std::uint8_t* data = nullptr;
+  std::size_t size = 0;
+  std::size_t pos = 0;
+};
+
+int memory_avio_read(void* opaque, std::uint8_t* buf, int buf_size) {
+  auto* st = static_cast<MemoryAvioState*>(opaque);
+  if (!st || st->pos >= st->size) return AVERROR_EOF;
+  const std::size_t avail = st->size - st->pos;
+  const std::size_t n = std::min<std::size_t>(avail, static_cast<std::size_t>(buf_size));
+  std::memcpy(buf, st->data + st->pos, n);
+  st->pos += n;
+  return static_cast<int>(n);
+}
+
+std::int64_t memory_avio_seek(void* opaque, std::int64_t offset, int whence) {
+  auto* st = static_cast<MemoryAvioState*>(opaque);
+  if (!st) return -1;
+  if (whence == AVSEEK_SIZE) return static_cast<std::int64_t>(st->size);
+  std::int64_t target = 0;
+  if (whence == SEEK_SET) target = offset;
+  else if (whence == SEEK_CUR) target = static_cast<std::int64_t>(st->pos) + offset;
+  else if (whence == SEEK_END) target = static_cast<std::int64_t>(st->size) + offset;
+  else return -1;
+  if (target < 0 || static_cast<std::size_t>(target) > st->size) return -1;
+  st->pos = static_cast<std::size_t>(target);
+  return target;
+}
+
+bool decode_audio_ctx_ffmpeg(
+    AVFormatContext* fmt_ctx,
     std::uint32_t target_sample_rate,
     std::vector<std::int16_t>& out_pcm) {
   out_pcm.clear();
-  const std::string path_str(path_utf8);
-
-  AVFormatContext* fmt_ctx = nullptr;
-  if (avformat_open_input(&fmt_ctx, path_str.c_str(), nullptr, nullptr) < 0 || !fmt_ctx) {
-    return false;
-  }
-
   AVCodecContext* codec_ctx = nullptr;
   SwrContext* swr_ctx = nullptr;
   AVFrame* frame = nullptr;
@@ -66,7 +89,6 @@ bool decode_audio_file_ffmpeg(
     if (frame) av_frame_free(&frame);
     if (swr_ctx) swr_free(&swr_ctx);
     if (codec_ctx) avcodec_free_context(&codec_ctx);
-    if (fmt_ctx) avformat_close_input(&fmt_ctx);
   };
 
   if (avformat_find_stream_info(fmt_ctx, nullptr) < 0) {
@@ -151,7 +173,6 @@ bool decode_audio_file_ffmpeg(
     av_packet_unref(packet);
   }
 
-  // Flush decoder & resampler
   (void)avcodec_send_packet(codec_ctx, nullptr);
   drain_frames();
   const int delayed = swr_get_out_samples(swr_ctx, 0);
@@ -168,6 +189,56 @@ bool decode_audio_file_ffmpeg(
 
   cleanup();
   return !out_pcm.empty();
+}
+
+bool decode_audio_file_ffmpeg(
+    std::string_view path_utf8,
+    std::uint32_t target_sample_rate,
+    std::vector<std::int16_t>& out_pcm) {
+  const std::string path_str(path_utf8);
+  AVFormatContext* fmt_ctx = nullptr;
+  if (avformat_open_input(&fmt_ctx, path_str.c_str(), nullptr, nullptr) < 0 || !fmt_ctx) {
+    return false;
+  }
+  const bool ok = decode_audio_ctx_ffmpeg(fmt_ctx, target_sample_rate, out_pcm);
+  avformat_close_input(&fmt_ctx);
+  return ok;
+}
+
+bool decode_audio_memory_ffmpeg(
+    const std::uint8_t* encoded_data,
+    std::size_t encoded_size,
+    std::uint32_t target_sample_rate,
+    std::vector<std::int16_t>& out_pcm) {
+  if (!encoded_data || encoded_size == 0) return false;
+  constexpr std::size_t kAvioBufSize = 32768;
+  auto* avio_buf = static_cast<std::uint8_t*>(av_malloc(kAvioBufSize));
+  if (!avio_buf) return false;
+  MemoryAvioState state{encoded_data, encoded_size, 0};
+  AVIOContext* avio = avio_alloc_context(
+      avio_buf, static_cast<int>(kAvioBufSize), 0, &state, &memory_avio_read, nullptr, &memory_avio_seek);
+  if (!avio) {
+    av_free(avio_buf);
+    return false;
+  }
+  AVFormatContext* fmt_ctx = avformat_alloc_context();
+  if (!fmt_ctx) {
+    av_freep(&avio->buffer);
+    avio_context_free(&avio);
+    return false;
+  }
+  fmt_ctx->pb = avio;
+  fmt_ctx->flags |= AVFMT_FLAG_CUSTOM_IO;
+  if (avformat_open_input(&fmt_ctx, "", nullptr, nullptr) < 0) {
+    av_freep(&avio->buffer);
+    avio_context_free(&avio);
+    return false;
+  }
+  const bool ok = decode_audio_ctx_ffmpeg(fmt_ctx, target_sample_rate, out_pcm);
+  avformat_close_input(&fmt_ctx);
+  av_freep(&avio->buffer);
+  avio_context_free(&avio);
+  return ok;
 }
 #endif
 
@@ -240,6 +311,22 @@ class MiniaudioEngine final : public IAudioEngine {
     (void)path_utf8;
     (void)params;
     return 0;
+#endif
+  }
+
+  bool decode_memory(
+      const std::uint8_t* encoded_data,
+      std::size_t encoded_size,
+      std::vector<std::int16_t>& out_interleaved_stereo_pcm,
+      std::uint32_t& out_sample_rate_hz) override {
+    out_sample_rate_hz = sample_rate_;
+#if defined(NXRPG_HAS_FFMPEG)
+    return decode_audio_memory_ffmpeg(encoded_data, encoded_size, sample_rate_, out_interleaved_stereo_pcm);
+#else
+    (void)encoded_data;
+    (void)encoded_size;
+    out_interleaved_stereo_pcm.clear();
+    return false;
 #endif
   }
 

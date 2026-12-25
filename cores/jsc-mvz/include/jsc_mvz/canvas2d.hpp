@@ -46,6 +46,17 @@ class FontRegistry {
   [[nodiscard]] std::size_t font_count() const noexcept;
   [[nodiscard]] TextMetrics measure_utf8(std::string_view utf8, float font_size_px) const;
 
+  /// Shapes and draws UTF-8 text with multi-font CJK fallback onto a Skia `SkCanvas*` (no-op without Skia).
+  void draw_text_on_skia(
+      void* sk_canvas,
+      std::string_view utf8,
+      float x,
+      float y,
+      float font_size_px,
+      ColorRgba fill_color,
+      ColorRgba stroke_color = {0, 0, 0, 0},
+      float stroke_width = 0.0f) const;
+
   struct Impl;
   [[nodiscard]] Impl* impl() noexcept { return impl_.get(); }
   [[nodiscard]] const Impl* impl() const noexcept { return impl_.get(); }

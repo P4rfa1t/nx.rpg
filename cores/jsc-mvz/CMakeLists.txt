@@ -24,6 +24,9 @@ add_library(nxrpg_jsc_mvz_core STATIC
   src/miniaudio_impl.c
   src/recoverable_save.cpp
   src/ring_queue.cpp
+  src/v8_canvas_image.cpp
+  src/v8_runtime_core.cpp
+  src/v8_webgl2.cpp
   src/window_input_switch.cpp
   src/wuffs_image_decoder.cpp
 )
@@ -83,7 +86,13 @@ if(NINTENDO_SWITCH)
     target_compile_definitions(nxrpg_jsc_mvz_core PUBLIC NXRPG_HAS_SWITCH_V8=1 _DEFAULT_SOURCE)
     # Match switch-v8 ABI (-fno-rtti -fno-exceptions) without defining V8_COMPRESS_POINTERS.
     target_compile_options(nxrpg_jsc_mvz_core PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti>)
-    set_source_files_properties(src/js_v8_engine.cpp PROPERTIES COMPILE_OPTIONS "-fno-exceptions")
+    set_source_files_properties(
+      src/js_v8_engine.cpp
+      src/v8_runtime_core.cpp
+      src/v8_canvas_image.cpp
+      src/v8_webgl2.cpp
+      PROPERTIES COMPILE_OPTIONS "-fno-exceptions"
+    )
     target_link_libraries(nxrpg_jsc_mvz_core PUBLIC
       "-Wl,--start-group"
       v8_monolith
@@ -159,11 +168,21 @@ if(NXRPG_BUILD_JSC_MVZ_EXECUTABLE OR NINTENDO_SWITCH)
       COMMENT "Generating jsc-mvz NACP"
       VERBATIM
     )
+    set(NXRPG_JSC_MVZ_ROMFS_DIR "" CACHE PATH "Optional RomFS directory containing bundled shim main.js")
+    set(JSC_MVZ_ELF2NRO_ARGS "--icon=${JSC_MVZ_ICON}" "--nacp=${JSC_MVZ_NACP}")
+    set(JSC_MVZ_NRO_DEPENDS jsc-mvz "${JSC_MVZ_NACP}" "${JSC_MVZ_ICON}")
+    if(NXRPG_JSC_MVZ_ROMFS_DIR AND EXISTS "${NXRPG_JSC_MVZ_ROMFS_DIR}")
+      message(STATUS "Packaging jsc-mvz.nro with RomFS: ${NXRPG_JSC_MVZ_ROMFS_DIR}")
+      list(APPEND JSC_MVZ_ELF2NRO_ARGS "--romfsdir=${NXRPG_JSC_MVZ_ROMFS_DIR}")
+      if(EXISTS "${NXRPG_JSC_MVZ_ROMFS_DIR}/main.js")
+        list(APPEND JSC_MVZ_NRO_DEPENDS "${NXRPG_JSC_MVZ_ROMFS_DIR}/main.js")
+      endif()
+    endif()
     add_custom_command(
       OUTPUT "${JSC_MVZ_NRO}"
       COMMAND "${NX_ELF2NRO_EXE}" "$<TARGET_FILE:jsc-mvz>" "${JSC_MVZ_NRO}"
-              "--icon=${JSC_MVZ_ICON}" "--nacp=${JSC_MVZ_NACP}"
-      DEPENDS jsc-mvz "${JSC_MVZ_NACP}" "${JSC_MVZ_ICON}"
+              ${JSC_MVZ_ELF2NRO_ARGS}
+      DEPENDS ${JSC_MVZ_NRO_DEPENDS}
       COMMENT "Packaging Switch NRO: jsc-mvz.nro"
       VERBATIM
     )

@@ -1,6 +1,7 @@
 #include "jsc_mvz/image_decoder.hpp"
 
 #include <cstring>
+#include <mutex>
 
 #if defined(NXRPG_HAS_LIBWEBP)
 #include <webp/decode.h>
@@ -94,13 +95,16 @@ class WuffsImageDecoder final : public IImageDecoder {
 
     if (fmt == ImageFormat::WebP) {
       if (decode_webp(encoded, pixel_pool, out)) {
+        std::lock_guard<std::mutex> lock(decode_mu_);
         ++stats_.decoded_webp;
         return true;
       }
+      std::lock_guard<std::mutex> lock(decode_mu_);
       ++stats_.decode_failures;
       return false;
     }
 
+    std::lock_guard<std::mutex> lock(decode_mu_);
     if (!ctx_) {
       ++stats_.decode_failures;
       return false;
@@ -129,6 +133,7 @@ class WuffsImageDecoder final : public IImageDecoder {
       return false;
     }
 
+    stats_.workbuf_capacity_bytes = nxrpg_wuffs_workbuf_size(ctx_);
     out.format = fmt;
     if (fmt == ImageFormat::Png) ++stats_.decoded_png;
     else if (fmt == ImageFormat::Jpeg) ++stats_.decoded_jpeg;
@@ -136,7 +141,10 @@ class WuffsImageDecoder final : public IImageDecoder {
     return true;
   }
 
-  ImageDecoderStats stats() const noexcept override { return stats_; }
+  ImageDecoderStats stats() const noexcept override {
+    std::lock_guard<std::mutex> lock(decode_mu_);
+    return stats_;
+  }
 
  private:
   bool decode_webp(
@@ -178,6 +186,7 @@ class WuffsImageDecoder final : public IImageDecoder {
 #endif
   }
 
+  mutable std::mutex decode_mu_;
   nxrpg_wuffs_ctx* ctx_ = nullptr;
   ImageDecoderStats stats_{};
 };

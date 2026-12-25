@@ -379,6 +379,74 @@ TextMetrics FontRegistry::measure_utf8(std::string_view utf8, float font_size_px
   return impl_->shape_utf8(utf8, font_size_px, nullptr);
 }
 
+void FontRegistry::draw_text_on_skia(
+    void* sk_canvas_ptr,
+    std::string_view utf8,
+    float x,
+    float y,
+    float font_size_px,
+    ColorRgba fill_color,
+    ColorRgba stroke_color,
+    float stroke_width) const {
+#if defined(NXRPG_HAS_SKIA)
+  auto* canvas = static_cast<SkCanvas*>(sk_canvas_ptr);
+  if (!canvas || utf8.empty() || font_size_px <= 0.0f || impl_->faces.empty()) return;
+
+  std::vector<Impl::ShapedRun> runs;
+  (void)impl_->shape_utf8(utf8, font_size_px, &runs);
+
+  auto draw_blob = [&](const sk_sp<SkTextBlob>& blob, float draw_x, float draw_y) {
+    if (!blob) return;
+    if (stroke_width > 0.0f && stroke_color.a > 0) {
+      SkPaint sp;
+      sp.setAntiAlias(true);
+      sp.setStyle(SkPaint::kStroke_Style);
+      sp.setStrokeWidth(stroke_width);
+      sp.setColor(to_sk_color(stroke_color));
+      canvas->drawTextBlob(blob, draw_x, draw_y, sp);
+    }
+    if (fill_color.a > 0) {
+      SkPaint fp;
+      fp.setAntiAlias(true);
+      fp.setStyle(SkPaint::kFill_Style);
+      fp.setColor(to_sk_color(fill_color));
+      canvas->drawTextBlob(blob, draw_x, draw_y, fp);
+    }
+  };
+
+  if (!runs.empty()) {
+    for (const auto& run : runs) {
+      if (run.face_idx >= impl_->faces.size()) continue;
+      const auto& typeface = impl_->faces[run.face_idx].sk_typeface;
+      if (!typeface) continue;
+      SkFont sk_font(typeface, font_size_px);
+      sk_font.setEdging(SkFont::Edging::kAntiAlias);
+      SkTextBlobBuilder builder;
+      const auto& alloc = builder.allocRunPos(sk_font, static_cast<int>(run.glyphs.size()));
+      for (std::size_t i = 0; i < run.glyphs.size(); ++i) {
+        alloc.glyphs[i] = run.glyphs[i].glyph_id;
+        alloc.pos[i * 2] = run.glyphs[i].x;
+        alloc.pos[i * 2 + 1] = run.glyphs[i].y;
+      }
+      draw_blob(builder.make(), x + run.origin_x, y);
+    }
+  } else if (impl_->faces[0].sk_typeface) {
+    SkFont sk_font(impl_->faces[0].sk_typeface, font_size_px);
+    sk_font.setEdging(SkFont::Edging::kAntiAlias);
+    draw_blob(SkTextBlob::MakeFromText(utf8.data(), utf8.size(), sk_font, SkTextEncoding::kUTF8), x, y);
+  }
+#else
+  (void)sk_canvas_ptr;
+  (void)utf8;
+  (void)x;
+  (void)y;
+  (void)font_size_px;
+  (void)fill_color;
+  (void)stroke_color;
+  (void)stroke_width;
+#endif
+}
+
 namespace {
 
 class CpuCanvas2D final : public ICanvas2D {

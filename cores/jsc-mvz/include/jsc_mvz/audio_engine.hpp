@@ -31,6 +31,13 @@ class IAudioEngine {
       std::string_view path_utf8,
       const AudioPlayParams& params) = 0;
 
+  /// Decodes an encoded audio buffer (OGG/M4A/MP3/WAV) in memory to 48kHz interleaved stereo S16 PCM.
+  [[nodiscard]] virtual bool decode_memory(
+      const std::uint8_t* encoded_data,
+      std::size_t encoded_size,
+      std::vector<std::int16_t>& out_interleaved_stereo_pcm,
+      std::uint32_t& out_sample_rate_hz) = 0;
+
   /// Plays pre-decoded interleaved stereo 16-bit PCM directly (used for decoded caches and host tests).
   [[nodiscard]] virtual std::uint64_t play_pcm(
       std::vector<std::int16_t> interleaved_stereo_pcm,

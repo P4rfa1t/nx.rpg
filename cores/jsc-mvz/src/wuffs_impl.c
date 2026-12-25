@@ -135,7 +135,15 @@ int nxrpg_wuffs_decode_rgba(
   if (bytes64 > (uint64_t)SIZE_MAX) return 0;
 
   const wuffs_base__range_ii_u64 wb_range = wuffs_base__image_decoder__workbuf_len(dec);
-  if (wb_range.min_incl > (uint64_t)ctx->workbuf_size) return 0;
+  if (wb_range.min_incl > (uint64_t)ctx->workbuf_size) {
+    /* Allow growing reusable workbuf up to 32 MiB for large interlaced/progressive images */
+    if (wb_range.min_incl > (32ULL * 1024ULL * 1024ULL)) return 0;
+    const size_t new_size = (size_t)wb_range.min_incl;
+    uint8_t* grown = (uint8_t*)realloc(ctx->workbuf, new_size);
+    if (!grown) return 0;
+    ctx->workbuf = grown;
+    ctx->workbuf_size = new_size;
+  }
 
   wuffs_base__pixel_config__set(
       &img_cfg.pixcfg,
