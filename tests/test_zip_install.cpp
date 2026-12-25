@@ -423,6 +423,15 @@ int main(int argc, char** argv) {
     NXRPG_CHECK(service.start("A.zip") && finish(service) == Result::Installed);
     NXRPG_CHECK(!hide_entry && service.status().installed && service.status().installed->folder.starts_with("g_"));
     NXRPG_CHECK(fs::exists(dir / "A.zip") && !fs::exists(dir / "A"));
+    auto residuals = [&] {
+      unsigned count = 0;
+      for (const auto& entry : fs::directory_iterator(card.path()))
+        if (entry.path().filename().string().starts_with(".nxp-")) ++count;
+      return count;
+    };
+    NXRPG_CHECK(residuals() == 1);
+    NXRPG_CHECK(ZipInstallService(card.path()).check_storage().skipped_unicode);
+    NXRPG_CHECK(residuals() == 1);
   }
   {
     nxrpg::test::TempDir card("budget");

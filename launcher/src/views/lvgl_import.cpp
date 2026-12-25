@@ -77,7 +77,10 @@ void LvglHome::Screen::update_transfer_labels() {
     if (status.connected && !status.peer.empty()) state_text += "  " + status.peer;
     set_text(labels.state, state_text);
     std::string instruction;
-    if (!status.error.empty()) instruction = tr("transfer.error_short") + "  " + status.error;
+    if (mtp && status.error.starts_with("delete-probe")) instruction = tr("transfer.probe_protected");
+    else if (mtp && status.error.starts_with("delete-hidden")) instruction = tr("transfer.hidden_entry");
+    else if (mtp && status.error.starts_with("delete-nonempty")) instruction = tr("transfer.nonempty");
+    else if (!status.error.empty()) instruction = tr("transfer.error_short") + "  " + status.error;
     else if (!mtp && !transfer_status_.ftp_address.empty()) {
       instruction = transfer_status_.ftp_address + "\n" + tr("transfer.anonymous");
     } else {

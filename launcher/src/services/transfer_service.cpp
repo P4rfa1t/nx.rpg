@@ -5,6 +5,10 @@
 #include "nxrpg/logger.hpp"
 #include "../sd_io.h"
 
+extern "C" int nxrpg_read_log(const char* path, uint64_t offset, void* out, size_t length) {
+  return nxrpg::Logger::instance().read_active(path, offset, out, length);
+}
+
 extern "C" void nxrpg_fs_log(const char* tag, const char* message) {
   NXLOG_WARN(tag, "%s", message);
 }

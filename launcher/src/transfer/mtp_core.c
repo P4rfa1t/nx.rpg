@@ -31,12 +31,14 @@
 
 struct object {
     char *path;
-    uint32_t parent, next;
+    uint32_t parent, next, seen;
+    uint64_t size;
     bool directory;
 };
 
 struct MtpCore {
     MtpRead read;
+    MtpLogRead log_read;
     MtpWrite write;
     MtpProgress progress;
     void *context;
@@ -44,7 +46,7 @@ struct MtpCore {
     struct object *objects;
     uint32_t buckets[PATH_BUCKETS];
     size_t used, capacity;
-    uint32_t session, transaction;
+    uint32_t session, transaction, scan_id;
     uint16_t operation;
     uint32_t pending;
     uint32_t size;
@@ -307,11 +309,18 @@ static void index_object(MtpCore *c, uint32_t id)
     c->buckets[bucket] = id;
 }
 
+static void forget_tree(MtpCore *c, const char *path);
+
 static uint32_t remember(MtpCore *c, const char *path, uint32_t parent, bool dir)
 {
     unsigned bucket = path_bucket(path);
     for (uint32_t id = c->buckets[bucket]; id; id = c->objects[id - 1].next) {
-        if (!strcmp(c->objects[id - 1].path, path)) return id;
+        struct object *old = &c->objects[id - 1];
+        if (strcmp(old->path, path)) continue;
+        if (old->directory == dir && old->parent == parent) return id;
+        // A replaced object must never inherit a stale delete request.
+        forget_tree(c, path);
+        break;
     }
     if (c->used == OBJECT_LIMIT) return 0;
     if (c->used == c->capacity) {
@@ -323,7 +332,7 @@ static uint32_t remember(MtpCore *c, const char *path, uint32_t parent, bool dir
     }
     char *copy = strdup(path);
     if (!copy) return 0;
-    c->objects[c->used++] = (struct object){ copy, parent, c->buckets[bucket], dir };
+    c->objects[c->used++] = (struct object){ .path = copy, .parent = parent, .next = c->buckets[bucket], .directory = dir };
     c->buckets[bucket] = (uint32_t)c->used;
     return (uint32_t)c->used;
 }
@@ -343,6 +352,7 @@ static void forget_tree(MtpCore *c, const char *path)
         char *entry = c->objects[i].path;
         if (entry && strncmp(prefix, entry, len) == 0 && (entry[len] == 0 || entry[len] == '/')) {
             unindex_object(c, (uint32_t)i + 1);
+            if (c->pending == i + 1) c->pending = 0;
             free(entry);
             c->objects[i].path = NULL;
         }
@@ -399,6 +409,54 @@ static uint16_t fs_error(MtpCore *c, const char *op, const char *path, int error
         case EINVAL: case ENAMETOOLONG: case EILSEQ: return 0x201d;
         default: return 0x2002;
     }
+}
+
+// Old name probes can contain children invisible to directory enumeration.
+// Do not invoke recursive deletion anywhere inside these diagnostic sandboxes.
+static bool probe_path(const MtpCore *c, const char *path)
+{
+    const char *name = path + strlen(c->root) + 1;
+    bool check = !strncmp(name, ".nxrpg-check-", 13);
+    if (!check && strncmp(name, ".nxp-", 5)) return false;
+    name += check ? 13 : 5;
+    size_t digits = strspn(name, "0123456789");
+    if (!digits) return false;
+    name += digits;
+    if (!check) {
+        if (!strncmp(name, "-ja", 3) || !strncmp(name, "-zh", 3)) name += 3;
+        else if (!strncmp(name, "-leaf", 5)) name += 5;
+        else return false;
+    }
+    return !*name || *name == '/';
+}
+
+static uint16_t delete_failed(MtpCore *c, struct object *entry, int error, unsigned rc)
+{
+    uint16_t code = fs_error(c, "delete", entry->path, error, rc);
+    if (!entry->directory) return code;
+    // A native recursive delete may already have removed some children.
+    size_t len = strlen(entry->path);
+    bool partial = false;
+    for (size_t i = 0; i < c->used; ++i) {
+        struct object *o = &c->objects[i];
+        if (!o->path || strncmp(o->path, entry->path, len) || o->path[len] != '/') continue;
+        int kind = sd_kind(o->path);
+        if (kind < 0 ? errno == ENOENT || errno == ENOTDIR : kind != (int)o->directory) {
+            forget_tree(c, o->path);
+            partial = true;
+        }
+    }
+    if (error == ENOTEMPTY) {
+        struct SdEntry child;
+        struct SdDir *dir = sd_dir_open(entry->path);
+        int visible = dir ? sd_dir_next(dir, &child) : -1;
+        if (dir) sd_dir_close(dir);
+        const char *reason = visible == 0 ? "delete-hidden" : "delete-nonempty";
+        sd_report("mtp", reason, entry->path, error, rc);
+        snprintf(c->error, sizeof c->error, "%s errno=%d rc=0x%x", reason, error, rc);
+        return partial ? 0x2012 : 0x200f;
+    }
+    return partial ? 0x2012 : code;
 }
 
 static bool delete_object(const MtpCore *c, const char *path, bool directory)
@@ -467,6 +525,8 @@ static bool scan_one(MtpCore *c, uint32_t parent, uint32_t **children, size_t *u
         if (!id) {
             ok = false;
         } else {
+            c->objects[id - 1].seen = c->scan_id;
+            c->objects[id - 1].size = directory ? 0 : entry.size;
             if (!format || format == (directory ? FOLDER_FORMAT : FILE_FORMAT)) {
                 ++*count;
                 integer(p, id);
@@ -573,22 +633,46 @@ static uint16_t object_info(MtpCore *c, struct packet *p, struct object *entry, 
     return dataset(c, p);
 }
 
+void mtp_core_set_log_reader(MtpCore *c, MtpLogRead reader) { c->log_read = reader; }
+
 static uint16_t download(MtpCore *c, const char *path, uint64_t size)
 {
     if (size > UINT32_MAX - 12u) return 0x200a;
-    int fd = sd_open(path, O_RDONLY);
-    if (fd < 0) return 0x2002;
+    // Horizon can reject a second open while the launcher is appending.
+    // Read exactly the prefix advertised to WPD, never chase new log lines.
+    const bool launcher = !strcmp(path + strlen(c->root), "/logs/launcher.log");
+    size_t first = size > sizeof c->data ? sizeof c->data : (size_t)size;
+    int active = launcher && c->log_read ? c->log_read(path, 0, c->data, first) : 0;
+    if (active < 0) return fs_error(c, "log-read", path, EIO, 0);
+    int fd = -1;
+    if (!active) {
+        struct stat st;
+        if (lstat(path, &st)) return fs_error(c, "download-stat", path, errno, 0);
+        if (!S_ISREG(st.st_mode)) return fs_error(c, "download-kind", path, EACCES, 0);
+        if ((uint64_t)st.st_size != size) return fs_error(c, "download-changed", path, EBUSY, 0);
+        fd = sd_open(path, O_RDONLY);
+        if (fd < 0) return fs_error(c, "download-open", path, errno, sd_result());
+    }
     uint64_t left = size;
     if (c->progress) c->progress(c->context, path, 0, size, false, true, false);
     if (header(c, 2, c->operation, (uint32_t)size)) {
         while (left) {
             size_t count = left > sizeof c->data ? sizeof c->data : (size_t)left;
             // Read into the transfer buffer without a second stdio buffer.
-            size_t filled = 0;
+            if (active && left != size && c->log_read(path, size - left, c->data, count) != 1) {
+                fs_error(c, "log-read", path, EIO, 0);
+                c->failed = true;
+                break;
+            }
+            size_t filled = active ? count : 0;
             while (filled < count) {
                 ssize_t n = read(fd, c->data + filled, count - filled);
                 if (n < 0 && errno == EINTR) continue;
-                if (n <= 0) { c->failed = true; break; }
+                if (n <= 0) {
+                    fs_error(c, "download-read", path, n < 0 ? errno : EIO, 0);
+                    c->failed = true;
+                    break;
+                }
                 filled += (size_t)n;
             }
             if (c->failed) break;
@@ -597,7 +681,7 @@ static uint16_t download(MtpCore *c, const char *path, uint64_t size)
             if (c->progress) c->progress(c->context, path, size - left, size, false, true, false);
         }
     }
-    close(fd);
+    if (fd >= 0) close(fd);
     if (c->progress) c->progress(c->context, path, size - left, size, true, !c->failed && left == 0, false);
     return 0x2001;
 }
@@ -606,6 +690,8 @@ static uint16_t prepare_upload(MtpCore *c, uint32_t parent, uint32_t *params, si
 {
     uint32_t size;
     char name[PATH_LIMIT], path[PATH_LIMIT];
+    struct object *abandoned = object(c, c->pending);
+    if (abandoned) forget_tree(c, abandoned->path);
     c->pending = 0;
     if (!receive_data(c, &size) || size < 55 || !decode_name(c->data + 52, size - 52, name)) return 0x201d;
     if (parent == 0) parent = ROOT_HANDLE;
@@ -614,6 +700,10 @@ static uint16_t prepare_upload(MtpCore *c, uint32_t parent, uint32_t *params, si
     if (lstat(path, &st) == 0) return 0x200f;
     if (errno != ENOENT) return fs_error(c, "upload-stat", path, errno, 0);
     bool dir = get16(c->data + 4) == FOLDER_FORMAT;
+    // The absence check above confirmed this is a new object.
+    for (uint32_t h = c->buckets[path_bucket(path)]; h; h = c->objects[h - 1].next) {
+        if (!strcmp(c->objects[h - 1].path, path)) { forget_tree(c, path); break; }
+    }
     uint32_t id = remember(c, path, parent, dir);
     if (!id) return 0x2002;
     if (dir && sd_mkdir(path) < 0) {
@@ -782,6 +872,7 @@ static uint16_t upload(MtpCore *c)
         if (fd >= 0) sd_remove(temporary, false, false);
     }
     if (c->progress) c->progress(c->context, entry ? entry->path : "", total - left, total, true, ok, true);
+    if (ok && entry) entry->size = total;
     if (!ok && entry) forget_tree(c, entry->path);
     return ok ? 0x2001 : saved == ENOSPC ? 0x200c : 0x2007;
 }
@@ -840,7 +931,12 @@ static uint16_t handle(MtpCore *c, uint32_t *args, uint32_t *response, size_t *c
     // Storage IDs and property codes can numerically coincide with handles.
     bool needs_object = c->operation == 0x1008 || c->operation == 0x1009 ||
                         c->operation == 0x1019 || (c->operation >= 0x9803 && c->operation <= 0x9805);
-    bool present = needs_object && entry && exists(entry->path, &st);
+    // Metadata must match the SD enumeration even if a second path lookup
+    // through libc fails. Actual reads and mutations still check live paths.
+    bool metadata = c->operation == 0x1008 || c->operation == 0x1009 || c->operation == 0x9803 || c->operation == 0x9805;
+    bool present = needs_object && entry && args[0] != c->pending;
+    if (present && metadata) st.st_size = (off_t)entry->size;
+    else if (present) present = exists(entry->path, &st) && !!S_ISDIR(st.st_mode) == entry->directory;
     uint16_t prop = (uint16_t)args[1];
     switch (c->operation) {
     case 0x1003: reset(c); return 0x2001;
@@ -861,8 +957,16 @@ static uint16_t handle(MtpCore *c, uint32_t *args, uint32_t *response, size_t *c
         uint32_t n = 0;
         integer(&p, 0);
         bool all = !args[2];
+        ++c->scan_id;
         if (!scan(c, all ? ROOT_HANDLE : args[2], all, 0, prop, &p, &n)) return 0x2009;
         if (p.failed) return 0x2002;
+        // Only a complete scan is authoritative. Filtered results still visit
+        // both file types. Never retire an in-flight SendObject reservation.
+        for (size_t i = 0; i < c->used; ++i) {
+            struct object *o = &c->objects[i];
+            if (o->path && (all || o->parent == args[2]) && o->seen != c->scan_id && i + 1 != c->pending)
+                forget_tree(c, o->path);
+        }
         struct packet prefix = { p.bytes, 0, 4, false };
         integer(&prefix, n);
         if (c->operation == 0x1006) {
@@ -873,14 +977,24 @@ static uint16_t handle(MtpCore *c, uint32_t *args, uint32_t *response, size_t *c
         break;
     }
     case 0x1008: return present ? object_info(c, &p, entry, &st) : 0x2009;
-    case 0x1009: return present && !entry->directory ? download(c, entry->path, (uint64_t)st.st_size) : 0x2009;
+    case 0x1009:
+        if (!present || entry->directory) {
+            snprintf(c->error, sizeof c->error, "download-handle id=%u tx=%u", args[0], c->transaction);
+            return 0x2009;
+        }
+        return download(c, entry->path, entry->size);
     case 0x100b: {
         if (!entry) return fs_error(c, "delete-handle", "", ENOENT, 0);
         const int kind = sd_kind(entry->path);
-        if (kind < 0) return fs_error(c, "delete-stat", entry->path, errno, sd_result());
-        if (kind != (int)entry->directory) return fs_error(c, "delete-changed", entry->path, EBUSY, 0);
+        if (kind < 0 || kind != (int)entry->directory) {
+            int error = kind < 0 ? errno : EBUSY;
+            uint16_t failure = fs_error(c, "delete-stat", entry->path, error, kind < 0 ? sd_result() : 0);
+            if (kind >= 0 || error == ENOENT || error == ENOTDIR) forget_tree(c, entry->path);
+            return failure;
+        }
+        if (probe_path(c, entry->path)) return fs_error(c, "delete-probe", entry->path, EACCES, 0);
         if (!delete_object(c, entry->path, entry->directory))
-            return fs_error(c, "delete", entry->path, errno, sd_result());
+            return delete_failed(c, entry, errno, sd_result());
         forget_tree(c, entry->path);
         return 0x2001;
     }

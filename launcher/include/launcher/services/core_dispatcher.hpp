@@ -1,9 +1,11 @@
 #pragma once
 
 #include <filesystem>
+#include <optional>
 #include <string>
 
 #include "nxrpg/engine_detector.hpp"
+#include "launcher/services/compatibility.hpp"
 #include "nxrpg/paths.hpp"
 #include "nxrpg/types.hpp"
 
@@ -22,11 +24,15 @@ enum class LaunchPrecheckStatus {
 struct LaunchPrecheckResult {
   LaunchPrecheckStatus status = LaunchPrecheckStatus::Ready;
   std::string detail_message;
+  CompatibilityReport report{};
 };
 
 /// Validates pre-conditions, writes `runtime/launch.json` atomically, and arms `envSetNextLoad`.
 class CoreDispatcher {
  public:
+  [[nodiscard]] static CompatibilityReport compatibility(const DetectedGame& game,
+      const std::filesystem::path& sd_root, bool force = false);
+
   [[nodiscard]] static LaunchPrecheckResult precheck(
       const DetectedGame& game,
       MemoryExecutionMode memory_mode);

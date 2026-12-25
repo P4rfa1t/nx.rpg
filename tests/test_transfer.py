@@ -14,6 +14,10 @@ import unittest
 
 TRANSFER = Path(__file__).resolve().parents[1] / 'launcher/src/transfer'
 HOST = r'''
+#undef unlinkat
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <arpa/inet.h>
 #include <signal.h>
 #include <stdio.h>
@@ -21,6 +25,24 @@ HOST = r'''
 #include <time.h>
 #include "ftpd.h"
 #include "mtp_core.h"
+
+// Simulate Horizon returning DirectoryNotEmpty after removing visible children.
+int test_unlinkat(int fd, const char *name, int flags) {
+    if (flags == AT_REMOVEDIR && !strcmp(name, "invisible")) {
+        errno = ENOTEMPTY;
+        return -1;
+    }
+    return unlinkat(fd, name, flags);
+}
+
+static int read_active_log(const char *path, uint64_t offset, void *out, size_t len) {
+    if (!strstr(path, "/logs/launcher.log")) return 0;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return -1;
+    int ok = !fseek(fp, (long)offset, SEEK_SET) && fread(out, 1, len, fp) == len;
+    fclose(fp);
+    return ok ? 1 : -1;
+}
 
 struct mtp_ctx {
     const char *root;
@@ -84,6 +106,7 @@ int main(int argc, char **argv) {
         struct mtp_ctx ctx = { .root = argv[2], .log = argc == 4 ? fopen(argv[3], "w") : NULL };
         MtpCore *core = mtp_core_new(argv[2], receive, send_data, on_mtp_progress, &ctx);
         if (!core) return 1;
+        mtp_core_set_log_reader(core, read_active_log);
         while (mtp_core_step(core)) {
             if (*mtp_core_error(core)) fprintf(stderr, "%s\n", mtp_core_error(core));
         }
@@ -177,7 +200,7 @@ class TransferTests(unittest.TestCase):
         source.write_text(HOST)
         cls.executable = work / 'transfer-host'
         subprocess.run([os.environ.get('CC', 'cc'), '-O2', '-Wall', '-Wextra',
-                        '-std=gnu11', '-pthread', '-I', str(TRANSFER),
+                        '-std=gnu11', '-Dunlinkat=test_unlinkat', '-pthread', '-I', str(TRANSFER),
                         str(source), str(TRANSFER / 'ftpd.c'),
                         str(TRANSFER / 'mtp_core.c'), str(TRANSFER.parent / 'sd_io.c'), '-o', str(cls.executable)],
                        check=True, timeout=30)
@@ -483,15 +506,101 @@ class TransferTests(unittest.TestCase):
                 (root / 'empty').rmdir()
                 self.assertEqual(command(0x100B, objects['empty'])[0], 0x2009)
                 (root / 'empty').write_bytes(b'changed')
-                self.assertEqual(command(0x100B, objects['empty'])[0], 0x2019)
+                self.assertEqual(command(0x100B, objects['empty'])[0], 0x2009)
                 self.assertEqual((root / 'empty').read_bytes(), b'changed')
                 (root / 'empty').unlink()
-                (root / 'empty').mkdir()
-                self.assertEqual(command(0x100B, objects['empty'])[0], 0x2001)
                 self.assertEqual(command(0x100B, objects['delete.txt'])[0], 0x2001)
                 self.assertEqual(list(root.iterdir()), [root / 'cache-backup'])
                 proc.stdin.close()
                 self.assertEqual(proc.wait(timeout=5), 0)
+
+    def _check_delete(self, kind):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'nx.rpg'
+            root.mkdir()
+            target = root / ('测试.bin' if kind == 'file' else 'folder')
+            if kind == 'partial':
+                target = root / 'invisible'
+                target.mkdir()
+                (target / 'child').write_bytes(b'data')
+            elif kind == 'file':
+                target.write_bytes(b'payload')
+            elif kind == 'tree':
+                (target / 'sub/第二层').mkdir(parents=True)
+                (target / 'sub/第二层/item').write_bytes(b'data')
+            else:
+                target.mkdir()
+            with subprocess.Popen([self.executable, 'mtp', root, Path(tmp) / 'progress.log'],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+                tx = 0
+
+                def command(op, *args):
+                    nonlocal tx
+                    tx += 1
+                    proc.stdin.write(_mtp_cmd(op, tx, *args))
+                    proc.stdin.flush()
+                    kind, code, received_tx, body = _read_mtp_container(proc.stdout)
+                    self.assertEqual(received_tx, tx)
+                    if kind == 2:
+                        self.assertEqual(code, op)
+                        self.assertEqual(_read_mtp_container(proc.stdout)[:3], (3, 0x2001, tx))
+                    else:
+                        self.assertEqual(kind, 3)
+                    return code, body
+
+                self.assertEqual(command(0x1002, 1)[0], 0x2001)
+                def scan():
+                    _, body = command(0x1007, 0x10001, 0, 0xffffffff)
+                    return struct.unpack(f'<{len(body)//4}I', body)[1:]
+
+                handle, = scan()
+                if kind == 'partial':
+                    _, body = command(0x1007, 0x10001, 0, handle)
+                    _, child = struct.unpack('<II', body)
+                    self.assertEqual(command(0x100B, handle)[0], 0x2012)
+                    self.assertEqual(command(0x1008, child)[0], 0x2009)
+                    self.assertEqual(command(0x1008, handle)[0], 0x1008)
+                    self.assertEqual(command(0x100B, handle)[0], 0x200f)
+                    self.assertEqual(scan(), (handle,))
+                    self.assertTrue(target.is_dir())
+                    proc.stdin.close()
+                    self.assertEqual(proc.wait(timeout=5), 0)
+                    return
+                self.assertEqual(command(0x100B, handle, 0)[0], 0x2001)
+                self.assertFalse(target.exists())
+                self.assertEqual(scan(), ())
+                self.assertEqual(command(0x1008, handle)[0], 0x2009)
+                target.mkdir()
+                fresh, = scan()
+                self.assertNotEqual(fresh, handle)
+                target.rmdir()
+                self.assertEqual(scan(), ())
+                target.write_bytes(b'new')
+                changed, = scan()
+                self.assertNotEqual(fresh, changed)
+                self.assertEqual(command(0x100B, fresh)[0], 0x2009)
+                self.assertEqual(command(0x1009, changed)[1], b'new')
+                protected = root / '.nxp-123-ja'
+                protected.mkdir()
+                probe, = set(scan()) - {changed}
+                self.assertEqual(command(0x100B, probe)[0], 0x200f)
+                self.assertEqual(set(scan()), {probe, changed})
+                self.assertEqual(command(0x1008, probe)[0], 0x1008)
+                self.assertTrue(protected.exists())
+                proc.stdin.close()
+                self.assertEqual(proc.wait(timeout=5), 0)
+
+    def test_mtp_partial_delete_keeps_session_and_parent(self):
+        self._check_delete('partial')
+
+    def test_mtp_delete_regular_file(self):
+        self._check_delete('file')
+
+    def test_mtp_delete_empty_folder(self):
+        self._check_delete('empty')
+
+    def test_mtp_delete_nested_folder(self):
+        self._check_delete('tree')
 
     def test_mtp_zip_display_name_preserves_filename(self):
         import zipfile
@@ -611,6 +720,54 @@ class TransferTests(unittest.TestCase):
                 transact(0x1003)
                 transact(0x1002, 2)
                 self.assertEqual(len(handles(0)), 351)
+                proc.stdin.close()
+                self.assertEqual(proc.wait(timeout=5), 0)
+
+    def test_mtp_active_launcher_log(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'nx.rpg'
+            logs = root / 'logs'
+            logs.mkdir(parents=True)
+            log = logs / 'launcher.log'
+            data = os.urandom(2**21 + 57)
+            log.write_bytes(data)
+            with subprocess.Popen([self.executable, 'mtp', root, Path(tmp) / 'progress.log'],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+                tx = 0
+
+                def transact(op, *args, data=None, expected=0x2001):
+                    nonlocal tx
+                    tx += 1
+                    proc.stdin.write(_mtp_cmd(op, tx, *args))
+                    if data is not None:
+                        proc.stdin.write(_mtp_packet(2, op, tx, data))
+                    proc.stdin.flush()
+                    kind, code, tid, body = _read_mtp_container(proc.stdout)
+                    self.assertEqual(tid, tx)
+                    if kind == 2:
+                        self.assertEqual(code, op)
+                        kind, code, tid, _ = _read_mtp_container(proc.stdout)
+                    self.assertEqual((kind, code, tid), (3, expected, tx))
+                    return body
+
+                def handles(parent):
+                    body = transact(0x1007, 0x10001, 0, parent)
+                    count, = struct.unpack_from('<I', body)
+                    return set(struct.unpack_from(f'<{count}I', body, 4))
+
+                transact(0x1002, 1)
+                parent, = handles(0xffffffff)
+                item, = handles(parent)
+                self.assertEqual(struct.unpack('<Q', transact(0x9803, item, 0xdc04))[0], len(data))
+                with log.open('ab') as writer:
+                    writer.write(b'next line')
+                    writer.flush()
+                    self.assertEqual(transact(0x1009, item), data)
+                    self.assertEqual(handles(parent), {item})
+                    self.assertEqual(transact(0x1009, item), data + b'next line')
+                log.unlink()
+                transact(0x1009, item, expected=0x2002)
+                self.assertFalse(handles(parent))
                 proc.stdin.close()
                 self.assertEqual(proc.wait(timeout=5), 0)
 

@@ -1106,9 +1106,12 @@ ZipInstallService::StorageReport ZipInstallService::check_storage() const {
     return report;
   }
   {
-    const std::string token;
-    InstallDirectory owned{root, token, report.cleanup};
     report = probe_storage(root, skip_unicode);
+    // Successful cases clean their own files. Never walk a failed sandbox.
+    if (!remove_dir(root, ec)) {
+      report.cleanup = "rmdir errno=" + std::to_string(ec.value());
+      NXLOG_WARN("sd-check", "Preserved probe directory %s", paths::utf8(root).c_str());
+    }
     if (!skip_unicode && !report.unicode_ok()) {
       if (!paths::write_file_atomic(sd_root_ / "cache/unicode-probe.failed", "v1\n"))
         NXLOG_WARN("sd-check", "Could not remember Unicode failure");
@@ -1441,7 +1444,11 @@ ZipInstallService::Result ZipInstallService::install(const std::string& archive,
       const auto probe = sd_root_ / (".nxp-" + std::to_string(Clock::now().time_since_epoch().count()));
       const auto sample = paths::utf8(unicode_sample.filename());
       if (!sample.empty() && paths::utf8(probe).size() + 6 + sample.size() > 262) reason = "TooLongPath probe";
-      else unicode_failure_ = probe_install_names(probe, sample);
+      else {
+        unicode_failure_ = probe_install_names(probe, sample);
+        if (!unicode_failure_.empty() && !paths::write_file_atomic(sd_root_ / "cache/unicode-probe.failed", "v1\n"))
+          NXLOG_WARN("zip", "Could not remember Unicode failure");
+      }
     }
     if (reason.empty()) reason = unicode_failure_;
     if (reason.empty()) NXLOG_INFO("zip", "path-check unicode=direct verified");

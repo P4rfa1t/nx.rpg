@@ -311,12 +311,15 @@ int main() {
                       paths::game_log_path(mv_game.id));
     }
     NXRPG_CHECK(std::filesystem::is_regular_file(sd / "runtime/active_session.json"));
+    NXRPG_CHECK(LauncherApp::report_unreturned_session(sd));
+    NXRPG_CHECK(std::filesystem::is_regular_file(sd / "runtime/active_session.json"));
 
-    // Simulate returning via `--from-core` after 45 seconds
+    // Simulate returning via `--from-core`.
     std::string returned_game_id;
     NXRPG_CHECK(LauncherApp::finalize_active_session(sd, 9999999999ULL, &returned_game_id));
     NXRPG_CHECK(returned_game_id == mv_game.id);
     NXRPG_CHECK(!std::filesystem::exists(sd / "runtime/active_session.json"));
+    NXRPG_CHECK(!LauncherApp::report_unreturned_session(sd));
 
     GlobalConfig updated = ConfigService::load_global(sd);
     NXRPG_CHECK(updated.library.last_selected_game_id == mv_game.id);

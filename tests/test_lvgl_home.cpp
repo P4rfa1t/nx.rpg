@@ -304,6 +304,16 @@ int main() {
     home.press(HomeKey::GameSettings);
     NXRPG_CHECK(state.page == HomePage::GameDetails && fb.find("Isolated Save Path  (0 files)"));
     NXRPG_CHECK(fb.find("Remove from Favorites"));
+    const auto report_label = i18n.translate("report.title");
+    const auto recheck_label = "X  " + i18n.translate("report.recheck");
+    NXRPG_CHECK(!fb.tap(home, report_label));
+    NXRPG_CHECK(fb.find(recheck_label) && fb.drew_frame());
+    NXRPG_CHECK(!fb.tap(home, recheck_label));
+    NXRPG_CHECK(fb.find(recheck_label));
+    home.press(HomeKey::Refresh);
+    NXRPG_CHECK(fb.find(recheck_label));
+    home.press(HomeKey::Back);
+    NXRPG_CHECK(fb.find(report_label) && !fb.find(recheck_label));
     NXRPG_CHECK(!fb.tap(home, "Display & Performance"));
     NXRPG_CHECK(!fb.tap(home, "CPU Clock Profile"));
     NXRPG_CHECK(!fb.tap(home, "Follow System"));
@@ -582,6 +592,55 @@ int main() {
     NXRPG_CHECK(fb.find(i18n.translate("settings.read_game_failed")));
     NXRPG_CHECK(!ConfigService::save_per_game(ctx.sd_root, id, PerGameConfig{}));
     NXRPG_CHECK(std::filesystem::file_size(game_path) == 1);
+  }
+  {
+    test::TempDir card("lvgl_rgss_check");
+    BootContext local;
+    local.sd_root = card.path().generic_string();
+    test::write_bytes(card.path() / "cores/mkxp-z.nro", "fixture");
+    test::write_bytes(card.path() / "games/Test/Game.ini", "[Game]\nLibrary=RGSS301.dll\nTitle=Test\n");
+    test::write_bytes(card.path() / "games/Test/Data/Scripts.rvdata2", "incomplete");
+    ZipInstallService local_installer(local.sd_root);
+    HomeState state;
+    LvglHome home(fb.screen(), kFonts, local, i18n, NXRPG_I18N_DIR, transfer, local_installer, state);
+    home.press(HomeKey::GameSettings);
+    NXRPG_CHECK(!fb.tap(home, i18n.translate("report.title")));
+    NXRPG_CHECK(fb.find(i18n.translate("report.unknown")));
+    home.press(HomeKey::Back);
+    auto start = fb.tap(home, i18n.translate("actions.launch"));
+    NXRPG_CHECK(start && start->action == HomeAction::Launch);
+  }
+  {
+    test::TempDir card("lvgl_report_states");
+    BootContext local;
+    local.sd_root = card.path().generic_string();
+    const auto root = card.path() / "games/Story";
+    test::write_bytes(card.path() / "cores/nxjs-mvz.nro", "fixture");
+    test::write_bytes(root / "index.html", "start");
+    test::write_bytes(root / "js/rpg_core.js", "MV");
+    test::write_bytes(root / "js/plugins.js", R"([{"name":"Missing","status":true}])");
+    ZipInstallService service(local.sd_root);
+    HomeState state;
+    LvglHome home(fb.screen(), kFonts, local, i18n, NXRPG_I18N_DIR, transfer, service, state);
+    home.press(HomeKey::Confirm);
+    NXRPG_CHECK(fb.find(i18n.translate("report.blocked")));
+    home.press(HomeKey::Confirm);
+    NXRPG_CHECK(!home.update() && !fb.find(i18n.translate("report.blocked")));
+    home.press(HomeKey::GameSettings);
+    NXRPG_CHECK(!fb.tap(home, i18n.translate("report.title")) && fb.find(i18n.translate("report.blocked")));
+    test::write_bytes(root / "js/plugins/Missing.js", "require('addon.node')");
+    NXRPG_CHECK(!fb.tap(home, "X  " + i18n.translate("report.recheck")) && fb.find(i18n.translate("report.limited")));
+    NXRPG_CHECK(!fb.find(i18n.translate("report.plugin")));
+    NXRPG_CHECK(!fb.tap(home, i18n.translate("report.all")) && fb.find(i18n.translate("report.plugin")));
+    NXRPG_CHECK(!fb.tap(home, i18n.translate("report.risks")) && !fb.find(i18n.translate("report.plugin")));
+    test::write_bytes(root / "js/plugins/Missing.js", "require('fs')");
+    home.press(HomeKey::Refresh);
+    NXRPG_CHECK(fb.find(i18n.translate("report.clear")));
+    home.press(HomeKey::Back);
+    std::filesystem::remove(root / "js/plugins/Missing.js");
+    NXRPG_CHECK(!fb.tap(home, i18n.translate("actions.launch")) && fb.find(i18n.translate("report.blocked")));
+    auto start = fb.tap(home, i18n.translate("actions.continue_anyway"));
+    NXRPG_CHECK(start && start->action == HomeAction::Launch);
   }
   return test::finish();
 }

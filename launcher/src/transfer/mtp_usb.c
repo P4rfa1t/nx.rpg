@@ -308,6 +308,8 @@ static void progress(void *user, const char *file, uint64_t bytes, uint64_t tota
     mutexUnlock(&mutex);
 }
 
+extern int nxrpg_read_log(const char*, uint64_t, void*, size_t);
+
 static void serve(void *arg)
 {
     (void)arg;
@@ -318,6 +320,7 @@ static void serve(void *arg)
         }
         MtpCore *core = mtp_core_new(storage_root, read_bytes, write_bytes, progress, NULL);
         if (!core) break;
+        mtp_core_set_log_reader(core, nxrpg_read_log);
         read_pos = read_end = write_pos = write_left = write_total = 0;
         packet_size = bulk_packet_size();
         outgoing_pending = outgoing_cur = 0;

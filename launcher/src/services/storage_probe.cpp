@@ -284,7 +284,13 @@ struct Probe {
       if (!created || !visible) return;
     }
     if (!file(source, true)) {
-      list(source, false, false); // distinguish failed create from failed open/write
+      // Only clean a known, exclusively created file after a failed flush.
+      // An unexpected or invisible entry is evidence to preserve.
+      if ((error.starts_with("sync") || error.starts_with("flush")) && list(source, false, true)) {
+        if (change("delete", source) && (dir == sandbox || change("rmdir", dir))) change("rmdir", sandbox);
+      } else if (!error.starts_with("sync") && !error.starts_with("flush")) {
+        list(source, false, false);
+      }
       return;
     }
     const bool visible = list(source, false, true);
@@ -322,7 +328,8 @@ std::string probe_install_names(const fs::path& sandbox, const std::string& samp
     if (!probe.error.empty()) {
       NXLOG_WARN("zip", "Unicode preflight %s failed: %s box=%s\n%s", test.key.c_str(),
                  probe.error.c_str(), paths::utf8(box).c_str(), probe.log.c_str());
-      if (failure.empty()) failure = test.key + ":" + probe.error;
+      failure = test.key + ":" + probe.error;
+      break;
     }
   }
   return failure;
@@ -430,8 +437,10 @@ ZipInstallService::StorageReport probe_storage(const fs::path& root, bool skip_u
       {"symbols", "A & B (2)", "a ~ b + #1.txt", "c - d [2].txt"},
       {"mixed", "音乐 ~测试~", "画像 - コピー.png", "校验 - リネーム.bin"},
   };
+  bool stop_unicode = skip_unicode;
   for (const auto& test : cases) {
-    if (skip_unicode && test.key != "ascii" && test.key != "short" && test.key != "symbols" && test.key != "long") continue;
+    const bool unicode = test.key != "ascii" && test.key != "short" && test.key != "symbols" && test.key != "long";
+    if (stop_unicode && unicode) continue;
     ZipInstallService::StorageRow row{test.key, {}, {}};
     for (int i = 0; i <= int(report.has_native); ++i) {
       Probe probe{test, i != 0, {}, {}};
@@ -440,6 +449,12 @@ ZipInstallService::StorageReport probe_storage(const fs::path& root, bool skip_u
       (i ? row.native : row.standard) = probe.error;
       NXLOG_INFO("sd-check", "case=%s api=%s status=%s\n%s", test.key.c_str(), i ? "native" : "standard",
                  probe.error.empty() ? "PASS" : probe.error.c_str(), probe.log.c_str());
+      if (unicode && !probe.error.empty()) {
+        stop_unicode = true;
+        if (!i && report.has_native) row.native = "skipped";
+        NXLOG_WARN("sd-check", "Unicode probe stopped at %s", paths::utf8(box).c_str());
+        break;
+      }
     }
     report.rows.push_back(std::move(row));
   }

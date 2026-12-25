@@ -3,6 +3,7 @@
 #include <chrono>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <string_view>
 #include <system_error>
 
@@ -55,32 +56,53 @@ BootContext LauncherApp::parse_boot_context(int argc, const char* const* argv) {
   return ctx;
 }
 
+namespace {
+struct ActiveSession {
+  std::string game_id;
+  std::int64_t started_at;
+};
+
+std::optional<ActiveSession> read_active_session(const std::filesystem::path& sd_root,
+                                                 bool consume) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const auto session_file = sd_root / "runtime/active_session.json";
+  if (!fs::is_regular_file(session_file, ec)) return std::nullopt;
+
+  std::ifstream ifs(session_file, std::ios::binary);
+  if (!ifs) return std::nullopt;
+  std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+  ifs.close();
+  if (consume) fs::remove(session_file, ec);
+
+  const auto parsed = JsonValue::parse(content);
+  if (!parsed || !parsed->is_object()) return std::nullopt;
+  const auto* game = parsed->find("gameId");
+  const auto* started = parsed->find("startedAt");
+  const auto* id = game ? game->as_string() : nullptr;
+  if (!id || id->empty() || id->find_first_of("/\\:\r\n") != std::string::npos ||
+      id->find('\0') != std::string::npos || *id == "." || *id == "..") return std::nullopt;
+  return ActiveSession{*id, started ? started->as_int64().value_or(0) : 0};
+}
+}  // namespace
+
+bool LauncherApp::report_unreturned_session(const std::filesystem::path& sd_root) {
+  const auto session = read_active_session(sd_root, false);
+  if (!session || session->started_at <= 0) return false;
+  NXLOG_INFO("session", "core return not observed: game=%s startedAt=%lld",
+             session->game_id.c_str(), static_cast<long long>(session->started_at));
+  return true;
+}
+
 bool LauncherApp::finalize_active_session(
     const std::filesystem::path& sd_root,
     std::uint64_t now_epoch,
     std::string* returned_game_id) {
   if (returned_game_id) returned_game_id->clear();
-  namespace fs = std::filesystem;
-  std::error_code ec;
-  const fs::path session_file = sd_root / "runtime/active_session.json";
-  if (!fs::is_regular_file(session_file, ec)) {
-    return false;
-  }
-
-  std::ifstream ifs(session_file, std::ios::binary);
-  if (!ifs) return false;
-  std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-  ifs.close();
-  fs::remove(session_file, ec);
-
-  auto parsed = JsonValue::parse(content);
-  if (!parsed || !parsed->is_object()) return false;
-  const auto* gid = parsed->find("gameId") ? parsed->find("gameId")->as_string() : nullptr;
-  auto started = parsed->find("startedAt") ? parsed->find("startedAt")->as_int64() : std::nullopt;
-  if (!gid || gid->empty() || gid->find_first_of("/\\:") != std::string::npos ||
-      gid->find('\0') != std::string::npos || *gid == "." || *gid == "..") return false;
-  if (returned_game_id) *returned_game_id = *gid;
-  if (!started || *started <= 0) return false;
+  const auto session = read_active_session(sd_root, true);
+  if (!session) return false;
+  if (returned_game_id) *returned_game_id = session->game_id;
+  if (session->started_at <= 0) return false;
 
   if (now_epoch == 0) {
     auto secs = std::chrono::duration_cast<std::chrono::seconds>(
@@ -89,7 +111,7 @@ bool LauncherApp::finalize_active_session(
     now_epoch = secs > 0 ? static_cast<std::uint64_t>(secs) : 0;
   }
 
-  std::uint64_t start_u = static_cast<std::uint64_t>(*started);
+  std::uint64_t start_u = static_cast<std::uint64_t>(session->started_at);
   std::uint64_t elapsed = (now_epoch > start_u) ? (now_epoch - start_u) : 0;
   if (elapsed > 24ULL * 3600ULL) {
     NXLOG_WARN("session", "elapsed %llu s exceeds 24h cap (RTC jump?), recording 0",
@@ -98,9 +120,9 @@ bool LauncherApp::finalize_active_session(
   }
 
   LibraryService lib(sd_root);
-  const bool ok = lib.record_play_session(*gid, now_epoch, elapsed);
+  const bool ok = lib.record_play_session(session->game_id, now_epoch, elapsed);
   NXLOG_INFO("session", "game=%s played %llu s -> %s",
-             gid->c_str(), static_cast<unsigned long long>(elapsed),
+             session->game_id.c_str(), static_cast<unsigned long long>(elapsed),
              ok ? "recorded" : "NOT recorded");
   return ok;
 }

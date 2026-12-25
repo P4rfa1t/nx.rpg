@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "launcher/services/config_service.hpp"
+#include "launcher/services/compatibility.hpp"
 #include "launcher/services/library_service.hpp"
 #include "launcher/views/lvgl_home.hpp"
 #include "lvgl.h"
@@ -33,10 +34,10 @@ class LvglHome::Screen {
   enum class Kind {
     Library, Search, Import, Settings, Back, Collection, Engine, ClearFilters, Refresh, Query,
     Game, Play, Details, Rename, RestoreTitle, DeleteGame, Favorite, Page, Transfer, TransferHelp, Archives, Archive, ArchivePage,
-    CancelInstall, OpenInstalled, Section, Setting, ChordButton, SaveChord, InheritChord,
+    CancelInstall, OpenInstalled, Section, ReportPage, ReportFilter, Recheck, Setting, ChordButton, SaveChord, InheritChord,
     Cancel, Accept, Choice, InstallName, StorageCheck,
   };
-  enum class Section { Overview, Display, Controls, Compatibility, Diagnostics };
+  enum class Section { Overview, Display, Controls, Compatibility, Report, Diagnostics };
 
   struct Rect { int x, y, w, h; };
   struct Target {
@@ -145,6 +146,8 @@ class LvglHome::Screen {
   const LibraryEntry* detail_entry() const;
   void draw_settings();
   void draw_diagnostics();
+  void draw_report();
+  void load_report(bool force = false);
   void confirm_delete_game();
   void draw_overview(const LibraryEntry& entry);
   void draw_global_display();
@@ -213,6 +216,10 @@ class LvglHome::Screen {
   HomePage detail_return_ = HomePage::Library;
   Section section_ = Section::Display;
   std::string detail_id_;
+  CompatibilityReport report_;
+  std::size_t report_page_ = 0;
+  bool report_all_ = false;
+  static constexpr std::size_t kReportRows = 5;
   std::future<bool> deletion_;
   std::future<ZipInstallService::StorageReport> storage_check_;
   std::optional<ZipInstallService::StorageReport> storage_report_;

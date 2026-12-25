@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Launcher compatibility evidence cache",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "rules", "id", "checked", "context", "inputs", "findings"],
+  "properties": {
+    "schemaVersion": {"const": 1},
+    "rules": {"type": "integer", "minimum": 1},
+    "id": {"type": "string", "pattern": "^[a-zA-Z0-9._-]+$", "maxLength": 128},
+    "checked": {"type": "integer", "minimum": 1},
+    "context": {"type": "string", "maxLength": 4096},
+    "inputs": {"type": "array", "maxItems": 1024, "items": {
+      "type": "object", "additionalProperties": false, "required": ["path", "stamp"],
+      "properties": {"path": {"type": "string", "minLength": 1, "maxLength": 512}, "stamp": {"type": "string", "maxLength": 128}}
+    }},
+    "findings": {"type": "array", "minItems": 1, "maxItems": 256, "items": {
+      "type": "object", "additionalProperties": false, "required": ["level", "reason", "evidence"],
+      "properties": {
+        "level": {"type": "integer", "minimum": 0, "maximum": 3},
+        "reason": {"type": "string", "pattern": "^[a-z_]+$", "maxLength": 32},
+        "evidence": {"type": "string", "maxLength": 150}
+      }
+    }}
+  }
+}

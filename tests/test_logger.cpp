@@ -51,6 +51,18 @@ int main() {
     NXLOG_INFO("test", "hello %s (%d)", "world", 42);
     NXLOG_WARN("test", "careful");
     NXLOG_ERROR("test", "boom");
+    const auto prefix = read_all(log_file);
+    std::string copy(prefix.size(), ' ');
+    const auto name = log_file.string();
+    NXRPG_CHECK(logger.read_active("other.log", 0, copy.data(), 1) == 0);
+    NXRPG_CHECK(logger.read_active(name.c_str(), 0, copy.data(), 7) == 1);
+    std::thread writer([] { NXLOG_INFO("test", "append during download"); });
+    writer.join();
+    NXRPG_CHECK(logger.read_active(name.c_str(), 7, copy.data()+7, copy.size()-7) == 1);
+    NXRPG_CHECK(copy == prefix);
+    NXRPG_CHECK(logger.read_active(name.c_str(), 100000, copy.data(), 1) == -1);
+    NXLOG_INFO("test", "still writable");
+    NXRPG_CHECK(read_all(log_file).starts_with(prefix) && read_all(log_file).find("still writable") != std::string::npos);
     logger.close_file();
 
     const std::string content = read_all(log_file);

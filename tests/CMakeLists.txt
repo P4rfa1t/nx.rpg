@@ -46,6 +46,16 @@ else()
 endif()
 add_test(NAME test_launcher_services COMMAND test_launcher_services)
 
+add_executable(test_compatibility test_compatibility.cpp)
+target_link_libraries(test_compatibility PRIVATE nxrpg_launcher_core)
+target_include_directories(test_compatibility PRIVATE "${NXRPG_MINIZIP_INCLUDE}")
+add_test(NAME test_compatibility COMMAND test_compatibility)
+
+add_executable(test_rgss_dependencies test_rgss_dependencies.cpp)
+target_link_libraries(test_rgss_dependencies PRIVATE nxrpg_launcher_core)
+target_include_directories(test_rgss_dependencies PRIVATE "${NXRPG_MINIZIP_INCLUDE}")
+add_test(NAME test_rgss_dependencies COMMAND test_rgss_dependencies)
+
 add_executable(test_zip_install test_zip_install.cpp)
 target_link_libraries(test_zip_install PRIVATE nxrpg_launcher_core archive_static)
 target_include_directories(test_zip_install PRIVATE "${NXRPG_MINIZIP_INCLUDE}")

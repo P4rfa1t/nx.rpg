@@ -84,9 +84,9 @@ bool Logger::open_file(const std::filesystem::path& log_path) {
   }
 
 #ifdef _WIN32
-  FILE* fp = _wfopen(log_path.c_str(), L"ab");
+  FILE* fp = _wfopen(log_path.c_str(), L"a+b");
 #else
-  FILE* fp = std::fopen(log_path.c_str(), "ab");
+  FILE* fp = std::fopen(log_path.c_str(), "a+b");
 #endif
   if (!fp) {
     log_path_.clear();
@@ -101,7 +101,24 @@ bool Logger::open_file(const std::filesystem::path& log_path) {
   return true;
 }
 
+int Logger::read_active(const char* path, std::uint64_t offset, void* out, std::size_t length) {
+  std::lock_guard lock(stream_mutex_);
+  if (!file_ || log_path_ != path) return 0;
+  auto* fp = static_cast<FILE*>(file_);
+  std::clearerr(fp);
+#if NXRPG_ON_WINDOWS
+  const bool positioned = _fseeki64(fp, offset, SEEK_SET) == 0;
+#else
+  const bool positioned = fseeko(fp, static_cast<off_t>(offset), SEEK_SET) == 0;
+#endif
+  const bool ok = positioned && std::fread(out, 1, length, fp) == length;
+  std::clearerr(fp);
+  // Update streams require a positioning operation before the next append.
+  return std::fseek(fp, 0, SEEK_END) == 0 && ok ? 1 : -1;
+}
+
 void Logger::close_file() {
+  std::lock_guard lock(stream_mutex_);
   if (file_) {
     std::fclose(static_cast<FILE*>(file_));
     file_ = nullptr;
@@ -134,6 +151,7 @@ void Logger::write(LogLevel level, std::string_view tag, std::string_view messag
   line += message;
   line += '\n';
 
+  std::lock_guard lock(stream_mutex_);
   if (file_) {
     std::fwrite(line.data(), 1, line.size(), static_cast<FILE*>(file_));
     std::fflush(static_cast<FILE*>(file_));

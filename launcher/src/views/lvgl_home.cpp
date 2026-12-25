@@ -194,7 +194,7 @@ void LvglHome::Screen::focus(Target target) {
 void LvglHome::Screen::move(int dx, int dy) {
   if (!focused_) return;
   const auto& from = buttons_[*focused_];
-  if (dy > 0 && !dialog_ && !choices_ && !matches_.empty() &&
+  if (dy > 0 && !settings_page() && !dialog_ && !choices_ && !matches_.empty() &&
       (from.target.kind == Kind::Collection || from.target.kind == Kind::Query ||
        (from.target.kind != Kind::Game && from.bounds.y >= 88 && from.bounds.y < kRowTop))) {
     focus({Kind::Game, selection_});
@@ -246,7 +246,8 @@ void LvglHome::Screen::press(HomeKey key) {
   if (dialog_ || choices_) return;
   switch (key) {
     case HomeKey::Refresh:
-      if (chord_) save_chord(false);
+      if (state_.page == HomePage::GameDetails && section_ == Section::Report) activate({Kind::Recheck});
+      else if (chord_) save_chord(false);
       else if (state_.page == HomePage::Search) activate({Kind::Query});
       else if (!settings_page()) activate({Kind::Refresh});
       break;
@@ -332,9 +333,28 @@ void LvglHome::Screen::activate(Target target) {
       }
       break;
     }
+    case Kind::Recheck:
+      if (transfer_.any_active() || installer_.status().result == ZipResult::Installing) return notice(tr("report.busy"));
+      load_report(true);
+      render(target);
+      break;
+    case Kind::ReportFilter:
+      report_all_ = !report_all_;
+      report_page_ = 0;
+      render(target);
+      break;
+    case Kind::ReportPage:
+      report_page_ = target.index;
+      render(Target{Kind::Section, static_cast<std::size_t>(Section::Report)});
+      break;
     case Kind::Section:
+      if (target.index == static_cast<std::size_t>(Section::Report)) {
+        if (transfer_.any_active() || installer_.status().result == ZipResult::Installing) return notice(tr("report.busy"));
+        report_all_ = false;
+        load_report();
+      }
       section_ = static_cast<Section>(target.index);
-      render(section_ == Section::Diagnostics ? std::optional{target} : std::nullopt);
+      render(section_ == Section::Diagnostics || section_ == Section::Report ? std::optional{target} : std::nullopt);
       break;
     case Kind::Setting: {
       auto action = setting_actions_[target.index];
@@ -365,6 +385,9 @@ void LvglHome::Screen::go_back() {
   else if (chord_) {
     chord_.reset();
     render(std::exchange(chord_return_, std::nullopt));
+  } else if (state_.page == HomePage::GameDetails && section_ == Section::Report) {
+    section_ = Section::Overview;
+    render(Target{Kind::Section, static_cast<std::size_t>(Section::Report)});
   } else if (state_.page == HomePage::GameDetails) open_page(detail_return_);
   else if (state_.page == HomePage::Archives) open_page(archive_return_);
   else if (state_.page == HomePage::Settings) open_page(settings_return_);
@@ -526,6 +549,11 @@ void LvglHome::Screen::render(std::optional<Target> preferred) {
       break;
     case HomePage::GameDetails:
       if (section_ == Section::Overview) focus({Kind::Play});
+      if (section_ == Section::Report) {
+        focus({Kind::ReportPage, report_page_ + 1});
+        if (!focused_ && report_page_) focus({Kind::ReportPage, report_page_ - 1});
+        if (!focused_) focus({Kind::Section, static_cast<std::size_t>(Section::Overview)});
+      }
       [[fallthrough]];
     case HomePage::Settings:
       if (chord_) focus({Kind::SaveChord});
@@ -577,6 +605,10 @@ void LvglHome::Screen::draw_header() {
 }
 
 void LvglHome::Screen::draw_footer() {
+  if (state_.page == HomePage::GameDetails) {
+    if (section_ == Section::Report) return;
+    button({211, 655, 330, 52}, tr("report.title"), {Kind::Section, static_cast<std::size_t>(Section::Report)});
+  }
   const bool in_library = state_.page == HomePage::Library;
   if (state_.page != HomePage::Archives) block(root_, {kMargin, 646, kContentWidth, 1}, kLine);
   button({kMargin, state_.page == HomePage::Archives ? 663 : 655, in_library ? 115 : 152, 52},
@@ -827,6 +859,13 @@ void LvglHome::Screen::launch(DetectedGame game) {
     notice(tr("zip.busy"));
     return;
   }
+  if (transfer_.any_active()) {
+    show_dialog({{}, tr("transfer.stop_before_launch"), tr("transfer.stop_and_launch"), [this, game] {
+      transfer_.stop_all();
+      launch(game);
+    }});
+    return;
+  }
   const auto check = CoreDispatcher::precheck(game, ctx_.memory_mode, ctx_.sd_path());
   switch (check.status) {
     case LaunchPrecheckStatus::Ready:
@@ -839,17 +878,14 @@ void LvglHome::Screen::launch(DetectedGame game) {
       notice(tr("precheck.missing_core") + "\n\n" + check.detail_message);
       return;
   }
-  if (transfer_.any_active()) {
-    show_dialog({{}, tr("transfer.stop_before_launch"), tr("transfer.stop_and_launch"), [this, game] {
-      transfer_.stop_all();
-      launch(game);
-    }});
-  } else if (check.status == LaunchPrecheckStatus::WarnMissingSharedRtp) {
-    show_dialog({{}, tr("precheck.missing_rtp_confirm") + "\n\n" + check.detail_message,
-                 tr("actions.continue_anyway"), [this, game] { request_ = {HomeAction::Launch, game}; }});
-  } else {
-    request_ = {HomeAction::Launch, std::move(game)};
+  if (check.report.status == Compatibility::Blocked && !check.report.findings.empty()) {
+    const auto& issue = check.report.findings.front();
+    const auto body = tr("report." + issue.reason) + "\n" + issue.evidence + "\n\n" + tr("report.block_hint");
+    show_dialog({tr("report.blocked"), body, tr("actions.continue_anyway"),
+                 [this, game] { request_ = {HomeAction::Launch, game}; }});
+    return;
   }
+  request_ = {HomeAction::Launch, std::move(game)};
 }
 
 LvglHome::LvglHome(lv_obj_t* screen, Fonts fonts, const BootContext& ctx, I18nService& i18n,

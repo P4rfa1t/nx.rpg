@@ -1,6 +1,7 @@
 #pragma once
 
 #include <filesystem>
+#include <mutex>
 #include <string>
 #include <string_view>
 
@@ -26,8 +27,7 @@ enum class LogLevel {
 /// per-line fflush/fsync); the file itself never uses the write-temp-rename
 /// pattern because concurrent core processes append to it as well.
 ///
-/// Not thread-safe by design: the launcher UI and services run on one thread,
-/// and each core process owns its own instance.
+/// Configure before starting workers. MTP reads and appends share the stream lock.
 class Logger {
  public:
   /// Returns the process-wide singleton (created lazily, disabled until
@@ -40,6 +40,9 @@ class Logger {
 
   /// Disables file output (lines still mirror to stderr).
   void close_file();
+
+  /// 0 for another file, 1 for an exact read, -1 for an active log read failure.
+  int read_active(const char* path, std::uint64_t offset, void* out, std::size_t length);
 
   /// Enables/disables stderr mirroring (off by default on Switch until nxlink).
   void set_stderr_mirror(bool enabled);
@@ -57,6 +60,7 @@ class Logger {
   Logger() = default;
   ~Logger();
 
+  std::mutex stream_mutex_;
   std::filesystem::path log_path_;
   void* file_ = nullptr;  // FILE* kept as void* to keep this header lightweight
   bool stderr_mirror_ = true;

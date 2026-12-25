@@ -1,4 +1,6 @@
 #include "nxrpg/paths.hpp"
+#include "nxrpg/logger.hpp"
+#include "launcher/services/core_dispatcher.hpp"
 #include "lvgl_home_screen.hpp"
 
 #include <algorithm>
@@ -89,9 +91,10 @@ void LvglHome::Screen::draw_settings() {
   if (section_ != Section::Overview) {
     const std::string title = detail ? detail->title() : tr(section_ == Section::Diagnostics ?
         "tabs.diagnostics" : section_ == Section::Controls ? "controller.title" : "tabs.settings");
-    ellipsize(text(title, kMargin, 172, kContentWidth, fonts_.heading), fonts_.heading->line_height);
+    ellipsize(text(title, kMargin, 172, section_ == Section::Report ? 930 : kContentWidth, fonts_.heading), fonts_.heading->line_height);
   }
   switch (section_) {
+    case Section::Report: draw_report(); break;
     case Section::Diagnostics: draw_diagnostics(); break;
     case Section::Overview: draw_overview(*detail); break;
     case Section::Display:
@@ -101,6 +104,53 @@ void LvglHome::Screen::draw_settings() {
     case Section::Controls: draw_controls(per_game); break;
     case Section::Compatibility: draw_compatibility(detail->game); break;
   }
+}
+
+void LvglHome::Screen::load_report(bool force) {
+  if (const auto* item = detail_entry()) {
+    report_ = CoreDispatcher::compatibility(item->game, ctx_.sd_path(), force);
+    report_page_ = 0;
+  }
+}
+
+void LvglHome::Screen::draw_report() {
+  using C = Compatibility;
+  auto color = [](C level) {
+    if (level == C::Blocked) return lv_color_hex(0xa22b24);
+    if (level == C::Limited) return lv_color_hex(0x885408);
+    return level == C::Unknown ? kMuted : kAccent;
+  };
+  const auto state = report_.status == C::Clear ? "clear" : report_.status == C::Limited ? "limited" :
+                     report_.status == C::Blocked ? "blocked" : "unknown";
+  text(tr(std::string("report.") + state), kMargin, 234, 610, fonts_.body, color(report_.status));
+  text(tr("report.time") + "  " + format_log_timestamp(report_.checked) + " UTC", 690, 239, 544, fonts_.small, kMuted);
+  const auto important = static_cast<std::size_t>(std::count_if(report_.findings.begin(), report_.findings.end(),
+      [](const Finding& f) { return f.level != C::Clear || f.reason == "reached"; }));
+  const auto summary = report_.status == C::Clear ? std::min(kReportRows, report_.findings.size()) : important;
+  const bool filter = summary < report_.findings.size();
+  const auto visible = report_all_ ? report_.findings.size() : summary;
+  const auto pages = std::max<std::size_t>(1, (visible + kReportRows - 1) / kReportRows);
+  report_page_ = std::min(report_page_, pages - 1);
+  for (std::size_t row = 0; row < kReportRows; ++row) {
+    const auto pos = report_page_ * kReportRows + row;
+    if (pos >= visible) break;
+    const auto& item = report_.findings[pos];
+    int y = 287 + static_cast<int>(row) * 54;
+    block(root_, {kMargin, y, kContentWidth, 1}, kLine);
+    auto* reason = text(tr("report." + item.reason), kMargin, y + 14, 422, fonts_.small, color(item.level));
+    auto* evidence = text(item.evidence, 475, y + 12, 750, fonts_.body);
+    for (auto* label : {reason, evidence}) {
+      lv_obj_set_height(label, fonts_.body->line_height);
+      lv_label_set_long_mode(label, LV_LABEL_LONG_MODE_SCROLL);
+    }
+  }
+  ellipsize(text(tr("report.hint"), kMargin, 567, kContentWidth, fonts_.small, kMuted), 53);
+  if (filter) button({1000, 170, 230, 52}, tr(!report_all_ ? "report.all" : report_.status == C::Clear ? "report.summary" : "report.risks"), {Kind::ReportFilter});
+  button({kMargin, 639, 226, 56}, "B  " + tr("home.overview"), {Kind::Section, static_cast<std::size_t>(Section::Overview)});
+  button({294, 639, 292, 56}, "X  " + tr("report.recheck"), {Kind::Recheck});
+  if (report_page_) button({664, 639, 190, 56}, tr("home.previous"), {Kind::ReportPage, report_page_ - 1});
+  text(std::to_string(report_page_ + 1) + " / " + std::to_string(pages), 899, 651, 135, fonts_.body);
+  if (report_page_ + 1 < pages) button({1046, 639, 190, 56}, tr("home.next"), {Kind::ReportPage, report_page_ + 1});
 }
 
 void LvglHome::Screen::draw_diagnostics() {

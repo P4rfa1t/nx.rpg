@@ -45,6 +45,8 @@ int LauncherApp::run(const BootContext& ctx) {
     } else {
       NXLOG_DEBUG("app", "no active session to finalize");
     }
+  } else if (!ctx.failed_core_load) {
+    report_unreturned_session(ctx.sd_path());
   }
 
   std::string startup_notice;

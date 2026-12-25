@@ -52,6 +52,9 @@ add_library(nxrpg_launcher_core STATIC
   src/services/library_service.cpp
   src/services/zip_install_service.cpp
   src/services/storage_probe.cpp
+  src/services/rgss_dependencies.cpp
+  src/services/compatibility.cpp
+  src/services/compatibility_cache.cpp
   src/services/core_dispatcher.cpp
   src/services/environment_doctor.cpp
   src/services/transfer_service.cpp

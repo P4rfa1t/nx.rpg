@@ -340,19 +340,19 @@ void GameGridTab::launch_game_with_precheck(const DetectedGame& game) {
     }
   };
 
+  if (launchable && check.report.status == Compatibility::Blocked && !check.report.findings.empty()) {
+    auto* dialog = new brls::Dialog(i18n_->translate("report.blocked", "Startup blocker") +
+                                    "\n" + check.report.findings.front().evidence);
+    dialog->addButton(i18n_->translate("actions.continue_anyway", "Launch Anyway"), execute_launch);
+    dialog->addButton(i18n_->translate("actions.cancel", "Cancel"), [] {});
+    dialog->open();
+    return;
+  }
   switch (check.status) {
     case LaunchPrecheckStatus::Ready:
+    case LaunchPrecheckStatus::WarnMissingSharedRtp:
       execute_launch();
       break;
-    case LaunchPrecheckStatus::WarnMissingSharedRtp: {
-      auto* dialog = new brls::Dialog(check.detail_message);
-      dialog->addButton(i18n_->translate("actions.continue_anyway", "Launch Anyway"), [execute_launch]() {
-        execute_launch();
-      });
-      dialog->addButton(i18n_->translate("actions.cancel", "Cancel"), []() {});
-      dialog->open();
-      break;
-    }
     case LaunchPrecheckStatus::ErrorCoreNroMissing:
     case LaunchPrecheckStatus::ErrorGamePathMissing:
     case LaunchPrecheckStatus::ErrorManifestWriteFailed:

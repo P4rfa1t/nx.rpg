@@ -167,10 +167,23 @@ LaunchPrecheckResult CoreDispatcher::precheck(
 
   if (const auto missing = missing_entry(manifest); !missing.empty())
     return {LaunchPrecheckStatus::ErrorMissingEntry, missing};
+  LaunchPrecheckResult result;
   if (game.needs_rtp && !manifest.assets.rtp_path.empty() && !assets::is_rtp(manifest.assets.rtp_path))
-    return {LaunchPrecheckStatus::WarnMissingSharedRtp, manifest.assets.rtp_path};
+    result = {LaunchPrecheckStatus::WarnMissingSharedRtp, manifest.assets.rtp_path};
+  result.report = check_compatibility(manifest, game.needs_rtp, sd_root);
+  return result;
+}
 
-  return {LaunchPrecheckStatus::Ready, ""};
+CompatibilityReport CoreDispatcher::compatibility(const DetectedGame& game, const fs::path& sd_root, bool force) {
+  auto m = effective_manifest(game, sd_root);
+  auto report = check_compatibility(m, game.needs_rtp, sd_root, force);
+  std::error_code ec;
+  auto core = core_filename_for(m.game.core);
+  if (!fs::is_regular_file(sd_root / "cores" / core, ec)) report.add(Compatibility::Blocked, "entry", core);
+  if (auto missing = missing_entry(m); !missing.empty() && report.status != Compatibility::Blocked)
+    report.add(Compatibility::Blocked, "entry", missing);
+  report.finish();
+  return report;
 }
 
 bool CoreDispatcher::dispatch(const DetectedGame& game) {

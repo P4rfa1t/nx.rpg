@@ -33,6 +33,9 @@ class LauncherApp {
       std::uint64_t now_epoch = 0,
       std::string* returned_game_id = nullptr);
 
+  /// Logs a launch marker when startup was not a return from the core.
+  static bool report_unreturned_session(const std::filesystem::path& sd_root);
+
   /// Loads config and translations, checks the last session on core return,
   /// and runs the frontend for the selected platform.
   int run(const BootContext& ctx);
