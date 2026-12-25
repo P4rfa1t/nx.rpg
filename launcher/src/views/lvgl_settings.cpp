@@ -25,6 +25,7 @@ constexpr std::array kEncodings = {
     TextEncoding::Big5, TextEncoding::Cp949, TextEncoding::Cp1252,
 };
 constexpr std::array<std::string_view, 3> kRenderers = {"auto", "canvas2d", "webgl2"};
+constexpr std::array<std::string_view, 3> kMvzRuntimes = {"inherit", "nxjs-mvz", "jsc-mvz"};
 
 template <typename Range, typename Value>
 std::size_t index_of(const Range& range, const Value& value) {
@@ -157,15 +158,15 @@ void LvglHome::Screen::draw_diagnostics() {
   // run_all_checks also cleans up temporary files. Keep this page read-only.
   const auto root = ctx_.sd_path();
   int x = kMargin;
-  for (const char* name : {"easyrpg.nro", "mkxp-z.nro", "nxjs-mvz.nro"}) {
+  for (const char* name : {"easyrpg.nro", "mkxp-z.nro", "nxjs-mvz.nro", "jsc-mvz.nro"}) {
     std::error_code ec;
     const bool found = std::filesystem::is_regular_file(root / "cores" / name, ec);
-    block(root_, {x, 237, 384, 115}, kPanel);
-    text(std::string("cores/") + name, x + 22, 251, 340, fonts_.body);
-    block(root_, {x + 22, 310, 10, 10}, found ? kAccent : kMuted);
-    text(tr(found ? "diagnostics.present" : "diagnostics.missing"), x + 44, 299, 324, fonts_.body,
+    block(root_, {x, 237, 286, 115}, kPanel);
+    ellipsize(text(std::string("cores/") + name, x + 16, 251, 254, fonts_.small), fonts_.small->line_height);
+    block(root_, {x + 16, 310, 10, 10}, found ? kAccent : kMuted);
+    text(tr(found ? "diagnostics.present" : "diagnostics.missing"), x + 36, 299, 236, fonts_.body,
          found ? kAccent : kMuted);
-    x += 404;
+    x += 302;
   }
   const auto path = EnvironmentDoctor::most_recent_game_log(root / "logs/games").value_or(root / "runtime/last_run.log");
   const auto log = EnvironmentDoctor::inspect_last_run_log(path);
@@ -494,6 +495,10 @@ void LvglHome::Screen::draw_compatibility(const DetectedGame& game) {
       break;
     case CoreKind::NxjsMvz:
     case CoreKind::JscMvz:
+      setting_choice("settings.mvz_runtime", {tr("settings.runtime_default"), "nxjs-mvz", "jsc-mvz"},
+                     index_of(kMvzRuntimes, game_config_.mvz_runtime), [this](std::size_t index) {
+                       save_game([index](PerGameConfig& c) { c.mvz_runtime = kMvzRuntimes[index]; });
+                     });
       game_toggle("settings.pretend_nwjs", &PerGameConfig::mvz_pretend_nwjs);
       if (game.engine == EngineKind::Rmmv) {
         setting_choice("settings.mv_renderer", {tr("settings.renderer_auto"), "Canvas2D", "WebGL2"},
@@ -502,7 +507,7 @@ void LvglHome::Screen::draw_compatibility(const DetectedGame& game) {
                        });
       }
       text(tr(game.engine == EngineKind::Rmmv ? "settings.mv_renderer_hint" : "settings.mz_renderer_hint"),
-           kMargin, 370, kContentWidth, fonts_.body, kMuted);
+           kMargin, game.engine == EngineKind::Rmmv ? 452 : 370, kContentWidth, fonts_.body, kMuted);
       break;
     case CoreKind::MkxpZ:
       game_toggle("settings.win32_stubs", &PerGameConfig::mkxp_enable_win32_api_stubs);
