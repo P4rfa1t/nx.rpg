@@ -14,6 +14,10 @@
 
 ---
 
+## MV/MZ 核心依赖
+
+- 离线 PNG 解码使用 Wuffs 0.3.4（Apache-2.0）。核心的 RomFS 随附许可。 [Wuffs 0.3.4](https://github.com/google/wuffs/tree/v0.3.4) · [许可文本](cores/nxjs-mvz/LICENSE.wuffs)
+
 ## Launcher 依赖
 
 - Switch 启动器使用 LVGL 9.6.0（MIT）。NRO 的 RomFS 包含 `LICENSE.lvgl`。CJK 字形由 Switch 系统共享字体渲染。[LVGL 9.6.0](https://github.com/lvgl/lvgl/releases/tag/v9.6.0)

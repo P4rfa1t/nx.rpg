@@ -5,6 +5,10 @@
 - **NACP 关键配置**：在 `package.json` 中显式声明 `"userAccountSaveDataSize": 0`，禁用 `nx.js` 默认挂载 Switch 系统账户存档及弹出用户头像选择框的行为，改由 `shim/src/storage/` 将 `localStorage` 与文件存档统一持久化到 `sdmc:/switch/nx.rpg/saves/<game_id>/`。
 - **启动参数陷阱规避**：`nx.js` 会将 `Switch.argv[1]` 解释为入口 JS 脚本路径而非普通 CLI 标志！因此 Launcher 启动 `nxjs-mvz.nro` 时**不传 `argv[1]`**，由内嵌于 RomFS 的 `romfs:/main.js`（由 `shim/src/index.ts` 打包生成）直接固定读取 `sdmc:/switch/nx.rpg/runtime/launch.json`。
 
+离线运行时使用 libnx 工作线程处理文件和解码，V8 主线程接收结果。Canvas2D 走 CPU Skia，WebGL2 走 GLES3。PNG 使用 Wuffs 0.3.4，JPEG 和 WebP 沿用 TurboJPEG 与 libwebp。音频解码和输出使用 FFmpeg 与 audren。
+
+隔离存档覆盖前先写入并同步临时文件，随后保留旧档并替换。中途退出后再次访问时会恢复尚未完成的覆盖。恢复文件放在隔离存档内的 `.nxrpg-save-txn` 目录。仍可读取游戏目录里的旧存档。
+
 ## 目录结构
 
 ```text

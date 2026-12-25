@@ -46,6 +46,10 @@ Copy folders directly with an SD card reader, or open **Import Games** and choos
 - **Wi-Fi FTP:** Use the address shown on screen, port `5000`, anonymous login and passive mode. FTP is unencrypted. Use a trusted local network and do not forward the port. Existing files are not overwritten.
 - **Archives:** Use a single unencrypted ZIP (Store or Deflate), RAR/RAR5 or 7Z file. Open **Import Games → Install Archives**, select the file and confirm. Leave room for both the archive and the extracted game. Successful installation normally removes the source archive from the SD card. Keep your original elsewhere.
 
+When downloading `logs/launcher.log` over MTP, refresh the directory to include lines appended since the previous listing.
+
+Refresh the MTP folder after a failed deletion. If an empty listing conflicts with a nonempty folder error, stop deleting. MTP protects old Unicode probe folders. The first failed Unicode check stops further Unicode probes.
+
 If installation or deletion fails, stop transfers, wait for installation to finish and select **Settings → Environment & Logs → Test SD card paths**. The results separate basic SD access, native Unicode paths and read-only checks of installed MV/MZ maps. Prior Unicode failures skip the risky name tests. A readable mapping does not establish that a game can start. `result=NA` means no native result was directly available. It does not clean up installed games. Keep `logs/launcher.log` for diagnosis; it can contain local filenames. FTP removes empty folders only; MTP recursively removes the selected folder. Installation errors show the original failure separately from cleanup errors.
 
 Select a ZIP, RAR or 7Z to preview the install folder. The launcher reads the game title from its configuration. For MV/MZ it also checks the package and HTML titles. If none is available it uses the archive name without its extension. Tap **Change install folder** or press Up from Cancel and confirm to edit the suggestion. A number such as ` (2)` distinguishes copies. Check the final folder and the archive retention message before confirming.
@@ -66,7 +70,9 @@ Paths below are relative to one game's directory. Keep the original subdirectori
 | --- | --- | --- |
 | 2000 / 2003 | `RPG_RT.ldb` and `RPG_RT.lmt` | [EasyRPG Player](https://github.com/EasyRPG/Player) |
 | XP / VX / VX Ace | `Game.ini` and a `.rgssad`, `.rgss2a` or `.rgss3a` archive, or unpacked `Data/` | [mkxp-z](https://github.com/mkxp-z/mkxp-z) with Ruby 3.1 |
-| MV / MZ | `js/rpg_core.js` or `js/rmmz_core.js`, at the root or under `www/` | [nx.js](https://github.com/TooTallNate/nx.js) with V8 and the MV/MZ shim |
+| MV / MZ | `js/rpg_core.js` or `js/rmmz_core.js`, at the root or under `www/` | Offline [nx.js](https://github.com/TooTallNate/nx.js) core with V8, WebGL2 and Canvas2D |
+
+MV/MZ loads resources from the SD card. Plugins that need remote HTTP requests, WebSockets or a Switch account are outside the offline runtime’s scope. Isolated MV/MZ saves retain the previous file until a replacement is ready and recover interrupted replacements on access.
 
 Some games require separately licensed RTP assets. Use `rtp/rm2000/`, `rtp/rm2003/`, `rtp/rmxp/`, `rtp/rmvx/` or `rtp/rmvxa/` as appropriate. Engine detection does not guarantee compatibility with every plugin, script or native extension.
 
@@ -99,6 +105,18 @@ Set `input.keyboard` in `config/games/<id>.json`, for example `{"ZR":"K","MINUS"
 For two-speed movement, set `input.analogDash` to `true` in the global or game settings. With an older launcher, merge `{"schemaVersion":1,"input":{"analogDash":true}}` into the optional `<id>.keys.json` file. The default is off. With standard MV/MZ controls, tilt the left stick lightly to walk and push it to 80% to run. Release below 70% to walk again. D-pad and manual Shift input follow the game settings. Games can disable dashing or implement their own controls.
 
 When FPS is enabled, MV/MZ also shows `H` (allocated native heap bytes in use), `I` (decoded images) and `A` (decoded audio) in MiB. These overlap. The OS may reserve the entire heap before the game starts. The debug log distinguishes loader-managed memory from a growable system heap.
+
+Open **Game Details → Compatibility report** (Y) for any of the seven engines. Use **X / Check again** to bypass the per-game cache. Only known startup blockers ask for confirmation (Cancel by default); optional features, missing shared RTP and incomplete checks do not interrupt launch. Missing core programs, required entry files and memory restrictions are still enforced.
+
+Reports show risks first. Select **Show all** to include recognized dependencies and any recent scene milestones. A past launch does not guarantee every feature works. The MV/MZ core can share the loaded PIXI instance with plugins using `require('pixi.js')`. The RGSS compatibility layer supports work area queries, UUID conversion and bounded string buffers only. Raw Windows addresses and external processes remain unavailable.
+
+Recent MV/MZ scenes and RGSS interface declarations appear when a matching session is available. A declaration alone does not prove that the game uses the function. The launcher logs `cache=scan` or `cache=hit` with `elapsed_ms`.
+
+The report looks for legacy RPG_RT extensions and patches, loose RGSS scripts, Windows calls, Ruby imports, fonts, enabled MV/MZ plugins, native modules, browser/GPU hints and media extensions. Static checks cannot establish runtime reachability, codec support, dynamic names or the contents of packed scripts. `[compat]` in `logs/launcher.log` records scans and cache hits. Refresh manually after replacing files with preserved timestamps and sizes.
+
+The RGSS compatibility layer handles UTF-8, UTF-16LE, Japanese and Chinese Windows text conversion and single-window queries. The default ANSI page is CP932. Look for `[RGSS] exception` and `[RGSS] MessageBox` in the game log when a script catches an error.
+
+The Switch core supports a subset of Windows calls. Games requiring a Windows-only DLL such as `wfcrypt.dll` may stop at startup. Check the per-game log for `[Win32API] unsupported`. Copying a Windows DLL alone does not add Switch support.
 
 For XP, VX and VX Ace, **Fit** preserves the aspect ratio, **Stretch** fills the screen, and **Native** centers the logical image, fitting it down if needed. Integer scaling in Fit uses the largest whole multiple that fits. Touch is passed to games that support mouse input. The side bars do not trigger mouse buttons. Per-game video settings take precedence over global settings.
 

@@ -54,6 +54,10 @@ v0.2.2 修复了 Atmosphère 版本查询失败导致的 MV/MZ 启动中断，�
 
 发现待安装的压缩包时，游戏库显示数量，可直接打开列表。也可从「导入游戏 → 压缩包安装」进入。选中待安装的包并确认。如果传输仍在运行，选择「停止传输并安装」。支持 ZIP（Store / Deflate）、RAR（含 RAR5）和 7Z，请使用未加密的单文件包。安装时会显示当前文件、已解压字节数与可用空间。启动器直接解压到新目录，验证通过后才会在游戏库显示。
 
+通过 MTP 下载 `logs/launcher.log` 时，先刷新目录，才能包含上次列出文件后追加的日志。
+
+MTP 删除失败后请刷新目录。如果目录显示为空却提示非空，请停止删除。MTP 会保护历史 Unicode 自检目录，首次检测失败后会停止后续 Unicode 探测。
+
 遇到安装或删除异常时，先关闭传输服务、等待安装结束，再进入 **设置 → 环境与日志自检 → SD 卡读写自检**。自检分开显示基础读写、Unicode 原生路径和 MV/MZ 兼容存储。检测到此前的 Unicode 异常时会跳过中日文写入。兼容存储只读检查已安装游戏的映射与资源，游戏能否运行仍需单独验证。每组独立执行，不清理现有游戏。日志中的 `result=NA` 表示该操作没有直接提供原生返回码。失败时请保留 `logs/launcher.log`；其中可能包含本地文件名。FTP 删除文件夹时应先删除其中的内容，MTP 删除选中的文件夹会递归删除其内容。安装失败时第一行显示出错阶段或文件，第二行显示清理结果或错误提示。
 
 选中 ZIP、RAR 或 7Z 后，启动器会先读取游戏配置中的标题。MV/MZ 还会检查包信息和网页标题。找不到标题时使用去掉扩展名的压缩包名。点击「修改安装名称」，或从「取消」按上再按 A，即可编辑预填的目录名。重名时自动加上 ` (2)`、` (3)` 等编号。确认前请核对目录名和压缩包保留提示。普通安装成功后会自动删除 SD 卡上的源压缩包，另装时会保留原包。
@@ -119,8 +123,10 @@ MV/MZ 支持单指点击、拖动和双指轻触取消。对于支持的纵向�
 | :--- | :--- | :--- | :--- | :--- |
 | **RM 2000 / 2003** | LCF 事件解释器 | `cores/easyrpg.nro` | [EasyRPG/Player](https://github.com/EasyRPG/Player) `79bf7b00` (GPL-3.0) | EGL/OpenGL + `libnx` `audout` |
 | **RM XP / VX / VX Ace** | Ruby MRI 3.1 (RGSS 1/2/3) | `cores/mkxp-z.nro` | [mkxp-z/mkxp-z](https://github.com/mkxp-z/mkxp-z) `a8f9d9ee` (GPL-2.0) | SDL2 + GLES2 + OpenAL Soft + PhysFS |
-| **RM MV** | JS / PixiJS v4 | `cores/nxjs-mvz.nro` | [TooTallNate/nx.js](https://github.com/TooTallNate/nx.js) `1f0e898b` (MIT) | V8 + Skia / GLES3 WebGL2 + FFmpeg `audren` |
+| **RM MV** | JS / PixiJS v4 | `cores/nxjs-mvz.nro` | [TooTallNate/nx.js](https://github.com/TooTallNate/nx.js) `1f0e898b` (MIT) | V8 + libnx 离线循环 + CPU Skia / GLES3 WebGL2 + FFmpeg `audren` |
 | **RM MZ** | JS / PixiJS v5 + Effekseer WASM | `cores/nxjs-mvz.nro` | 同上 | 同上 + Application 模式 V8 WASM JIT |
+
+MV/MZ 从 SD 卡加载资源。依赖远程 HTTP、WebSocket 或 Switch 用户账户的插件超出离线核心的支持范围。覆盖隔离存档时，核心会先保留旧文件，访问时可恢复中断的替换。
 
 上游源码经 `third_party/upstreams.lock.json` 锁定精确 Commit，全部修改以补丁队列（`cores/*/patches/SERIES`）形式维护，构建从干净树按序重放，可复现。
 
@@ -131,6 +137,18 @@ MV/MZ 支持单指点击、拖动和双指轻触取消。对于支持的纵向�
 如需摇杆分档，在全局或单游戏配置中设置 `input.analogDash` 为 `true`，默认关闭。旧启动器可将 `{"schemaVersion":1,"input":{"analogDash":true}}` 合并到 `<id>.keys.json`，保留已有按键。标准 MV/MZ 游戏中，左摇杆轻推走路，推到 80% 冲刺，回落到 70% 以下恢复走路。十字键和手动 Shift 仍遵循游戏设置。游戏可以禁止冲刺或自定义移动规则。
 
 开启 FPS 时，MV/MZ 会额外显示 `H`（原生堆已用）、`I`（解码图片）和 `A`（解码音频），单位为 MiB，三者有重叠。系统可能在游戏启动前预留整个堆。调试日志会标明堆由加载器管理还是可以按需扩容。
+
+七代引擎均可按 **Y → 游戏详情 → 兼容性报告** 查看检测时间、依赖和风险。按 **X / 重新检测** 可跳过单游戏缓存。只有已知启动阻塞会弹出兼容提醒，默认取消，可选「仍要启动」。可选功能受限、缺少共享 RTP 或检测不完整不打断启动。核心程序、必要入口文件及内存模式仍按原有安全条件检查。
+
+报告优先显示风险，点 **显示全部** 可查看已识别的依赖和近期运行到达的场景。曾经启动成功不能保证所有功能可用。MV/MZ 插件可通过 `require('pixi.js')` 复用已加载的 PIXI。RGSS 兼容层新增工作区查询、UUID 转换和有长度限制的字符串缓冲区操作，不支持直接访问 Windows 内存地址或启动外部进程。
+
+若最近一次日志可匹配，报告还会显示 MV/MZ 到达的场景、RGSS 脚本声明及未支持的调用。声明不能证明游戏一定会调用该接口。启动器日志用 `cache=scan`、`cache=hit` 和 `elapsed_ms` 记录检测方式和耗时。
+
+检测包括 RPG_RT 扩展与补丁、独立 RGSS 脚本、Windows 接口、Ruby 引用、字体、已启用 MV/MZ 插件、原生模块、浏览器与图形接口及媒体扩展名。静态分析不能保证实际调用、媒体解码、动态名称及归档脚本的兼容性。可在 `logs/launcher.log` 搜索 `[compat]` 查看缓存命中。替换同大小并保留时间戳的文件后建议手动复检。
+
+RGSS 兼容层支持 UTF-8、UTF-16LE、日文及中文 Windows 编码转换和单窗口查询。默认 ANSI 代码页为 CP932。游戏脚本捕获错误后，可在单游戏日志中查找 `[RGSS] exception` 和 `[RGSS] MessageBox`。
+
+Switch 核心只支持部分 Windows 接口。依赖 `wfcrypt.dll` 等 Windows 专用组件的游戏可能在启动时退出，可在单游戏日志中查找 `[Win32API] unsupported`。仅复制 Windows DLL 无法让它在 Switch 上运行。
 
 XP、VX、VX Ace 的「等比适应」保留原比例，「拉伸」铺满屏幕，「原始尺寸」居中显示，超出屏幕时等比缩小。等比模式打开整数倍缩放时，优先使用能放下的最大整数倍。支持鼠标操作的游戏可以接收触摸点击，黑边区域不触发鼠标按键。单游戏画面设置优先于全局设置。
 

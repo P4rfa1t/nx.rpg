@@ -55,6 +55,12 @@ Switch 启动器仅在 `AppletType_Application` 或 `AppletType_SystemApplicatio
 
 ---
 
+### 兼容性报告（仅启动器）
+
+`cache/compatibility/<game_id>.json` 与游戏库、存档、配置及 `launch.json` 独立；[格式版本 1](../common/schemas/compatibility-cache.schema.json)。`checked` 是 UTC 秒。`context` 记录引擎、核心文件指纹、路径和相关配置；`inputs` 是受限相对路径及文件指纹；`rules` 变化强制失效。`findings.level` 依次为 0 无明显问题、1 功能受限、2 未知、3 已知阻塞。运行日志只在读取静态结果后匹配，不缓存日志内容。缓存失败不禁止启动。无需新增全局配置字段，示例配置保持不变。
+
+规则 3 在一次校验中复用同一父目录的检查结果，保留脚本首尾采样。仅在当前游戏最近一次会话中提取场景、受限的接口名和初始化失败证据。`[compat]` 日志包含 `inputs` 和 `elapsed_ms`。
+
 ## 3. `launch.json` 完整标准示例（Schema v1）
 
 校验规则以 [common/schemas/launch-manifest.schema.json](../common/schemas/launch-manifest.schema.json) 为准：

@@ -10,7 +10,7 @@
 | :--- | :--- | :--- | :--- |
 | **Launcher** | `nx.rpg.nro` | CMake + Ninja | `devkitA64`、`libnx`、`LVGL 9.6.0`、`switch-zlib`（含 minizip）、libarchive 3.8.9、liblzma、bzip2、Python 3.10+（嵌入 HOME 转发器） |
 | **Core: EasyRPG** | `cores/easyrpg.nro` | CMake + Ninja (`switch-release`) | `devkitA64`, `libnx`, `liblcf >= 0.8.1`, `switch-mesa` (EGL/`glad`), `freetype`, `harfbuzz`, `pixman`, `mpg123`, `ogg`/`vorbis`, `wildmidi`/`fluidsynth` |
-| **Core: nxjs-mvz** | `cores/nxjs-mvz.nro` | GNU Make + Node 22 + `pnpm` | `devkitA64`, `libnx`, **`switch-v8 >= 15.0.243-9`**（修复全内存 JIT W^X GC 崩溃）, `skia`, `ffmpeg`, `NXJS_FAT=1` |
+| **Core: nxjs-mvz** | `cores/nxjs-mvz.nro` | GNU Make + Node 22 + `pnpm` | `devkitA64`, `libnx`, **`switch-v8 >= 15.0.243-9`**（修复全内存 JIT W^X GC 崩溃）, `skia`（CPU 库）、`switch-mesa`（GLES3）、`freetype`、`harfbuzz`、`ffmpeg`、Wuffs 0.3.4、`NXJS_FAT=1` |
 | **Core: mkxp-z** | `cores/mkxp-z.nro` | Meson `>= 1.4.0` + Ninja (`switch-aarch64.ini`) | `devkitA64`, `libnx`, Host `ruby 3.1` + 交叉静态 `libruby-static.a`, `switch-sdl2`, `sdl2_image`, `sdl2_ttf`, `openal-soft`, `physfs`, `pixman`, `uchardet`, `xxhash` |
 
 ---
@@ -30,6 +30,8 @@ third_party/upstreams.lock.json
 ```
 
 `bash scripts/build-launcher-switch.sh` 在 `devkitpro/devkita64:latest` 中构建，使用镜像内的 zlib、minizip、liblzma 和 bzip2。为兼容新版 RAR5，Switch 版与宿主测试都编译指定版本的 libarchive。构建时仅在构建副本中修正 RAR4 和 RAR5 的 STORE 文件末尾 CRC 检查，原始源码保持不变。CMake 下载并核对 LVGL 9.6.0 和 libarchive 3.8.9 的 SHA-256。离线构建可传入 `-DFETCHCONTENT_SOURCE_DIR_NXRPG_LVGL=<LVGL 源码目录>` 和 `-DFETCHCONTENT_SOURCE_DIR_NXRPG_ARCHIVE=<libarchive 源码目录>`。构建目录为 `build/switch-launcher-lvgl/`，脚本将产物复制到 `sdcard/switch/nx.rpg/nx.rpg.nro`。HOME 转发器使用 `elf2nso` 和 `npdmtool` 生成 ExeFS，并与项目图标和许可一起嵌入同一个 NRO；构建或解压不会安装 HOME 图标。
+
+`bash scripts/build-nxjs-mvz-switch.sh` 在临时目录中应用锁定版本的补丁、编译离线运行时并打包 fat NRO。脚本校验 Wuffs 0.3.4 单文件源码的 SHA-256。已有对应文件时可通过 `NXRPG_WUFFS_SOURCE` 指定本地路径。构建产物写入 `sdcard/switch/nx.rpg/cores/nxjs-mvz.nro`。
 
 ### 升级上游核心基线的标准步骤
 
