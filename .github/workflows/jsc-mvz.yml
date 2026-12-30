@@ -21,7 +21,7 @@ jobs:
           npm install -g pnpm@9
           pnpm install --frozen-lockfile
           pnpm typecheck
-          pnpm test --no-cache
+          pnpm exec vitest run --no-cache
       - run: node --jitless cores/jsc-mvz/tests/mv_logic_bench.js
   native:
     runs-on: ubuntu-24.04
