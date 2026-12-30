@@ -1,0 +1,118 @@
+--- a/Source/WTF/wtf/PlatformJSCOnly.cmake
++++ b/Source/WTF/wtf/PlatformJSCOnly.cmake
+@@ -32,5 +32,6 @@
+         generic/MainThreadGeneric.cpp
+ 
+-        posix/OSAllocatorPOSIX.cpp
++        ${NXRPG_HORIZON_DIR}/HorizonAllocator.cpp
++        ${NXRPG_HORIZON_DIR}/HorizonServices.cpp
+         posix/ThreadingPOSIX.cpp
+ 
+--- a/Source/WTF/wtf/RandomDevice.cpp
++++ b/Source/WTF/wtf/RandomDevice.cpp
+@@ -26,4 +26,5 @@
+ 
+ #include "config.h"
++#include <HorizonServices.h>
+ #include <wtf/RandomDevice.h>
+ 
+@@ -64,5 +65,5 @@
+ #endif
+ 
+-#if !OS(DARWIN) && !OS(FUCHSIA) && !OS(WINDOWS)
++#if !OS(DARWIN) && !OS(FUCHSIA) && !OS(WINDOWS) && !defined(__SWITCH__)
+ RandomDevice::RandomDevice()
+ {
+@@ -77,5 +78,5 @@
+ #endif
+ 
+-#if !OS(DARWIN) && !OS(FUCHSIA) && !OS(WINDOWS)
++#if !OS(DARWIN) && !OS(FUCHSIA) && !OS(WINDOWS) && !defined(__SWITCH__)
+ RandomDevice::~RandomDevice()
+ {
+@@ -88,5 +89,7 @@
+ void RandomDevice::cryptographicallyRandomValues(std::span<uint8_t> buffer)
+ {
+-#if OS(DARWIN)
++#if defined(__SWITCH__)
++    RELEASE_ASSERT(nxrpg::horizon::randomBytes(buffer.data(), buffer.size()));
++#elif OS(DARWIN)
+     RELEASE_ASSERT(!CCRandomGenerateBytes(buffer.data(), buffer.size()));
+ #elif OS(FUCHSIA)
+--- a/Source/WTF/wtf/RandomDevice.h
++++ b/Source/WTF/wtf/RandomDevice.h
+@@ -37,5 +37,5 @@
+     WTF_DEPRECATED_MAKE_FAST_ALLOCATED(RandomDevice);
+ public:
+-#if OS(DARWIN) || OS(FUCHSIA) || OS(WINDOWS)
++#if OS(DARWIN) || OS(FUCHSIA) || OS(WINDOWS) || defined(__SWITCH__)
+     RandomDevice() = default;
+ #else
+@@ -50,5 +50,5 @@
+ 
+ private:
+-#if OS(DARWIN) || OS(FUCHSIA) || OS(WINDOWS)
++#if OS(DARWIN) || OS(FUCHSIA) || OS(WINDOWS) || defined(__SWITCH__)
+ #elif OS(UNIX)
+     int m_fd { -1 };
+--- a/Source/WTF/wtf/RAMSize.cpp
++++ b/Source/WTF/wtf/RAMSize.cpp
+@@ -25,4 +25,5 @@
+ 
+ #include "config.h"
++#include <HorizonServices.h>
+ #include <wtf/RAMSize.h>
+ 
+@@ -53,5 +54,7 @@
+ static size_t computeRAMSize()
+ {
+-#if OS(WINDOWS)
++#if defined(__SWITCH__)
++    return nxrpg::horizon::processMemory();
++#elif OS(WINDOWS)
+     MEMORYSTATUSEX status;
+     status.dwLength = sizeof(status);
+--- a/Source/WTF/wtf/PageBlock.cpp
++++ b/Source/WTF/wtf/PageBlock.cpp
+@@ -40,5 +40,7 @@
+ static size_t s_pageSize;
+ 
+-#if OS(UNIX)
++#if defined(__SWITCH__)
++inline size_t systemPageSize() { return 4096; }
++#elif OS(UNIX)
+ 
+ inline size_t systemPageSize()
+--- a/Source/WTF/wtf/posix/FileHandlePOSIX.cpp
++++ b/Source/WTF/wtf/posix/FileHandlePOSIX.cpp
+@@ -33,5 +33,7 @@
+ #include <sys/stat.h>
+ #include <sys/types.h>
++#if !defined(__SWITCH__)
+ #include <sys/uio.h>
++#endif
+ #include <unistd.h>
+ #include <wtf/CheckedArithmetic.h>
+--- a/Source/WTF/wtf/posix/CPUTimePOSIX.cpp
++++ b/Source/WTF/wtf/posix/CPUTimePOSIX.cpp
+@@ -25,4 +25,5 @@
+ 
+ #include "config.h"
++#include <HorizonServices.h>
+ #include <wtf/CPUTime.h>
+ 
+@@ -33,4 +34,8 @@
+ namespace WTF {
+ 
++#if defined(__SWITCH__)
++std::optional<CPUTime> CPUTime::get() { return std::nullopt; }
++Seconds CPUTime::forCurrentThread() { return Seconds::fromNanoseconds(nxrpg::horizon::threadNanoseconds()); }
++#else
+ static Seconds timevalToSeconds(const struct timeval& value)
+ {
+@@ -53,4 +58,5 @@
+     return Seconds(ts.tv_sec) + Seconds::fromNanoseconds(ts.tv_nsec);
+ }
++#endif
+ 
+ }

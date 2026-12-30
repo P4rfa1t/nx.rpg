@@ -178,11 +178,11 @@ void recent_run(CompatibilityReport& report, const fs::path& log, const fs::path
   in.seekg(-n, std::ios::end);
   if (!in.read(tail.data(), n)) return;
   if (is_mvz_core(core)) {
-    const std::string tag = (core == CoreKind::JscMvz) ? "jsc-mvz" : "nxjs-mvz";
-    auto session = tail.rfind("[INFO] " + tag + " session start game=");
-    if (session == tail.npos && core == CoreKind::JscMvz) {
-      session = tail.rfind("[INFO] nxjs-mvz session start game=");
-    }
+    // Both runtimes append to the same log. A later failed launch supersedes
+    // any earlier Scene_Map / Scene_Title, including one from the other core.
+    auto session = tail.rfind("[INFO] jsc-mvz session start game=");
+    const auto v8 = tail.rfind("[INFO] nxjs-mvz session start game=");
+    if (session == tail.npos || (v8 != tail.npos && v8 > session)) session = v8;
     if (session == tail.npos) return;
     tail.erase(0, session);
     const std::string prefix_jsc = "[INFO] jsc-mvz session start game=" + paths::utf8(log.stem()) + " engine=";

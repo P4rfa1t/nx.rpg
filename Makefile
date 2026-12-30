@@ -1,4 +1,4 @@
-.PHONY: help validate test-host check-env bootstrap-cores apply-patches launcher core-easyrpg core-nxjs-mvz core-mkxp-z clean
+.PHONY: help validate test-host check-env bootstrap-cores apply-patches launcher core-easyrpg core-jsc-mvz core-nxjs-mvz core-mkxp-z clean
 
 PYTHON ?= $(shell command -v python3 2>/dev/null || command -v python 2>/dev/null)
 
@@ -16,6 +16,7 @@ help:
 	@echo "  make test-host        Build & run host C++20 unit tests under tests/"
 	@echo "  make launcher         Build nx.rpg.nro (C++20 + LVGL frontend)"
 	@echo "  make core-easyrpg     Build cores/easyrpg.nro (RM2000 / RM2003)"
+	@echo "  make core-jsc-mvz     Build the default JavaScriptCore MV/MZ NRO"
 	@echo "  make core-nxjs-mvz    Build cores/nxjs-mvz.nro (RM MV / MZ, --fat)"
 	@echo "  make core-mkxp-z      Build cores/mkxp-z.nro (RM XP / VX / VX Ace)"
 	@echo "  make sd-pack          Assemble sdmc:/switch/nx.rpg/ release zip + GPL source bundle"
@@ -45,6 +46,9 @@ launcher:
 
 core-easyrpg:
 	@bash scripts/build-easyrpg-switch.sh
+
+core-jsc-mvz:
+	@bash scripts/build-jsc-mvz-switch.sh
 
 core-nxjs-mvz:
 	@bash scripts/build-nxjs-mvz-switch.sh

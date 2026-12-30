@@ -92,7 +92,7 @@ int main() {
     NXRPG_CHECK(det.has_value());
     if (det) {
       NXRPG_CHECK(det->engine == EngineKind::Rmmz);
-      NXRPG_CHECK(det->core == CoreKind::NxjsMvz);
+      NXRPG_CHECK(det->core == CoreKind::JscMvz);
       NXRPG_CHECK(rgss_version_for_engine(det->engine) == 0);
       NXRPG_CHECK(det->title == "MZ Test");
       NXRPG_CHECK(det->content_root == det->game_path);
@@ -113,7 +113,7 @@ int main() {
     NXRPG_CHECK(det.has_value());
     if (det) {
       NXRPG_CHECK(det->engine == EngineKind::Rmmv);
-      NXRPG_CHECK(det->core == CoreKind::NxjsMvz);
+      NXRPG_CHECK(det->core == CoreKind::JscMvz);
       NXRPG_CHECK(det->title == "MV Desktop");
       NXRPG_CHECK(det->has_encrypted_archive);
       NXRPG_CHECK(det->content_root.size() > det->game_path.size());

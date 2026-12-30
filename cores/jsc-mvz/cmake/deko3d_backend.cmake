@@ -1,0 +1,13 @@
+# Explicit opt-in only. Requires a devkitA64/libnx CMake toolchain.
+include("${CMAKE_CURRENT_LIST_DIR}/deko3d_shaders.cmake")
+add_library(nxrpg_deko3d STATIC "${CMAKE_CURRENT_LIST_DIR}/../src/deko3d_backend.cpp")
+target_compile_features(nxrpg_deko3d PUBLIC cxx_std_20)
+target_include_directories(nxrpg_deko3d PUBLIC "${CMAKE_CURRENT_LIST_DIR}/../include" "$ENV{DEVKITPRO}/libnx/include")
+target_link_directories(nxrpg_deko3d PUBLIC "$ENV{DEVKITPRO}/libnx/lib")
+target_link_libraries(nxrpg_deko3d PUBLIC deko3d nx)
+add_dependencies(nxrpg_deko3d nxrpg_deko_shaders)
+option(NXRPG_DEKO3D_BUILD_PROBE "Build the standalone synthetic deko3d probe ELF" OFF)
+if(NXRPG_DEKO3D_BUILD_PROBE)
+  add_executable(nxrpg_deko3d_probe "${CMAKE_CURRENT_LIST_DIR}/../tests/horizon_deko3d_probe.cpp")
+  target_link_libraries(nxrpg_deko3d_probe PRIVATE nxrpg_deko3d)
+endif()

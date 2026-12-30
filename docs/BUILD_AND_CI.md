@@ -10,6 +10,7 @@
 | :--- | :--- | :--- | :--- |
 | **Launcher** | `nx.rpg.nro` | CMake + Ninja | `devkitA64`、`libnx`、`LVGL 9.6.0`、`switch-zlib`（含 minizip）、libarchive 3.8.9、liblzma、bzip2、Python 3.10+（嵌入 HOME 转发器） |
 | **Core: EasyRPG** | `cores/easyrpg.nro` | CMake + Ninja (`switch-release`) | `devkitA64`, `libnx`, `liblcf >= 0.8.1`, `switch-mesa` (EGL/`glad`), `freetype`, `harfbuzz`, `pixman`, `mpg123`, `ogg`/`vorbis`, `wildmidi`/`fluidsynth` |
+| **Core: jsc-mvz** | `build/switch-jsc-launch/jsc-mvz.nro` | CMake + Ninja + esbuild | WebKitGTK 2.52.6 JSCOnly、完整 ICU 78.3、wasm3、Skia、Mesa、FFmpeg |
 | **Core: nxjs-mvz** | `cores/nxjs-mvz.nro` | GNU Make + Node 22 + `pnpm` | `devkitA64`, `libnx`, **`switch-v8 >= 15.0.243-9`**（修复全内存 JIT W^X GC 崩溃）, `skia`（CPU 库）、`switch-mesa`（GLES3）、`freetype`、`harfbuzz`、`ffmpeg`、Wuffs 0.3.4、`NXJS_FAT=1` |
 | **Core: mkxp-z** | `cores/mkxp-z.nro` | Meson `>= 1.4.0` + Ninja (`switch-aarch64.ini`) | `devkitA64`, `libnx`, Host `ruby 3.1` + 交叉静态 `libruby-static.a`, `switch-sdl2`, `sdl2_image`, `sdl2_ttf`, `openal-soft`, `physfs`, `pixman`, `uchardet`, `xxhash` |
 
@@ -31,7 +32,9 @@ third_party/upstreams.lock.json
 
 `bash scripts/build-launcher-switch.sh` 在 `devkitpro/devkita64:latest` 中构建，使用镜像内的 zlib、minizip、liblzma 和 bzip2。为兼容新版 RAR5，Switch 版与宿主测试都编译指定版本的 libarchive。构建时仅在构建副本中修正 RAR4 和 RAR5 的 STORE 文件末尾 CRC 检查，原始源码保持不变。CMake 下载并核对 LVGL 9.6.0 和 libarchive 3.8.9 的 SHA-256。离线构建可传入 `-DFETCHCONTENT_SOURCE_DIR_NXRPG_LVGL=<LVGL 源码目录>` 和 `-DFETCHCONTENT_SOURCE_DIR_NXRPG_ARCHIVE=<libarchive 源码目录>`。构建目录为 `build/switch-launcher-lvgl/`，脚本将产物复制到 `sdcard/switch/nx.rpg/nx.rpg.nro`。HOME 转发器使用 `elf2nso` 和 `npdmtool` 生成 ExeFS，并与项目图标和许可一起嵌入同一个 NRO；构建或解压不会安装 HOME 图标。
 
-`bash scripts/build-nxjs-mvz-switch.sh` 在临时目录中应用锁定版本的补丁、编译离线运行时并打包 fat NRO。脚本校验 Wuffs 0.3.4 单文件源码的 SHA-256。已有对应文件时可通过 `NXRPG_WUFFS_SOURCE` 指定本地路径。构建产物写入 `sdcard/switch/nx.rpg/cores/nxjs-mvz.nro`。
+默认 MV/MZ 核心按 [Horizon 说明](../cores/jsc-mvz/toolchain/horizon/README.md) 准备完整 ICU 和 JavaScriptCore，保留整个构建树，安装 `switch-wasm3`。执行 `pnpm --dir cores/nxjs-mvz install --frozen-lockfile` 和 `make core-jsc-mvz`。将上述正式产物放入临时打包目录 `cores/`，通过 `--install-root` 指定临时目录，不要覆盖旧测试程序。
+
+回退核心 `bash scripts/build-nxjs-mvz-switch.sh` 在临时目录中应用锁定版本的补丁、编译离线运行时并打包 fat NRO。脚本校验 Wuffs 0.3.4 单文件源码的 SHA-256。已有对应文件时可通过 `NXRPG_WUFFS_SOURCE` 指定本地路径。构建产物写入 `sdcard/switch/nx.rpg/cores/nxjs-mvz.nro`。
 
 ### 升级上游核心基线的标准步骤
 
@@ -71,10 +74,10 @@ Switch `hbmenu` 与 Horizon OS 对 `.nro` 包装元数据有严格格式要求�
     | [build-easyrpg.yml](../.github/workflows/build-easyrpg.yml) | `cores/easyrpg/**` | `easyrpg-core` |
     | [build-nxjs-mvz.yml](../.github/workflows/build-nxjs-mvz.yml) | `cores/nxjs-mvz/**` | `nxjs-mvz-core` |
     | [build-mkxp-z.yml](../.github/workflows/build-mkxp-z.yml) | `cores/mkxp-z/**` | `mkxp-z-core` |
-  - 例如只改 shim TypeScript 时，其余三个 workflow 完全不会运行。
-- **Stage C — 发布打包与 GPL 合规源码归档（[release.yml](../.github/workflows/release.yml)，Tag `v*` 或手动触发）**：
-  1. `nx.rpg-vX.Y.Z.zip` 包含 `switch/nx.rpg/nx.rpg.nro` 和同目录下的 `cores/`。将 `switch` 解压到 SD 卡根目录即可安装。`scripts/package-release.py` 在打包时校验四个 NRO 的头部与 ZIP 完整性。
-  2. `nx.rpg-vX.Y.Z-gpl-sources.tar.gz` 包含对应发布提交、锁定版本的三个上游核心、补丁队列、构建脚本和 Ruby 3.1.3 源码包。
+  - 共享 shim 改动同时触发 [JSC 主机检查](../.github/workflows/jsc-mvz.yml)。[JSC Switch 构建](../.github/workflows/build-jsc-switch.yml) 手动运行或由发布流程调用，在 GitHub 托管机的固定镜像内校验源码并编译完整 ICU、WebKit 和正式核心。
+- **Stage C — 发布打包与 GPL 合规源码归档（[release.yml](../.github/workflows/release.yml)，仅手动触发，在版本标签上运行时才发布）**：
+  1. `nx.rpg-vX.Y.Z.zip` 包含 `switch/nx.rpg/nx.rpg.nro` 和同目录下的 `cores/`。将 `switch` 解压到 SD 卡根目录即可安装。`scripts/package-release.py` 在打包时校验五个 NRO 的头部、正式 JSC 与 wasm3 标记及 ZIP 完整性。
+  2. `nx.rpg-vX.Y.Z-gpl-sources.tar.gz` 包含对应发布提交、锁定版本的三个上游核心、补丁队列、构建脚本及 Ruby 3.1.3、WebKitGTK 2.52.6 和 ICU 78.3 源码包。
   3. 版本标签的构建将上述两个附件发布到 GitHub Releases。
 
 ### 压缩包导入真机计时口径

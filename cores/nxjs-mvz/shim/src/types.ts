@@ -61,7 +61,8 @@ export interface LaunchManifest {
   };
   coreOptions?: {
     mvz?: {
-      runtime?: 'nxjs-mvz' | 'jsc-mvz';
+      /** JSC by default. For legacy manifests without this field use game.core. */
+      runtime?: 'jsc-mvz' | 'nxjs-mvz';
       gfxBackend?: 'auto' | 'gles3' | 'deko3d';
       renderer?: 'auto' | 'webgl2' | 'canvas2d';
       pretendNwjs?: boolean;

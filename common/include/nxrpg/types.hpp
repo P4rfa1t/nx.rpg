@@ -14,8 +14,8 @@ enum class EngineKind : std::uint8_t {
   Rmxp,   // RPG Maker XP     -> mkxp-z (RGSS1)
   Rmvx,   // RPG Maker VX     -> mkxp-z (RGSS2)
   Rmvxa,  // RPG Maker VX Ace -> mkxp-z (RGSS3)
-  Rmmv,   // RPG Maker MV     -> nxjs-mvz (PixiJS v4)
-  Rmmz,   // RPG Maker MZ     -> nxjs-mvz (PixiJS v5 + Effekseer WASM)
+  Rmmv,   // RPG Maker MV     -> jsc-mvz (PixiJS v4)
+  Rmmz,   // RPG Maker MZ     -> jsc-mvz (PixiJS v5 + Effekseer WASM)
 };
 
 /// Target core NRO executable responsible for running an EngineKind.
@@ -77,7 +77,7 @@ enum class MemoryExecutionMode : std::uint8_t {
       return CoreKind::MkxpZ;
     case EngineKind::Rmmv:
     case EngineKind::Rmmz:
-      return CoreKind::NxjsMvz;
+      return CoreKind::JscMvz;
     case EngineKind::Unknown:
     default:
       return CoreKind::Unknown;

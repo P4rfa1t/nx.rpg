@@ -95,7 +95,12 @@ void test_rpmalloc_and_tlsf_pools() {
 
   // Free both and verify TLSF coalesces back into a contiguous 12 KiB block
   pool.deallocate(a);
+  auto fragmented = pool.free_blocks();
+  NXRPG_CHECK(fragmented.blocks >= 2 && fragmented.free_bytes > fragmented.largest_bytes);
   pool.deallocate(b);
+  auto merged = pool.free_blocks();
+  NXRPG_CHECK(merged.blocks == 1 && merged.largest_bytes == merged.free_bytes &&
+              merged.largest_bytes > fragmented.largest_bytes);
   NXRPG_CHECK(pool.stats().used_bytes == 0);
   NXRPG_CHECK(pool.stats().live_allocations == 0);
 
@@ -277,6 +282,25 @@ void test_recoverable_save_store() {
   NXRPG_CHECK(rep2.recovered_from_tmp == 1);
   NXRPG_CHECK(store.read_save("file1.rpgsave").value_or("") == "save-v3-committed");
 
+  for (const auto* marker : {"", "0", "1partial"}) {
+    nxrpg::test::write_bytes(txn_dir / (hex + ".tmp"), "partial");
+    nxrpg::test::write_bytes(txn_dir / (hex + ".ready"), marker);
+    NXRPG_CHECK(store.read_save("file1.rpgsave") == "save-v3-committed");
+  }
+  NXRPG_CHECK(!store.write_save(".NXRPG-SAVE-TXN/file", "bad"));
+  NXRPG_CHECK(!store.write_save("D:escape", "bad"));
+  NXRPG_CHECK(store.write_save("保存/日本語.rpgsave", "ok"));
+  NXRPG_CHECK(store.read_save("保存/日本語.rpgsave") == "ok");
+  nxrpg::test::write_bytes(txn_dir / (hex + ".tmp"), "stale");
+  nxrpg::test::write_bytes(txn_dir / (hex + ".ready"), "1");
+  NXRPG_CHECK(store.write_save("file1.rpgsave", "fresh"));
+  NXRPG_CHECK(store.read_save("file1.rpgsave") == "fresh");
+#ifndef _WIN32
+  std::filesystem::create_symlink(temp.path() / "file1.rpgsave", txn_dir / (hex + ".tmp"));
+  NXRPG_CHECK(!store.write_save("file1.rpgsave", "rejected"));
+  NXRPG_CHECK(store.read_save("file1.rpgsave") == "fresh");
+  std::filesystem::remove(txn_dir / (hex + ".tmp"));
+#endif
   NXRPG_CHECK(store.remove_save("file1.rpgsave"));
   NXRPG_CHECK(!store.read_save("file1.rpgsave").has_value());
 }
@@ -419,6 +443,26 @@ void test_canvas2d_dirty_upload_and_host_bridge() {
       HostBridgeConfig{content_dir, save_dir, log_file, "sdmc:/switch/nx.rpg/nx.rpg.nro"},
       HostBridgeSubsystems{&pixel_pool, &workers, gfx.get(), decoder.get(), &fonts, audio.get(), win.get(), &saves});
   NXRPG_CHECK(bridge.attach(*js));
+
+#if defined(NXRPG_HAS_JAVASCRIPTCORE)
+  auto real = create_jsc_js_engine();
+  NXRPG_CHECK(real && real->initialize({.kind = JsEngineKind::Jsc}));
+  NXRPG_CHECK(real && bridge.attach(*real));
+  if (real) {
+    const auto metrics = real->eval_script(
+        "JSON.parse(__nxrpg_call('runtime.metrics')).gfxBackend", "bridge.js");
+    NXRPG_CHECK(metrics.ok && metrics.value_utf8 == gfx->name());
+    const auto denied = real->eval_script(
+        "__nxrpg_call('fs.readTextSync', JSON.stringify({path:'../outside.txt'}))", "sandbox.js");
+    NXRPG_CHECK(!denied.ok && denied.exception_utf8.find("outside sandbox") != std::string::npos);
+    const auto save = real->eval_script(R"js(
+      __nxrpg_call('fs.writeSaveSync', JSON.stringify({name:'probe.rmmzsave', data:'勇者🌙'}));
+      __nxrpg_call('fs.readSaveSync', JSON.stringify({name:'probe.rmmzsave'}));
+    )js", "save.js");
+    NXRPG_CHECK(save.ok && save.value_utf8.find("勇者🌙") != std::string::npos);
+    real->shutdown();
+  }
+#endif
 
   // Sandbox rejects reads outside content_root/save_root
   const auto bad_read = js->eval_script("call:fs.readTextSync:{\"path\":\"" + nxrpg::paths::utf8(outside_file) + "\"}", "t.js");

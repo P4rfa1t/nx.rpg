@@ -1,0 +1,88 @@
+--- a/Source/WTF/wtf/MappedFileData.h
++++ b/Source/WTF/wtf/MappedFileData.h
+@@ -74,4 +74,9 @@
+     std::span<const uint8_t> span() const LIFETIME_BOUND { return m_fileData.span(); }
+     std::span<uint8_t> mutableSpan() LIFETIME_BOUND { return m_fileData.mutableSpan(); }
++#elif defined(__SWITCH__)
++    // FileHandle::map always declines mappings on Horizon.
++    size_t size() const { return 0; }
++    std::span<const uint8_t> span() const { return { }; }
++    std::span<uint8_t> mutableSpan() { return { }; }
+ #elif OS(WINDOWS)
+     MappedFileData(std::span<uint8_t>, Win32Handle&&);
+--- a/Source/WTF/wtf/posix/MappedFileDataPOSIX.cpp
++++ b/Source/WTF/wtf/posix/MappedFileDataPOSIX.cpp
+@@ -29,5 +29,7 @@
+ namespace WTF::FileSystemImpl {
+ 
+-#if HAVE(MMAP)
++#if defined(__SWITCH__)
++MappedFileData::~MappedFileData() = default;
++#elif HAVE(MMAP)
+ MappedFileData::MappedFileData(MmapSpan<uint8_t>&& fileData)
+     : m_fileData(WTF::move(fileData))
+--- a/Source/WTF/wtf/posix/FileHandlePOSIX.cpp
++++ b/Source/WTF/wtf/posix/FileHandlePOSIX.cpp
+@@ -149,5 +149,10 @@
+ #endif // USE(FILE_LOCK)
+ 
+-#if HAVE(MMAP)
++#if defined(__SWITCH__)
++std::optional<MappedFileData> FileHandle::map(MappedFileMode, FileOpenMode)
++{
++    return std::nullopt;
++}
++#elif HAVE(MMAP)
+ std::optional<MappedFileData> FileHandle::map(MappedFileMode mapMode, FileOpenMode openMode)
+ {
+--- a/Source/WTF/wtf/FileSystem.cpp
++++ b/Source/WTF/wtf/FileSystem.cpp
+@@ -42,5 +42,7 @@
+ #if !OS(WINDOWS)
+ #include <fcntl.h>
++#if HAVE(MMAP)
+ #include <sys/mman.h>
++#endif
+ #include <sys/param.h>
+ #include <sys/stat.h>
+@@ -322,4 +324,10 @@
+ MappedFileData createMappedFileData(const String& path, size_t bytesSize, FileHandle* outputHandle)
+ {
++#if defined(__SWITCH__)
++    UNUSED_PARAM(path);
++    UNUSED_PARAM(bytesSize);
++    UNUSED_PARAM(outputHandle);
++    return { };
++#else
+     constexpr bool failIfFileExists = true;
+     auto handle = FileSystem::openFile(path, FileSystem::FileOpenMode::ReadWrite, FileSystem::FileAccessPermission::User, { }, failIfFileExists);
+@@ -362,8 +370,14 @@
+     succeeded = true;
+     return WTF::move(*mappedFile);
++#endif
+ }
+ 
+ void finalizeMappedFileData(MappedFileData& mappedFileData, size_t bytesSize)
+ {
++#if defined(__SWITCH__)
++    UNUSED_PARAM(mappedFileData);
++    UNUSED_PARAM(bytesSize);
++    RELEASE_ASSERT_NOT_REACHED();
++#else
+     auto* map = mappedFileData.mutableSpan().data();
+ #if OS(WINDOWS)
+@@ -377,4 +391,5 @@
+     // Flush (asynchronously) to file, turning this into clean memory.
+     msync(map, bytesSize, MS_ASYNC);
++#endif
+ #endif
+ }
+--- a/Source/WTF/wtf/posix/FileSystemPOSIX.cpp
++++ b/Source/WTF/wtf/posix/FileSystemPOSIX.cpp
+@@ -182,5 +182,5 @@
+     IGNORE_CLANG_WARNINGS_END
+ 
+-    auto handle = FileHandle::adopt(mkostemp(buffer.mutableSpan().data(), O_CLOEXEC));
++    auto handle = FileHandle::adopt(mkstemp(buffer.mutableSpan().data()));
+     if (!handle)
+         return { String(), FileHandle() };

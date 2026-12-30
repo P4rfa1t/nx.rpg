@@ -60,7 +60,7 @@ struct LaunchManifest {
     } easyrpg;
 
     struct MvzOpts {
-      std::string runtime = "nxjs-mvz";
+      std::string runtime = "jsc-mvz";
       std::string gfx_backend = "auto";
       std::string renderer = "auto";
       bool pretend_nwjs = true;

@@ -208,7 +208,7 @@
     "compatibility": "兼容选项",
     "save_failed": "无法保存单游戏设置。",
     "mvz_runtime": "MV/MZ 核心运行时",
-    "runtime_default": "默认 (nxjs-mvz)",
+    "runtime_default": "默认 (jsc-mvz)",
     "mv_renderer": "MV 渲染模式",
     "renderer_auto": "自动",
     "mv_renderer_hint": "推荐自动。遇到黑屏可尝试 Canvas2D；部分插件必须用 WebGL2。明确选择 WebGL2 时需要全内存模式。设置在下次启动游戏时生效。",

@@ -1,8 +1,11 @@
 #include "jsc_mvz/audio_engine.hpp"
+#include "jsc_mvz/audio_stream.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -242,7 +245,148 @@ bool decode_audio_memory_ffmpeg(
 }
 #endif
 
+// Only the producer touches FFmpeg. The mixer uses try_lock and emits silence
+// on starvation, so decoding and seeking never block the output thread.
+class StreamSource {
+ public:
+  static constexpr std::size_t kCapacity = 32768;
+  explicit StreamSource(std::unique_ptr<AudioStreamDecoder> decoder, AudioPlayParams params,
+                        std::uint64_t start)
+      : decoder_(std::move(decoder)), params_(params), requested_(start), cursor_(start),
+        pcm_(kCapacity * 2), positions_(kCapacity), worker_([this] {
+          try { run(); }
+          catch (...) { std::lock_guard<std::mutex> lock(mu_); terminal_ = 2; }
+        }) {}
+  ~StreamSource() {
+    { std::lock_guard<std::mutex> lock(mu_); stop_ = true; }
+    wake_.notify_one();
+    if (worker_.joinable()) worker_.join();
+  }
+  void seek(std::uint64_t frame) {
+    std::lock_guard<std::mutex> lock(mu_);
+    requested_ = cursor_ = frame;
+    ++generation_;
+    read_ = count_ = 0;
+    terminal_ = 0;
+    wake_.notify_one();
+  }
+  void update_loop(const AudioPlayParams& params) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (params.loop == params_.loop && params.loop_start_frames == params_.loop_start_frames &&
+        params.loop_length_frames == params_.loop_length_frames) return;
+    params_ = params;
+    requested_ = cursor_;
+    ++generation_;
+    read_ = count_ = 0;
+    terminal_ = 0;
+    wake_.notify_one();
+  }
+  // 0 means starved, 1 means ended, 2 means decoder error.
+  std::size_t pull(std::int16_t* dst, std::size_t want, int& terminal) noexcept {
+    terminal = 0;
+    std::unique_lock<std::mutex> lock(mu_, std::try_to_lock);
+    if (!lock.owns_lock()) return 0;
+    const auto n = std::min(want, count_);
+    for (std::size_t i = 0; i < n; ++i) {
+      const auto index = (read_ + i) % kCapacity;
+      dst[i * 2] = pcm_[index * 2];
+      dst[i * 2 + 1] = pcm_[index * 2 + 1];
+      cursor_ = positions_[index];
+    }
+    read_ = (read_ + n) % kCapacity;
+    count_ -= n;
+    if (!count_) terminal = terminal_;
+    wake_.notify_one();
+    return n;
+  }
+  std::uint64_t position() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return cursor_;
+  }
+  int status() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return count_ ? 0 : terminal_;
+  }
+ private:
+  void run() {
+    std::vector<std::int16_t> scratch(2048 * 2);
+    std::uint64_t generation = ~std::uint64_t{0}, position = 0;
+    bool have_data_since_rewind = false;
+    for (;;) {
+      std::unique_lock<std::mutex> lock(mu_);
+      wake_.wait(lock, [&] { return stop_ || generation != generation_ || (count_ < kCapacity && !terminal_); });
+      if (stop_) return;
+      if (generation != generation_) {
+        generation = generation_;
+        const auto target = requested_;
+        lock.unlock();
+        bool ok = decoder_->rewind();
+        std::uint64_t remaining = target;
+        while (ok && remaining) {
+          { std::lock_guard<std::mutex> check(mu_); if (stop_) return; if (generation != generation_) break; }
+          std::size_t got = 0;
+          const auto result = decoder_->read(scratch.data(), static_cast<std::size_t>(std::min<std::uint64_t>(remaining, 2048)), got);
+          if (result != AudioStreamDecoder::Status::data) { ok = false; break; }
+          remaining -= got;
+        }
+        position = target;
+        have_data_since_rewind = false;
+        lock.lock();
+        if (generation != generation_) continue;
+        if (!ok) terminal_ = 2;
+        continue;
+      }
+      const auto params = params_;
+      const auto loop_end = params.loop_length_frames > UINT64_MAX - params.loop_start_frames
+          ? UINT64_MAX : params.loop_start_frames + params.loop_length_frames;
+      if (params.loop && params.loop_length_frames && position >= loop_end) {
+        requested_ = params.loop_start_frames;
+        ++generation_;
+        continue;
+      }
+      const auto space = kCapacity - count_;
+      auto batch = std::min<std::size_t>(2048, space);
+      if (params.loop && params.loop_length_frames)
+        batch = static_cast<std::size_t>(std::min<std::uint64_t>(batch, loop_end - position));
+      lock.unlock();
+      std::size_t got = 0;
+      const auto result = decoder_->read(scratch.data(), batch, got);
+      lock.lock();
+      if (generation != generation_) continue;
+      if (result == AudioStreamDecoder::Status::error) { terminal_ = 2; continue; }
+      if (result == AudioStreamDecoder::Status::end) {
+        if (params.loop && (position > params.loop_start_frames || have_data_since_rewind)) {
+          requested_ = params.loop_start_frames;
+          ++generation_;
+        } else terminal_ = params.loop ? 2 : 1;
+        continue;
+      }
+      have_data_since_rewind = true;
+      for (std::size_t i = 0; i < got; ++i) {
+        const auto index = (read_ + count_ + i) % kCapacity;
+        pcm_[index * 2] = scratch[i * 2];
+        pcm_[index * 2 + 1] = scratch[i * 2 + 1];
+        positions_[index] = position + i + 1;
+      }
+      count_ += got;
+      position += got;
+    }
+  }
+  std::unique_ptr<AudioStreamDecoder> decoder_;
+  mutable std::mutex mu_;
+  std::condition_variable wake_;
+  AudioPlayParams params_;
+  std::uint64_t requested_, cursor_, generation_ = 0;
+  std::vector<std::int16_t> pcm_;
+  std::vector<std::uint64_t> positions_;
+  std::size_t read_ = 0, count_ = 0;
+  int terminal_ = 0;
+  bool stop_ = false;
+  std::thread worker_;
+};
+
 struct Voice {
+  std::unique_ptr<StreamSource> stream;
   std::vector<std::int16_t> pcm;  // Interleaved stereo S16
   std::uint64_t total_frames = 0;
   std::uint64_t cursor_frame = 0;
@@ -295,9 +439,12 @@ class MiniaudioEngine final : public IAudioEngine {
       audout_initialized_ = false;
     }
 #endif
-    std::lock_guard<std::mutex> lock(mu_);
-    voices_.clear();
-    initialized_ = false;
+    decltype(voices_) old;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      old.swap(voices_);
+      initialized_ = false;
+    }
   }
 
   std::uint64_t play_file(std::string_view path_utf8, const AudioPlayParams& params) override {
@@ -360,28 +507,93 @@ class MiniaudioEngine final : public IAudioEngine {
     return id;
   }
 
+  std::uint64_t play_stream(std::shared_ptr<const std::vector<std::uint8_t>> encoded,
+                            const AudioPlayParams& params, std::uint64_t start_frame, bool already_probed) override {
+    std::uint32_t rate;
+    { std::lock_guard<std::mutex> lock(mu_); if (!initialized_) return 0; rate = sample_rate_; }
+    auto decoder = open_audio_stream(std::move(encoded), rate, already_probed);
+    if (!decoder) return 0;
+    auto voice = std::make_unique<Voice>();
+    voice->source_rate = rate;
+    voice->params = sanitize_params(params, 0);
+    ma_resampler_config cfg = ma_resampler_config_init(ma_format_s16, kStereoChannels, rate, rate,
+                                                       ma_resample_algorithm_linear);
+    if (ma_resampler_init(&cfg, nullptr, &voice->resampler) != MA_SUCCESS) return 0;
+    voice->resampler_ready = true;
+    apply_pitch_ratio(*voice);
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!initialized_ || sample_rate_ != rate) return 0;
+    constexpr std::size_t kMaxStreamVoices = 8;
+    const auto streams = std::count_if(voices_.begin(), voices_.end(),
+        [](const auto& entry) { return bool(entry.second->stream); });
+    if (static_cast<std::size_t>(streams) >= kMaxStreamVoices) return 0;
+    voice->stream = std::make_unique<StreamSource>(std::move(decoder), voice->params, start_frame);
+    const auto id = next_voice_id_++;
+    voices_.emplace(id, std::move(voice));
+    return id;
+  }
+
+  bool seek_stream(std::uint64_t id, std::uint64_t frame) override {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = voices_.find(id);
+    if (it == voices_.end() || !it->second->stream) return false;
+    it->second->stream->seek(frame);
+    it->second->finished = false;
+    ma_resampler_reset(&it->second->resampler);
+    return true;
+  }
+
+  StreamStatus stream_status(std::uint64_t id) const override {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = voices_.find(id);
+    if (it == voices_.end() || !it->second->stream) return StreamStatus::missing;
+    const int status = it->second->stream->status();
+    return status == 2 ? StreamStatus::error : status == 1 ? StreamStatus::ended : StreamStatus::playing;
+  }
+
+  bool stream_position(std::uint64_t id, std::uint64_t& frame) const override {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = voices_.find(id);
+    if (it == voices_.end() || !it->second->stream) return false;
+    frame = it->second->stream->position();
+    return true;
+  }
+
   void update_voice(std::uint64_t voice_id, const AudioPlayParams& params) override {
     std::lock_guard<std::mutex> lock(mu_);
     auto it = voices_.find(voice_id);
     if (it == voices_.end()) return;
+    const auto previous = it->second->params;
     it->second->params = sanitize_params(params, it->second->total_frames);
+    if (it->second->stream) {
+      it->second->stream->update_loop(it->second->params);
+      if (previous.loop != params.loop || previous.loop_start_frames != params.loop_start_frames ||
+          previous.loop_length_frames != params.loop_length_frames) {
+        it->second->finished = false;
+        ma_resampler_reset(&it->second->resampler);
+      }
+    }
     apply_pitch_ratio(*it->second);
   }
 
   void stop_voice(std::uint64_t voice_id) override {
-    std::lock_guard<std::mutex> lock(mu_);
-    voices_.erase(voice_id);
+    std::unique_ptr<Voice> old;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      auto it = voices_.find(voice_id);
+      if (it != voices_.end()) { old = std::move(it->second); voices_.erase(it); }
+    }
   }
 
   void stop_all() override {
-    std::lock_guard<std::mutex> lock(mu_);
-    voices_.clear();
+    decltype(voices_) old;
+    { std::lock_guard<std::mutex> lock(mu_); old.swap(voices_); }
   }
 
   void render_frames(std::int16_t* interleaved_out, std::size_t frame_count) override {
     if (!interleaved_out || frame_count == 0) return;
-    std::lock_guard<std::mutex> lock(mu_);
-    if (!initialized_ || voices_.empty()) {
+    std::unique_lock<std::mutex> lock(mu_, std::try_to_lock);
+    if (!lock.owns_lock() || !initialized_ || voices_.empty()) {
       std::memset(interleaved_out, 0, frame_count * kStereoChannels * sizeof(std::int16_t));
       return;
     }
@@ -402,7 +614,7 @@ class MiniaudioEngine final : public IAudioEngine {
         mix_accum_[i * 2 + 1] += static_cast<float>(voice_out_scratch_[i * 2 + 1]) * right_gain;
       }
 
-      if (voice->finished) {
+      if (voice->finished && !voice->stream) {
         finished_ids.push_back(id);
       }
     }
@@ -419,7 +631,8 @@ class MiniaudioEngine final : public IAudioEngine {
 
   std::size_t active_voice_count() const noexcept override {
     std::lock_guard<std::mutex> lock(mu_);
-    return voices_.size();
+    return static_cast<std::size_t>(std::count_if(voices_.begin(), voices_.end(),
+        [](const auto& entry) { return !entry.second->finished; }));
   }
 
  private:
@@ -446,6 +659,12 @@ class MiniaudioEngine final : public IAudioEngine {
   }
 
   std::size_t pull_source_frames(Voice& voice, std::int16_t* dst, std::size_t want_frames) noexcept {
+    if (voice.stream) {
+      int terminal = 0;
+      const auto n = voice.stream->pull(dst, want_frames, terminal);
+      if (!n && terminal) voice.finished = true;
+      return n;
+    }
     if (voice.total_frames == 0 || voice.finished) return 0;
 
     std::size_t copied = 0;
@@ -487,7 +706,7 @@ class MiniaudioEngine final : public IAudioEngine {
 
       const std::size_t got_in = pull_source_frames(voice, voice_in_scratch_.data(), batch_in);
       if (got_in == 0) {
-        voice.finished = true;
+        if (!voice.stream) voice.finished = true;
         break;
       }
 

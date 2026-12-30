@@ -221,6 +221,7 @@ int main() {
     test::write_bytes(game / "Game.ini", "[Game]\nLibrary=RGSS301.dll\nTitle=" + name + "\n");
     test::write_bytes(game / "Data/Scripts.rvdata2", "synthetic Ace marker");
   }
+  test::write_bytes(sandbox.path() / "cores/jsc-mvz.nro", "default core existence probe");
   test::write_bytes(sandbox.path() / "cores/nxjs-mvz.nro", "core existence probe");
   {
     HomeState state;
@@ -615,7 +616,7 @@ int main() {
     BootContext local;
     local.sd_root = card.path().generic_string();
     const auto root = card.path() / "games/Story";
-    test::write_bytes(card.path() / "cores/nxjs-mvz.nro", "fixture");
+    test::write_bytes(card.path() / "cores/jsc-mvz.nro", "fixture");
     test::write_bytes(root / "index.html", "start");
     test::write_bytes(root / "js/rpg_core.js", "MV");
     test::write_bytes(root / "js/plugins.js", R"([{"name":"Missing","status":true}])");

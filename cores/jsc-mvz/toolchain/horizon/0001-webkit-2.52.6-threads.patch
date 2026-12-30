@@ -1,0 +1,170 @@
+--- a/Source/WTF/wtf/PlatformUse.h
++++ b/Source/WTF/wtf/PlatformUse.h
+@@ -120,5 +120,5 @@
+ #endif
+ 
+-#if OS(UNIX)
++#if OS(UNIX) || defined(__SWITCH__)
+ #define USE_PTHREADS 1
+ #endif
+--- a/Source/WTF/wtf/PlatformRegisters.h
++++ b/Source/WTF/wtf/PlatformRegisters.h
+@@ -38,4 +38,6 @@
+ #elif OS(OPENBSD)
+ typedef ucontext_t mcontext_t;
++#elif defined(__SWITCH__)
++#include <HorizonThread.h>
+ #elif OS(QNX)
+ #include <ucontext.h>
+@@ -92,7 +94,11 @@
+ #else
+ 
++#if defined(__SWITCH__)
++struct PlatformRegisters : nxrpg::horizon::Registers { };
++#else
+ struct PlatformRegisters {
+     void* stackPointer;
+ };
++#endif
+ 
+ #endif
+--- a/Source/WTF/wtf/Threading.h
++++ b/Source/WTF/wtf/Threading.h
+@@ -330,5 +330,5 @@
+ #endif
+ 
+-#if USE(PTHREADS) && !OS(DARWIN)
++#if USE(PTHREADS) && !OS(DARWIN) && !defined(__SWITCH__)
+     static void signalHandlerSuspendResume(int, siginfo_t*, void* ucontext);
+ #endif
+@@ -408,6 +408,10 @@
+     ThreadIdentifier m_id { 0 };
+ #endif
++#if defined(__SWITCH__)
++    nxrpg::horizon::SuspendedThread<> m_horizon;
++#else
+     PlatformRegisters* m_platformRegisters { nullptr };
+     unsigned m_suspendCount { 0 };
++#endif
+ #endif
+ 
+--- a/Source/WTF/wtf/Threading.cpp
++++ b/Source/WTF/wtf/Threading.cpp
+@@ -206,4 +206,7 @@
+ void Thread::initializeInThread()
+ {
++#if defined(__SWITCH__)
++    m_horizon.attach();
++#endif
+     if (m_stack.isEmpty())
+         m_stack = StackBounds::currentThreadStackBounds();
+@@ -331,4 +334,8 @@
+         m_didExit = true;
+     }
++#if defined(__SWITCH__)
++    ThreadSuspendLocker suspendLocker;
++    m_horizon.retire();
++#endif
+ }
+ 
+--- a/Source/WTF/wtf/StackBounds.cpp
++++ b/Source/WTF/wtf/StackBounds.cpp
+@@ -21,4 +21,7 @@
+ #include "config.h"
+ #include <wtf/StackBounds.h>
++#if defined(__SWITCH__)
++#include <HorizonThread.h>
++#endif
+ 
+ #if OS(DARWIN)
+@@ -51,5 +54,12 @@
+ namespace WTF {
+ 
+-#if OS(DARWIN)
++#if defined(__SWITCH__)
++StackBounds StackBounds::currentThreadStackBoundsInternal()
++{
++    auto stack = nxrpg::horizon::Kernel::currentStack();
++    RELEASE_ASSERT(stack.low && stack.high > stack.low);
++    return StackBounds { reinterpret_cast<void*>(stack.high), reinterpret_cast<void*>(stack.low) };
++}
++#elif OS(DARWIN)
+ 
+ StackBounds StackBounds::newThreadStackBounds(PlatformThreadHandle thread)
+--- a/Source/WTF/wtf/posix/ThreadingPOSIX.cpp
++++ b/Source/WTF/wtf/posix/ThreadingPOSIX.cpp
+@@ -84,4 +84,8 @@
+ Thread::~Thread() = default;
+ 
++#if defined(__SWITCH__)
++void Thread::initializePlatformThreading() { }
++void Thread::initializeCurrentThreadEvenIfNonWTFCreated() { }
++#else
+ #if !OS(DARWIN)
+ class Semaphore final {
+@@ -241,4 +245,6 @@
+ }
+ 
++#endif // __SWITCH__
++
+ static void* wtfThreadEntryPoint(void* context)
+ {
+@@ -446,4 +452,24 @@
+ }
+ 
++#if defined(__SWITCH__)
++bool Thread::signal(int) { return false; }
++
++auto Thread::suspend(const ThreadSuspendLocker&) -> Expected<void, PlatformSuspendError>
++{
++    auto status = m_horizon.suspend({ reinterpret_cast<uintptr_t>(stack().end()), reinterpret_cast<uintptr_t>(stack().origin()) });
++    if (status)
++        return makeUnexpected(status);
++    return { };
++}
++
++void Thread::resume(const ThreadSuspendLocker&) { m_horizon.resume(); }
++
++size_t Thread::getRegisters(const ThreadSuspendLocker&, PlatformRegisters& registers)
++{
++    static_assert(sizeof(registers) == sizeof(nxrpg::horizon::Registers));
++    static_cast<nxrpg::horizon::Registers&>(registers) = m_horizon.registers();
++    return sizeof(registers);
++}
++#else
+ bool Thread::signal(int signalNumber)
+ {
+@@ -560,4 +586,6 @@
+ }
+ 
++#endif // __SWITCH__
++
+ void Thread::establishPlatformSpecificHandle(pthread_t handle)
+ {
+--- a/Source/JavaScriptCore/heap/MachineStackMarker.cpp
++++ b/Source/JavaScriptCore/heap/MachineStackMarker.cpp
+@@ -167,5 +167,15 @@
+                         isSuspended.set(index);
+                     else {
+-#if OS(DARWIN)
++#if defined(__SWITCH__)
++                        // Never collect with missing roots. Unwind before failing, without logging or allocating.
++                        unsigned previous = 0;
++                        for (auto& suspended : threads) {
++                            if (previous == index)
++                                break;
++                            if (isSuspended.get(previous++))
++                                suspended->resume(threadSuspendLocker);
++                        }
++                        nxrpg::horizon::Kernel::fatal();
++#elif OS(DARWIN)
+                         // These threads will be removed from the ThreadGroup. Thus, we do not do anything here except for reporting.
+                         ASSERT(result.error() != KERN_SUCCESS);
+--- a/Source/WTF/wtf/PlatformJSCOnly.cmake
++++ b/Source/WTF/wtf/PlatformJSCOnly.cmake
+@@ -1,4 +1,5 @@
+ list(APPEND WTF_SOURCES
+     generic/WorkQueueGeneric.cpp
++    ${NXRPG_HORIZON_DIR}/HorizonThread.cpp
+ )
+ 

@@ -42,6 +42,10 @@ class GeneralHeap {
   [[nodiscard]] static bool initialized() noexcept;
 };
 
+struct PoolFreeBlocks {
+  std::size_t free_bytes = 0, largest_bytes = 0, blocks = 0;
+};
+
 struct PoolStats {
   std::size_t capacity_bytes = 0;
   std::size_t used_bytes = 0;
@@ -65,6 +69,8 @@ class IsolatedPixelPool {
   void deallocate(void* ptr) noexcept;
 
   [[nodiscard]] bool owns(const void* ptr) const noexcept;
+  // Linear TLSF walk, for diagnostics only. Block sizes precede alignment.
+  [[nodiscard]] PoolFreeBlocks free_blocks() const noexcept;
   [[nodiscard]] PoolStats stats() const noexcept;
 
  private:

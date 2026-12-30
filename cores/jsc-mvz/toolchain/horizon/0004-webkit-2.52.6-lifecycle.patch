@@ -1,0 +1,47 @@
+--- a/Source/WTF/wtf/Threading.cpp
++++ b/Source/WTF/wtf/Threading.cpp
+@@ -150,4 +150,11 @@
+ }
+ 
++// The opaque newlib pthread handle cannot expose another thread's stack.
++// Select the existing child-side publication handshake for all five guards below.
++#if defined(__SWITCH__)
++#undef HAVE_STACK_BOUNDS_FOR_NEW_THREAD
++#define HAVE_STACK_BOUNDS_FOR_NEW_THREAD 0
++#endif
++
+ struct Thread::NewThreadContext : public ThreadSafeRefCounted<NewThreadContext> {
+ public:
+--- a/Source/WTF/wtf/threads/Signals.cpp
++++ b/Source/WTF/wtf/threads/Signals.cpp
+@@ -27,5 +27,29 @@
+ #include <wtf/threads/Signals.h>
+ 
+-#if OS(UNIX)
++#if defined(__SWITCH__)
++#include <wtf/WTFConfig.h>
++
++namespace WTF {
++
++// Horizon uses libnx thread suspension. No POSIX handlers may be registered.
++void SignalHandlers::initialize()
++{
++    auto& handlers = g_wtfConfig.signalHandlers;
++    RELEASE_ASSERT(handlers.initState == InitState::Uninitialized);
++    handlers.initState = InitState::Initializing;
++}
++
++void SignalHandlers::finalize()
++{
++    Config::AssertNotFrozenScope assertScope;
++    auto& handlers = g_wtfConfig.signalHandlers;
++    RELEASE_ASSERT(handlers.initState == InitState::Initializing);
++    for (auto count : handlers.numberOfHandlers)
++        RELEASE_ASSERT(!count);
++    handlers.initState = InitState::Finalized;
++}
++
++} // namespace WTF
++#elif OS(UNIX)
+ 
+ #if HAVE(MACH_EXCEPTIONS)

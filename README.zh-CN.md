@@ -2,7 +2,7 @@
 
 [English](README.md) · **简体中文**　|　[下载最新版](https://github.com/P4rfa1t/nx.rpg/releases/latest) · [安装指南](#安装与更新) · [操作速查](#操作速查) · [使用说明](docs/INPUT_AND_UI_SPEC.md)
 
-**nx.rpg** 是面向 **Nintendo Switch** 的 RPG Maker 运行器，支持 **RPG Maker 2000 / 2003 / XP / VX / VX Ace / MV / MZ**。启动器使用 **C++20 + LVGL**，通过 libnx `envSetNextLoad` 调用三个独立 `.nro` 核心。具体脚本、插件和原生扩展的兼容性因项目而异。
+**nx.rpg** 是面向 **Nintendo Switch** 的 RPG Maker 运行器，支持 **RPG Maker 2000 / 2003 / XP / VX / VX Ace / MV / MZ**。启动器使用 **C++20 + LVGL**，通过 libnx `envSetNextLoad` 调用独立 `.nro` 核心。具体脚本、插件和原生扩展的兼容性因项目而异。
 
 **首次运行**：将发行包里的 `switch/` 解压到 SD 卡根目录，按住 **R** 打开已安装的软件，进入 Homebrew Menu 后运行 **nx.rpg**。相册模式不能进入游戏库。
 
@@ -12,7 +12,7 @@ v0.2.2 修复了 Atmosphère 版本查询失败导致的 MV/MZ 启动中断，�
 
 ## 安装与更新
 
-1. 下载 `nx.rpg-vX.Y.Z.zip`，其中包含启动器和三个核心。[GitHub Releases](https://github.com/P4rfa1t/nx.rpg/releases)
+1. 下载 `nx.rpg-vX.Y.Z.zip`，其中包含启动器和对应版本的核心。[GitHub Releases](https://github.com/P4rfa1t/nx.rpg/releases)
 2. 将压缩包内的 `switch` 文件夹解压到 SD 卡根目录。更新时只需合并同名目录并覆盖程序文件，不要删除原来的 `switch/nx.rpg/`。首次运行会创建存档、日志等运行目录。完整目录结构如下。
 
    ```text
@@ -21,7 +21,8 @@ v0.2.2 修复了 Atmosphère 版本查询失败导致的 MV/MZ 启动中断，�
        ├── nx.rpg.nro              # 统一前端
        ├── cores/
        │   ├── easyrpg.nro         # RM2k / RM2k3 核心
-       │   ├── nxjs-mvz.nro        # RM MV / MZ 核心
+       │   ├── jsc-mvz.nro         # 主分支 MV / MZ 默认核心
+       │   ├── nxjs-mvz.nro        # V8 回退核心
        │   └── mkxp-z.nro          # RM XP / VX / VXAce 核心
        ├── games/                  # 游戏文件夹与待安装的 ZIP、RAR、7Z
        ├── rtp/{rm2000,rm2003,rmxp,rmvx,rmvxa}/   # 可选：共享 RTP 池
@@ -108,9 +109,9 @@ MV/MZ 支持单指点击、拖动和双指轻触取消。对于支持的纵向�
 
 ## ✨ 特性
 
-- **7 代引擎全覆盖** —— 2k/2k3 走 LCF 事件解释器，XP/VX/VX Ace 跑真实 Ruby MRI 3.1 (RGSS 1/2/3)，MV/MZ 跑真 V8 + PixiJS，均为原生 Switch 交叉编译，非模拟器。
+- **7 代引擎全覆盖** —— 2k/2k3 走 LCF 事件解释器，XP/VX/VX Ace 跑真实 Ruby MRI 3.1 (RGSS 1/2/3)，MV/MZ 默认使用 JavaScriptCore + PixiJS，均为原生 Switch 交叉编译，非模拟器。
 - **统一前端** —— 顶部提供游戏库、搜索、导入游戏和设置。游戏库突出标题和引擎标签，提供最近游玩、收藏与引擎筛选。游戏详情显示累计游玩时长、游戏目录及独立存档路径。
-- **进程级隔离** —— 三个核心各自运行于独立 `.nro` 进程。退出时经 `envSetNextLoad` 返回启动器，并恢复上次游戏的焦点。
+- **进程级隔离** —— 各核心分别运行于独立 `.nro` 进程。退出时经 `envSetNextLoad` 返回启动器，并恢复上次游戏的焦点。
 - **存档完全隔离** —— 所有代际的存档统一重定向到 `saves/<game_id>/`（RGSS `Save*.rxdata` / MV/MZ `localStorage` + `save/` 均含 Copy-on-Write 旧档回退），游戏目录运行期严格只读。
 - **exFAT/FAT32 防损** —— 全部配置、缓存、清单与存档走 `<file>.tmp` → fflush → fsync → rename 原子写入；降低意外断电时的损坏风险。
 - **按需 CPU 调频** —— 全局默认「跟随系统」，CPU 频率由系统管理，也可指定 1020/1581/1785 MHz。单游戏选「继承全局」会采用全局档位，选「跟随系统」则让系统管理该游戏的 CPU 频率。
@@ -123,8 +124,12 @@ MV/MZ 支持单指点击、拖动和双指轻触取消。对于支持的纵向�
 | :--- | :--- | :--- | :--- | :--- |
 | **RM 2000 / 2003** | LCF 事件解释器 | `cores/easyrpg.nro` | [EasyRPG/Player](https://github.com/EasyRPG/Player) `79bf7b00` (GPL-3.0) | EGL/OpenGL + `libnx` `audout` |
 | **RM XP / VX / VX Ace** | Ruby MRI 3.1 (RGSS 1/2/3) | `cores/mkxp-z.nro` | [mkxp-z/mkxp-z](https://github.com/mkxp-z/mkxp-z) `a8f9d9ee` (GPL-2.0) | SDL2 + GLES2 + OpenAL Soft + PhysFS |
-| **RM MV** | JS / PixiJS v4 | `cores/nxjs-mvz.nro` | [TooTallNate/nx.js](https://github.com/TooTallNate/nx.js) `1f0e898b` (MIT) | V8 + libnx 离线循环 + CPU Skia / GLES3 WebGL2 + FFmpeg `audren` |
-| **RM MZ** | JS / PixiJS v5 + Effekseer WASM | `cores/nxjs-mvz.nro` | 同上 | 同上 + Application 模式 V8 WASM JIT |
+| **RM MV** | JS / PixiJS v4 | `cores/jsc-mvz.nro` | JavaScriptCore 2.52.6 | LLInt、CPU Skia、GLES3 |
+| **RM MZ** | JS / PixiJS v5 + Effekseer WASM | `cores/jsc-mvz.nro` | 同上 | wasm3 解释器，支持部分 WASM 功能 |
+
+**主分支**默认用 [JavaScriptCore](cores/jsc-mvz/README.md) 运行 MV/MZ，请配套更新启动器和核心。已发布的 v0.2.2 仍使用 V8。如果某款游戏依赖暂不支持的 WASM 或插件，可在游戏详情的兼容性设置中选择 `nxjs-mvz`。已明确选择的核心和存档目录保持不变，旧游戏库缓存不会覆盖新默认值。
+
+JSC 关闭 JIT，支持长音频后台解码，并使用游戏自己的解码器校验加速压缩的旧版存档。电脑上已进入 MV 地图，并在模拟 MZ 场景初始化 Effekseer。真实 MZ 游戏、实际特效和启动器完整往返仍待真机验证。
 
 MV/MZ 从 SD 卡加载资源。依赖远程 HTTP、WebSocket 或 Switch 用户账户的插件超出离线核心的支持范围。覆盖隔离存档时，核心会先保留旧文件，访问时可恢复中断的替换。
 
@@ -136,7 +141,7 @@ MV/MZ 从 SD 卡加载资源。依赖远程 HTTP、WebSocket 或 Switch 用户�
 
 如需摇杆分档，在全局或单游戏配置中设置 `input.analogDash` 为 `true`，默认关闭。旧启动器可将 `{"schemaVersion":1,"input":{"analogDash":true}}` 合并到 `<id>.keys.json`，保留已有按键。标准 MV/MZ 游戏中，左摇杆轻推走路，推到 80% 冲刺，回落到 70% 以下恢复走路。十字键和手动 Shift 仍遵循游戏设置。游戏可以禁止冲刺或自定义移动规则。
 
-开启 FPS 时，MV/MZ 会额外显示 `H`（原生堆已用）、`I`（解码图片）和 `A`（解码音频），单位为 MiB，三者有重叠。系统可能在游戏启动前预留整个堆。调试日志会标明堆由加载器管理还是可以按需扩容。
+开启 FPS 时，V8 回退核心 会额外显示 `H`（原生堆已用）、`I`（解码图片）和 `A`（解码音频），单位为 MiB，三者有重叠。系统可能在游戏启动前预留整个堆。调试日志会标明堆由加载器管理还是可以按需扩容。
 
 七代引擎均可按 **Y → 游戏详情 → 兼容性报告** 查看检测时间、依赖和风险。按 **X / 重新检测** 可跳过单游戏缓存。只有已知启动阻塞会弹出兼容提醒，默认取消，可选「仍要启动」。可选功能受限、缺少共享 RTP 或检测不完整不打断启动。核心程序、必要入口文件及内存模式仍按原有安全条件检查。
 
@@ -160,7 +165,7 @@ XP、VX、VX Ace 的共享 RTP 分别放在 `switch/nx.rpg/rtp/` 下的 `rmxp`�
 
 MV/MZ 会将图片菜单鼠标事件和触摸手势传递给游戏画布、文档和窗口。游戏日志会限量记录 `[INPUT]` 手柄识别、触摸坐标和图片按钮命中情况。`[IO]` 分开记录排队时间与提交到回调的耗时，后者包含等待主线程的时间。较大的公共事件数据库可在插件启动时预读。
 
-三个核心会在启动约 5 秒后向对应游戏日志写入第一条 `[PERF]`，之后约每分钟记录一次。关闭帧率显示也会记录。MV/MZ 还会列出图片、画布和已解码音频的占用。这些数据与堆内存有重叠，不能直接相加。MV 会推迟加载菜单暂时用不到的图片。如果背景音乐解码失败，且游戏仍要求播放同一首曲子，核心会重试一次。实际表现取决于游戏和插件。
+EasyRPG、mkxp-z 和 V8 回退核心会在启动约 5 秒后向对应游戏日志写入第一条 `[PERF]`，之后约每分钟记录一次。关闭帧率显示也会记录。V8 回退核心还会列出图片、画布和已解码音频的占用。这些数据与堆内存有重叠，不能直接相加。MV 会推迟加载菜单暂时用不到的图片。如果背景音乐解码失败，且游戏仍要求播放同一首曲子，核心会重试一次。实际表现取决于游戏和插件。
 
 MV/MZ 会暂存最近的插件控制台输出，在需要显示控制台或出现未捕获异常时才创建终端画面。本地图片可直接交给原生解码器。图片和画布占用增加时，MV 会自动缩小备用图片缓存。
 
@@ -184,14 +189,18 @@ ctest --test-dir build/host-tests --output-on-failure
 docker run --rm -v "$(pwd):/work" -w /work devkitpro/devkita64:latest \
   bash scripts/build-launcher-switch.sh
 
-# 5. 构建三个核心
+# 5. 构建三个上游核心，包括 V8 回退版
 docker run --rm -v "$(pwd):/work" -w /work --dns 223.5.5.5 nxrpg-devkita64:latest \
   bash -c "bash scripts/build-easyrpg-switch.sh && bash scripts/build-mkxp-z-switch.sh"
 docker run --rm -v "$(pwd):/work" -w /work --dns 223.5.5.5 nxrpg-nxjs-build:latest \
   bash -c "bash scripts/build-nxjs-mvz-switch.sh"
+
+# 6. 按下方说明准备 JSC 和完整 ICU，安装共享脚本依赖后构建默认核心
+pnpm --dir cores/nxjs-mvz install --frozen-lockfile
+make core-jsc-mvz
 ```
 
-宿主机测试需要 liblzma、bzip2、minizip 与 zlib 的开发包。CMake 会下载并校验 libarchive 3.8.9。启动器可独立构建。核心脚本从干净的上游树按序重放补丁队列。NRO 写入 `sdcard/switch/nx.rpg/` 中对应位置。CI 按路径构建各目标，`v*` 标签触发完整构建与发布包生成。[构建与 CI](docs/BUILD_AND_CI.md)
+宿主机测试需要 liblzma、bzip2、minizip 与 zlib 开发包。启动器可独立构建。默认核心按 [Horizon 移植说明](cores/jsc-mvz/toolchain/horizon/README.md) 准备依赖，产物为 `build/switch-jsc-launch/jsc-mvz.nro`。不要混用旧版同名 V8 过渡程序。可在 GitHub Actions 手动运行 [JSC 构建](.github/workflows/build-jsc-switch.yml)。详见[构建与 CI](docs/BUILD_AND_CI.md)。
 
 ## 📚 文档
 
@@ -215,4 +224,4 @@ docker run --rm -v "$(pwd):/work" -w /work --dns 223.5.5.5 nxrpg-nxjs-build:late
 ## 📄 许可证
 
 - 本仓库自有代码（`common/`、`launcher/`、`cores/nxjs-mvz/shim/`、`scripts/`、文档与 Schema）采用 **[MIT License](LICENSE)**。
-- 三个运行核心分别打包为独立的 `.nro`，不合并到启动器中，严格遵循各自许可证：EasyRPG Player **GPL-3.0**、mkxp-z **GPL-2.0**、nx.js **MIT**；详见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。
+- 四个运行核心分别打包为独立的 `.nro`，不合并到启动器中，严格遵循各自许可证：EasyRPG Player **GPL-3.0**、mkxp-z **GPL-2.0**、JavaScriptCore（按源文件许可）、nx.js **MIT**；详见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。

@@ -105,13 +105,23 @@ int main() {
   })");
   LaunchManifest m2 = ConfigMerger::build_launch_manifest(game, global_cfg, mv_cfg, "sess-43");
   NXRPG_CHECK(m2.game.engine == EngineKind::Rmmz);
-  NXRPG_CHECK(m2.game.core == CoreKind::NxjsMvz);
-  NXRPG_CHECK(m2.core_options.mvz.runtime == "nxjs-mvz");
+  NXRPG_CHECK(m2.game.core == CoreKind::JscMvz);
+  NXRPG_CHECK(m2.core_options.mvz.runtime == "jsc-mvz");
   NXRPG_CHECK(m2.core_options.mvz.gfx_backend == "auto");
   NXRPG_CHECK(m2.runtime.rgss_version == 0);
   NXRPG_CHECK(m2.runtime.cpu_profile == CpuProfile::Boost1581);
 
-  // Verify mvzOptions.runtime="jsc-mvz" switches core to CoreKind::JscMvz and round-trips gfxBackend
+  auto stale = game;
+  stale.engine = EngineKind::Rmmv;
+  stale.core = CoreKind::NxjsMvz;
+  nxrpg::test::write_bytes(mv_cfg, R"({"mvzOptions":{"runtime":"inherit"}})");
+  auto current = ConfigMerger::build_launch_manifest(stale, global_cfg, mv_cfg, "default");
+  NXRPG_CHECK(current.game.core == CoreKind::JscMvz);
+  nxrpg::test::write_bytes(mv_cfg, R"({"mvzOptions":{"runtime":"nxjs-mvz"}})");
+  auto v8Override = ConfigMerger::build_launch_manifest(stale, global_cfg, mv_cfg, "v8Override");
+  NXRPG_CHECK(v8Override.game.core == CoreKind::NxjsMvz && v8Override.core_options.mvz.runtime == "nxjs-mvz");
+  NXRPG_CHECK(v8Override.game.save_path == current.game.save_path && v8Override.game.id == current.game.id);
+  // Explicit JSC and gfxBackend must survive serialization.
   const auto jsc_cfg = root.path() / "games/jsc-mvz.json";
   nxrpg::test::write_bytes(jsc_cfg, R"({
     "schemaVersion": 1,

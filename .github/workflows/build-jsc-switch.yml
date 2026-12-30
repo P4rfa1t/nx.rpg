@@ -1,0 +1,63 @@
+name: Build JSC Switch core
+on: [workflow_call, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    container:
+      image: ghcr.io/tootallnate/pacman-packages@sha256:92880d77878639768fe3696800104d68de1dfec65802bf7915689dd7bd718e53
+      options: --user root
+    defaults:
+      run:
+        shell: bash
+    env:
+      NXRPG_ICU_ROOT: /tmp/icu-full
+      WEBKIT_SRC: /tmp/webkit
+      NXRPG_JSC_BUILD_DIR: /tmp/jsc-build
+      CMAKE_BUILD_PARALLEL_LEVEL: '2'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Prepare pinned interpreter sources
+        run: |
+          set -euo pipefail
+          sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources
+          apt-get update -qq
+          apt-get install --no-install-recommends -y bison flex gperf
+          mkdir /tmp/jsc-archives "$WEBKIT_SRC"
+          cd /tmp/jsc-archives
+          curl -fsSL --retry 3 https://webkitgtk.org/releases/webkitgtk-2.52.6.tar.xz -o webkitgtk-2.52.6.tar.xz
+          echo '179a2ea3f8f6edd4be7f31fdc55afc57bd0729f1fba648c61d4181539ac116fc  webkitgtk-2.52.6.tar.xz' | sha256sum -c -
+          tar -xf webkitgtk-2.52.6.tar.xz --strip-components=1 -C "$WEBKIT_SRC"
+          curl -fsSL --retry 3 https://github.com/unicode-org/icu/releases/download/release-78.3/icu4c-78.3-sources.tgz -o icu4c-78.3-sources.tgz
+      - name: Cross-compile ICU and JavaScriptCore without JIT
+        run: |
+          set -euo pipefail
+          bash cores/jsc-mvz/toolchain/horizon/build-icu.sh /tmp/jsc-archives/icu4c-78.3-sources.tgz
+          bash cores/jsc-mvz/toolchain/build-jsc-switch.sh
+      - name: Bundle shim and link launcher-facing interpreter
+        run: |
+          set -euo pipefail
+          npm install -g pnpm@9
+          pnpm --dir cores/nxjs-mvz install --frozen-lockfile
+          bash scripts/build-jsc-mvz-switch.sh
+          grep -aqF 'nx.rpg JSC LLInt runtime v1' build/switch-jsc-launch/jsc-mvz.nro
+          grep -aqF '__nxrpg_wasm3_instantiate' build/switch-jsc-launch/jsc-mvz.nro
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jsc-mvz-core
+          path: build/switch-jsc-launch/jsc-mvz.nro
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: jsc-sources
+          path: /tmp/jsc-archives/
+          if-no-files-found: error
+          retention-days: 1

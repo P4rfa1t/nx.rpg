@@ -251,6 +251,10 @@ LaunchManifest ConfigMerger::build_launch_manifest(
     }
   }
 
+  // Library entries cache detection, not the user's runtime selection. Never
+  // let a pre-migration cache silently pin the V8 core on inherited settings.
+  if (m.game.engine == EngineKind::Rmmv || m.game.engine == EngineKind::Rmmz)
+    m.game.core = m.core_options.mvz.runtime == "nxjs-mvz" ? CoreKind::NxjsMvz : CoreKind::JscMvz;
   return m;
 }
 

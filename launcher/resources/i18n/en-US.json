@@ -208,7 +208,7 @@
     "compatibility": "Compatibility",
     "save_failed": "Could not save game settings.",
     "mvz_runtime": "MV/MZ Core Runtime",
-    "runtime_default": "Default (nxjs-mvz)",
+    "runtime_default": "Default (jsc-mvz)",
     "mv_renderer": "MV Renderer",
     "renderer_auto": "Automatic",
     "mv_renderer_hint": "Automatic is recommended. Try Canvas2D to diagnose a black screen; some plugins need WebGL2. Explicit WebGL2 requires full memory. Changes apply on the next launch.",

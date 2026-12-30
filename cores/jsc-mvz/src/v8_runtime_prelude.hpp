@@ -480,7 +480,7 @@ inline constexpr const char* kWebGameRuntimePrelude = R"JS(
       else if (arguments.length === 5) { dx = +a; dy = +b; dW = +c; dH = +d; }
       else if (arguments.length >= 9) { sx = +a; sy = +b; sW = +c; sH = +d; dx = +e; dy = +f; dW = +h; dH = +i; }
       g.__nx_c2d_draw_image(this.canvas.__canvasId, src, sx, sy, sW, sH, dx, dy, dW, dH,
-        +this.globalAlpha, String(this.globalCompositeOperation));
+        +this.globalAlpha, String(this.globalCompositeOperation), this.imageSmoothingEnabled);
     }
     measureText(text) {
       return g.__nx_c2d_measure_text(String(text ?? ''), String(this.font));
@@ -626,6 +626,7 @@ inline constexpr const char* kWebGameRuntimePrelude = R"JS(
     }
     setPosition(x) { this.pan.value = Math.max(-1, Math.min(1, Number(x) || 0)); }
   }
+  const streamNodes = new Set();
   class AudioBufferSourceNode extends AudioNode {
     constructor(ctx) {
       super(ctx);
@@ -653,17 +654,22 @@ inline constexpr const char* kWebGameRuntimePrelude = R"JS(
     _syncVoice() {
       if (!this._voiceId) return;
       const [vol, pan] = this._computeGainPan();
-      g.__nx_audio_update(this._voiceId, vol, this.playbackRate.value, pan);
+      if (g.__nxJscRuntime) g.__nx_audio_update(this._voiceId, vol, this.playbackRate.value, pan,
+        !!this.loop, Number(this.loopStart) || 0, Number(this.loopEnd) || 0);
+      else g.__nx_audio_update(this._voiceId, vol, this.playbackRate.value, pan);
     }
     start(when = 0, offset = 0) {
       if (!this.buffer || !this.buffer.__bufId) return;
       const [vol, pan] = this._computeGainPan();
+      if (streamNodes.has(this)) throw Error('Stream already started');
       this._voiceId = g.__nx_audio_play(
         this.buffer.__bufId, vol, this.playbackRate.value, pan,
         !!this.loop, Number(this.loopStart) || 0, Number(this.loopEnd) || 0, Number(offset) || 0);
+      if (this._voiceId && g.__nx_stream_playing && this.buffer.__bufId.stream) streamNodes.add(this);
     }
     stop() {
       if (this._voiceId) {
+        streamNodes.delete(this);
         g.__nx_audio_stop(this._voiceId);
         this._voiceId = 0;
         this.onended?.();
@@ -711,6 +717,11 @@ inline constexpr const char* kWebGameRuntimePrelude = R"JS(
   let prevTouchCount = 0;
   let prevTouchX0 = 0, prevTouchY0 = 0;
   g.__nx_tick = function (nowMs, btnMask, lx, ly, touchCount, tx0, ty0, tx1, ty1) {
+    if (streamNodes.size) {
+      for (const node of Array.from(streamNodes)) {
+        if (!g.__nx_stream_playing(node._voiceId)) node.stop();
+      }
+    }
     // 1. Update Web Gamepad state from libnx HidNpadButton bits:
     // Switch bit layout: A=0, B=1, X=2, Y=3, LStick=4, RStick=5, L=6, R=7, ZL=8, ZR=9, Plus=10, Minus=11, Left=12, Up=13, Right=14, Down=15
     const b = btnMask >>> 0;

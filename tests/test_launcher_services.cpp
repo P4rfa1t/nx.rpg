@@ -219,6 +219,8 @@ int main() {
 
     // Create dummy core NROs
     nxrpg::test::write_bytes(sd / "cores/nxjs-mvz.nro", "NRO0");
+    NXRPG_CHECK(CoreDispatcher::precheck(mv_game, MemoryExecutionMode::ApplicationFullRam, sd).status == LaunchPrecheckStatus::ErrorCoreNroMissing);
+    nxrpg::test::write_bytes(sd / "cores/jsc-mvz.nro", "NRO0");
     nxrpg::test::write_bytes(sd / "cores/easyrpg.nro", "NRO0");
 
     const auto applet = MemoryExecutionMode::AppletRestrictedRam;
@@ -226,12 +228,12 @@ int main() {
     const auto ready = LaunchPrecheckStatus::Ready;
     const auto requires_full = LaunchPrecheckStatus::ErrorFullMemoryRequired;
 
-    // MV can use the Canvas2D path unless the game explicitly requests WebGL2.
-    NXRPG_CHECK(CoreDispatcher::precheck(mv_game, applet, sd).status == ready);
+    // JSC requires full memory even with Canvas2D.
+    NXRPG_CHECK(CoreDispatcher::precheck(mv_game, applet, sd).status == requires_full);
     auto mv_cfg = ConfigService::load_per_game(sd, mv_game.id);
     mv_cfg.mvz_renderer = "canvas2d";
     NXRPG_CHECK(ConfigService::save_per_game(sd, mv_game.id, mv_cfg));
-    NXRPG_CHECK(CoreDispatcher::precheck(mv_game, applet, sd).status == ready);
+    NXRPG_CHECK(CoreDispatcher::precheck(mv_game, applet, sd).status == requires_full);
     mv_cfg.mvz_renderer = "webgl2";
     NXRPG_CHECK(ConfigService::save_per_game(sd, mv_game.id, mv_cfg));
     NXRPG_CHECK(CoreDispatcher::precheck(mv_game, applet, sd).status == requires_full);
@@ -249,7 +251,7 @@ int main() {
       NXRPG_CHECK(CoreDispatcher::precheck(*mz_game, full, sd).status == ready);
       NXRPG_CHECK(CoreDispatcher::dispatch(*mz_game, sd, false));
       auto mz_manifest = LaunchManifest::load_from_file(sd / "runtime/launch.json");
-      NXRPG_CHECK(mz_manifest && mz_manifest->game.engine == EngineKind::Rmmz);
+      NXRPG_CHECK(mz_manifest && mz_manifest->game.engine == EngineKind::Rmmz && mz_manifest->game.core == CoreKind::JscMvz);
     }
 
     nxrpg::test::write_bytes(sd / "cores/mkxp-z.nro", "NRO0");
@@ -303,7 +305,7 @@ int main() {
     NXRPG_CHECK(manifest.has_value());
     if (manifest) {
       NXRPG_CHECK(manifest->game.id == mv_game.id);
-      NXRPG_CHECK(manifest->game.core == CoreKind::NxjsMvz);
+      NXRPG_CHECK(manifest->game.core == CoreKind::JscMvz);
       NXRPG_CHECK(manifest->runtime.cpu_profile == CpuProfile::Boost1581);
       // Per-game run log contract: logPath points into logs/games/<id>.log
       NXRPG_CHECK(manifest->log_path == (sd / "logs/games" / (mv_game.id + ".log")).generic_string() ||
@@ -382,6 +384,7 @@ int main() {
     const std::string old_error = "[nx.rpg][FATAL][core=mkxp-z][game=old][code=SCRIPT_ERR] old\n";
     for (const char* banner : {"---- mkxp-z session start (game=new) ----",
                                "[nx.rpg] easyrpg session start game=new",
+                               "[INFO] jsc-mvz session start game=new engine=rmmz",
                                "[2026-12-11T21:18:05.526Z] [INFO] nxjs-mvz session start game=new engine=rmmv"}) {
       nxrpg::test::write_bytes(history, old_error + banner + "\nRTP missing" + std::string(455, '\0') + "\r\nOK\n");
       const auto current = EnvironmentDoctor::inspect_last_run_log(history, 2);
@@ -392,6 +395,10 @@ int main() {
     const auto legacy = EnvironmentDoctor::inspect_last_run_log(history, 0);
     NXRPG_CHECK(legacy.has_fatal && legacy.fatal_game == "new" && legacy.fatal_code == "JS_ERR");
     NXRPG_CHECK(legacy.fatal_message == "error [map]" && legacy.tail_lines.empty());
+
+    nxrpg::test::write_bytes(history, "[FATAL][core=jsc-mvz][game=new][code=JS_ERR] fixture error\n");
+    const auto jsc_log = EnvironmentDoctor::inspect_last_run_log(history, 0);
+    NXRPG_CHECK(jsc_log.has_fatal && jsc_log.fatal_core == "jsc-mvz" && jsc_log.fatal_message == "fixture error");
 
     // list_game_logs / most_recent_game_log on the per-game logs dir
     auto logs = EnvironmentDoctor::list_game_logs(sd / "logs/games");

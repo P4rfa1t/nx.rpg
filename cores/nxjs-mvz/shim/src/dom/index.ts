@@ -53,6 +53,7 @@ export class DomShimControllerImpl implements DomShimController {
   }
   onFontsChanged?: () => void;
   onMvCoreReady?: () => void;
+  onMvWindowsReady?: () => void;
   onImageReady?: (ms: number, shared: boolean, image: object) => void;
   onUpload?: (duration: number, direct: boolean, imageStatus?: number, bytes?: number) => void;
   private readonly vfs: CaseInsensitiveVfsImpl;
@@ -1741,6 +1742,7 @@ export class DomShimControllerImpl implements DomShimController {
         if (g.document) g.document.currentScript = null;
       }
       if (/(?:^|\/)rpg_core\.js$/i.test(scriptRel)) this.onMvCoreReady?.();
+      if (/(?:^|\/)rpg_windows\.js$/i.test(scriptRel)) this.onMvWindowsReady?.();
       // Dynamic scripts with async=false must run before the page load handler.
       await new Promise<void>((resolve) => queueMicrotask(resolve));
     }

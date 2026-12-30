@@ -6,12 +6,13 @@ Repository guidance for AI coding agents and human contributors working on **nx.
 
 ## 1. Project overview and entry points
 
-- **Current Status**: `v0.2.2` release baseline. Start with [the maintainer handoff](docs/HANDOFF.md). The older LVGL handoff documents a historical test build, not the current release.
+- **Current Status**: `v0.2.2` release baseline. Main defaults to JavaScriptCore for MV/MZ and retains the per-game V8 fallback. Start with [the maintainer handoff](docs/HANDOFF.md). The older LVGL handoff documents a historical test build, not the current release.
 - **Target Platform**: Nintendo Switch (`Horizon OS` / `libnx` / `devkitA64`, `aarch64-none-elf`).
 - **Unified Frontend (`nx.rpg.nro`)**: **C++20 + LVGL 9.6.0** with a libnx framebuffer (`launcher/`), TitleID `016e787270670000`. The library and game cores require full-memory mode. Album mode offers only guidance, explicit shortcut creation and exit; the optional HOME shortcut has its own TitleID `056e787270670000`. The library uses incremental metadata caching in `cache/library.json`. `NXRPG_DESKTOP_PREVIEW` enables the legacy Borealis desktop target, not the production UI. Use `NXRPG_TEST_LVGL_HOME=ON` for the real LVGL views.
+- **Default MV/MZ core**: `cores/jsc-mvz.nro` uses WebKitGTK 2.52.6 LLInt with JIT off, full ICU 78.3, wasm3 and the shared shim. See [Horizon setup](cores/jsc-mvz/toolchain/horizon/README.md). `make core-jsc-mvz` builds into `build/switch-jsc-launch/`. Preserve explicit `nxjs-mvz` choices and existing save IDs.
 - **Three Pinned Upstream Cores** (locked in `third_party/upstreams.lock.json`, checkouts gitignored):
   1. **EasyRPG Player** (`EasyRPG/Player` @ `79bf7b00...`, C++ / CMake `switch-release` / EGL+`glad` + `libnx` `audout` / GPL-3.0) → RM 2000 (`rm2k`) & RM 2003 (`rm2k3`) → `cores/easyrpg.nro`
-  2. **nx.js** (`TooTallNate/nx.js` @ `1f0e898b...`, `switch-v8 >= 15.0.243-9` + Skia GPU + GLES3 WebGL2 + FFmpeg `audren` + WASM / MIT) → RM MV (`rmmv`) & RM MZ (`rmmz`) → `cores/nxjs-mvz.nro`
+  2. **nx.js** (`TooTallNate/nx.js` @ `1f0e898b...`, `switch-v8 >= 15.0.243-9` + Skia GPU + GLES3 WebGL2 + FFmpeg `audren` + WASM / MIT) → RM MV (`rmmv`) & RM MZ (`rmmz`) → `cores/nxjs-mvz.nro` (fallback)
   3. **mkxp-z** (`mkxp-z/mkxp-z` @ `a8f9d9ee...`, Meson `>= 1.4.0` + static Ruby MRI 3.1 + SDL2 + Mesa GLES2 + OpenAL Soft + PhysFS / GPL-2.0) → RM XP (`rmxp`), VX (`rmvx`), VX Ace (`rmvxa`) → `cores/mkxp-z.nro`
 
 ### Documentation and contribution policy
@@ -35,7 +36,7 @@ Read the engineering specs before implementing features:
 
 1. **Strict Multi-NRO Isolation (`envSetNextLoad`)**
    - **Never** statically or dynamically link `EasyRPG/Player` (GPL-3.0) and `mkxp-z` (GPL-2.0) into one binary, nor merge the runtimes into `nx.rpg.nro`.
-   - **Critical `nx.js` `argv` Rule**: `TooTallNate/nx.js` interprets `Switch.argv[1]` as the JS entrypoint path override! `Chainloader` MUST pass `--nxrpg-manifest <path>` ONLY to `easyrpg.nro` and `mkxp-z.nro`, and pass **no `argv[1]`** to `nxjs-mvz.nro` (whose embedded `romfs:/main.js` reads `sdmc:/switch/nx.rpg/runtime/launch.json` directly).
+   - **Critical `nx.js` `argv` Rule**: `TooTallNate/nx.js` interprets `Switch.argv[1]` as the JS entrypoint path override! `Chainloader` MUST pass `--nxrpg-manifest <path>` to `jsc-mvz.nro`, `easyrpg.nro` and `mkxp-z.nro`, and pass **no `argv[1]`** to `nxjs-mvz.nro` (whose embedded `romfs:/main.js` reads `sdmc:/switch/nx.rpg/runtime/launch.json` directly).
    - **`nxjs-mvz` Packaging & Storage Rules**: Always package `nxjs-mvz.nro` with `NXJS_FAT=1` (`--fat`) and `"userAccountSaveDataSize": 0` in NACP so `nx.js` never pops up the Horizon Account Selector or writes to Switch NAND instead of `sdmc:/switch/nx.rpg/saves/<id>/`.
    - **EasyRPG Custom RTP Caveat**: Upstream `EasyRPG/Player` `src/filefinder_rtp.cpp` returns early under `#ifdef PLAYER_NINTENDO` before applying `--rtp-path`; keep `0002-switch-enable-custom-rtp-path.patch` active so shared `rtp/rm2000` and `rtp/rm2003` work on Switch.
    - **`mkxp-z` Built-ins & Save Isolation**: Reuse `mkxp-z`'s built-in `pathCache: true`, `Config::execName`, and CC0 `scripts/preload/win32_wrap.rb`; isolate RGSS `Save*.rxdata/rvdata(2)` writes via `cores/mkxp-z/preload/00_nxrpg_save_redirect.rb`.
@@ -64,6 +65,7 @@ nx.rpg/
 ├── launcher/                # C++20 + LVGL Switch frontend and shared services
 ├── cores/
 │   ├── easyrpg/             # cmake/ flags & patches/SERIES
+│   ├── jsc-mvz/               # JavaScriptCore, Horizon patches, canvas, GL, audio and wasm3
 │   ├── nxjs-mvz/            # package.json (--fat), tsconfig.json, shim/src/**, patches/SERIES
 │   └── mkxp-z/              # cross/switch-aarch64.ini, ruby-switch/, preload/*.rb, patches/SERIES
 ├── sdcard/switch/nx.rpg/    # Target Switch SD card layout & example configs

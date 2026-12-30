@@ -110,3 +110,45 @@ it('materializes empty cursors only for readers and restores nonempty selections
   expect(b._windowCursorSprite.bitmap?.w).toBe(30);
   expect(allocations).toBe(2);
 });
+
+it('evicts only a replaced JSC menu GPU upload, keeping retained bitmaps readable', () => {
+  class Sprite { get bitmap() { return null; } set bitmap(_v: any) {} }
+  class Base { initialize() {} }
+  class Command extends Base {}
+  class MenuCommand extends Command {}
+  class Menu {}
+  const renderer: any = { CONTEXT_UID: 2 };
+  const released: any[] = [];
+  const managed: any[] = [];
+  renderer.textureManager = { renderer, _managedTextures: managed,
+    destroyTexture(t: any) { released.push(t); managed.splice(managed.indexOf(t), 1); } };
+  const g: any = { Window: {prototype:{updateTransform(){}}}, Window_Base: Base, Sprite,
+    Scene_Map: class {}, Scene_MenuBase: Menu, SceneManager: {_scene:new Menu()},
+    Window_Command: Command, Window_MenuCommand: MenuCommand, Graphics:{_renderer:renderer},
+    __nxJscRuntime:true, __nxCanvasSource:'outer' };
+  class Bitmap {
+    __canvas = {pixel:42};
+    __baseTexture = {source:this.__canvas, _glTextures:{2:{}}};
+    source = g.__nxCanvasSource;
+    constructor() { managed.push(this.__baseTexture); }
+  }
+  const cmd: any = Command.prototype;
+  cmd.refresh = Function('return function(){this.clearCommandList();this.makeCommandList();this.createContents();Window_Selectable.prototype.refresh.call(this);}')();
+  cmd.createContents = Function('Bitmap', 'return function(){this.contents=new Bitmap(this.contentsWidth(),this.contentsHeight());this.resetFontSettings();}')(Bitmap);
+  new WindowSkins().install(g);
+  const win: any = Object.assign(new MenuCommand(), { contentsWidth:()=>204, contentsHeight:()=>484, resetFontSettings(){} });
+  win.createContents();
+  const old=win.contents;
+  expect(old.source).toBe('MenuCommand');
+  for (let n=0;n<120;n++) win.createContents();
+  expect(released.length).toBe(120);
+  expect(managed.length).toBe(1);
+  expect(old.__canvas.pixel).toBe(42);
+  expect(win.contents).not.toBe(old);
+  win.contents = new Bitmap(); // plugin replacement
+  win.createContents();
+  g.__nxJscRuntime=false;
+  win.createContents();
+  expect(released.length).toBe(120);
+  expect(g.__nxCanvasSource).toBe('outer');
+});

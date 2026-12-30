@@ -235,6 +235,22 @@ bool IsolatedPixelPool::owns(const void* ptr) const noexcept {
   return byte_ptr >= base && byte_ptr < base + backing_.size();
 }
 
+PoolFreeBlocks IsolatedPixelPool::free_blocks() const noexcept {
+  std::lock_guard<std::mutex> lock(mu_);
+  PoolFreeBlocks out;
+  if (tlsf_handle_) {
+    tlsf_walk_pool(tlsf_get_pool(static_cast<tlsf_t>(tlsf_handle_)),
+      [](void*, size_t bytes, int used, void* user) {
+        if (used) return;
+        auto& info = *static_cast<PoolFreeBlocks*>(user);
+        ++info.blocks;
+        info.free_bytes += bytes;
+        if (bytes > info.largest_bytes) info.largest_bytes = bytes;
+      }, &out);
+  }
+  return out;
+}
+
 PoolStats IsolatedPixelPool::stats() const noexcept {
   std::lock_guard<std::mutex> lock(mu_);
   return stats_;

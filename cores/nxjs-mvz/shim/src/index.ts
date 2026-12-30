@@ -1,3 +1,4 @@
+import { installMvSaveCodec, installMvChildren, installMvSelection, installMvUpdates } from './perf/mv-updates';
 import { installResources } from './resources';
 import { installTilesetBarrier } from './tilesets';
 import { RpgmAssetDecryptorImpl } from './crypto/rpgm-decryptor';
@@ -94,7 +95,7 @@ export class MvzBootstrapImpl implements MvzBootstrap {
 
     // 0. Session banner in the shared run log (Diagnostics tab shows the tail)
     if (manifest.logPath) {
-      appendRunLog(this.fs, manifest.logPath, `[INFO] nxjs-mvz session start game=${manifest.game.id} engine=${manifest.game.engine}`);
+      appendRunLog(this.fs, manifest.logPath, `[INFO] ${manifest.game.core} session start game=${manifest.game.id} engine=${manifest.game.engine}`);
     }
 
     // 1. Configure the native HUD and clocks before loading game scripts.
@@ -105,7 +106,17 @@ export class MvzBootstrapImpl implements MvzBootstrap {
       if (manifest.logPath) appendRunLog(this.fs, manifest.logPath, line);
     });
     this.vfs.onRead = (ms, background) => this.perf.recordRead(ms, background);
-    if (manifest.game.engine === 'rmmv') this.dom.onMvCoreReady = () => this.perf.mv.installBlit(g);
+    if (manifest.game.engine === 'rmmv') this.dom.onMvCoreReady = () => {
+      if (g.__nxJscRuntime === true) {
+        installMvSaveCodec(g);
+        installMvChildren(g);
+        this.perf.mv.installRender(g, true);
+      }
+      this.perf.mv.installBlit(g);
+    };
+    if (manifest.game.engine === 'rmmv' && (globalThis as any).__nxJscRuntime === true) {
+      this.dom.onMvWindowsReady = () => installMvSelection(g);
+    }
     this.dom.onFontsChanged = () => this.perf.invalidateWidths();
     this.dom.onImageReady = (ms, shared, image) => {
       this.perf.recordImage(ms, shared);
@@ -199,7 +210,10 @@ export class MvzBootstrapImpl implements MvzBootstrap {
     }
     await this.dom.evaluateIndexHtmlScripts('index.html', () => {
       if (manifest.game.engine === 'rmmv') installTilesetBarrier(g);
-      if (manifest.game.engine === 'rmmv') this.perf.mv.install(g);
+      if (manifest.game.engine === 'rmmv') {
+        if (g.__nxJscRuntime === true) installMvUpdates(g);
+        this.perf.mv.install(g);
+      }
       this.perf.resources = installResources(g, manifest.game.engine === 'rmmv');
       if (manifest.game.engine === 'rmmv') {
         this.perf.skins.install(g);
@@ -225,7 +239,7 @@ export class MvzBootstrapImpl implements MvzBootstrap {
         const error = fatalError ?? this.dom.lastSceneError;
         if (error != null) {
           const msg = error instanceof Error ? error.message : String(error);
-          appendRunLog(this.fs, this.manifest.logPath, `[nx.rpg][FATAL][core=nxjs-mvz][game=${this.manifest.game.id}][code=JS_ERR] ${msg}`);
+          appendRunLog(this.fs, this.manifest.logPath, `[nx.rpg][FATAL][core=${this.manifest.game.core}][game=${this.manifest.game.id}][code=JS_ERR] ${msg}`);
         } else {
           appendRunLog(this.fs, this.manifest.logPath, `[INFO] clean exit game=${this.manifest.game.id}`);
         }

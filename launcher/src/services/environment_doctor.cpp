@@ -77,8 +77,9 @@ std::vector<DiagnosticItem> EnvironmentDoctor::run_all_checks(
     const char* filename;
     bool required_for_phase1;
   };
-  static constexpr std::array<CoreCheck, 3> kCores = {{
+  static constexpr std::array<CoreCheck, 4> kCores = {{
       {"Core: easyrpg", "easyrpg.nro", true},
+      {"Core: jsc-mvz", "jsc-mvz.nro", true},
       {"Core: nxjs-mvz", "nxjs-mvz.nro", false},
       {"Core: mkxp-z", "mkxp-z.nro", false},
   }};
@@ -260,13 +261,15 @@ LastRunLogSummary EnvironmentDoctor::inspect_last_run_log(
     // Older MV/MZ logs put an ISO timestamp in front of every record.
     if (record.size() >= 27 && record.front() == '[' && record[11] == 'T' &&
         record.substr(24, 3) == "Z] ") record.remove_prefix(27);
-    if (record.starts_with("[INFO] nxjs-mvz session start game=") ||
+    if (record.starts_with("[INFO] jsc-mvz session start game=") ||
+        record.starts_with("[INFO] nxjs-mvz session start game=") ||
         record.starts_with("---- mkxp-z session start (game=") ||
         record.starts_with("[nx.rpg] easyrpg session start game=")) {
       summary = {};
       summary.exists = true;
       lines.clear();
-    } else if (record.starts_with("[nx.rpg][FATAL]") || record.starts_with("[FATAL][core=nxjs-mvz]")) {
+    } else if (record.starts_with("[nx.rpg][FATAL]") || record.starts_with("[FATAL][core=nxjs-mvz]") ||
+               record.starts_with("[FATAL][core=jsc-mvz]")) {
       summary.has_fatal = true;
       summary.fatal_line = line;
       summary.fatal_core = extract_bracket_tag(record, "core");

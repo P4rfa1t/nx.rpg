@@ -160,7 +160,7 @@ std::vector<LibraryEntry> LibraryService::load_cached_entries() const {
     entry.game.id = *id;
     entry.game.title = *title;
     entry.game.engine = *eng;
-    entry.game.core = *core;
+    entry.game.core = is_mvz_core(core_for_engine(*eng)) ? core_for_engine(*eng) : *core;
     entry.game.game_path = *gp;
     entry.game.content_root = *cr;
     entry.game.exec_name = *ex;

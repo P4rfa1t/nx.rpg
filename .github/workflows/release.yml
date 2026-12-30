@@ -154,8 +154,14 @@ jobs:
           path: sdcard/switch/nx.rpg/cores/easyrpg.nro
           retention-days: 1
 
+  jsc-mvz:
+    name: jsc-mvz.nro (default MV / MZ)
+    uses: ./.github/workflows/build-jsc-switch.yml
+    permissions:
+      contents: read
+
   nxjs-mvz:
-    name: nxjs-mvz.nro (RM MV / MZ)
+    name: nxjs-mvz.nro (V8 fallback)
     runs-on: ubuntu-latest
     # switch-v8 + Skia toolchain lives in TooTallNate's pacman-packages image;
     # Node 22 + pnpm are layered on top at step 1.
@@ -222,7 +228,7 @@ jobs:
   package:
     name: Package the Switch install ZIP
     runs-on: ubuntu-latest
-    needs: [launcher, easyrpg, nxjs-mvz, mkxp-z]
+    needs: [launcher, easyrpg, jsc-mvz, nxjs-mvz, mkxp-z]
     steps:
       - uses: actions/checkout@v6
 
@@ -232,7 +238,7 @@ jobs:
           name: nx-rpg-launcher-nro
           path: pkg/switch/nx.rpg
 
-      - name: Download the three core NROs
+      - name: Download all four core NROs
         uses: actions/download-artifact@v8
         with:
           pattern: '*-core'
@@ -257,6 +263,12 @@ jobs:
           path: dist/nx.rpg-v*.zip
           if-no-files-found: error
 
+      - uses: actions/download-artifact@v8
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: jsc-sources
+          path: jsc-archives
+
       - name: Assemble GPL corresponding-source archive
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
@@ -265,7 +277,7 @@ jobs:
           mkdir -p third_party/mkxp-z/subprojects/packagecache
           RUBY_TARBALL=third_party/mkxp-z/subprojects/packagecache/ruby-3_1_3.tar.gz
           curl -fsSL https://github.com/ruby/ruby/archive/refs/tags/v3_1_3.tar.gz -o "$RUBY_TARBALL"
-          bash scripts/package-release-sources.sh "$GITHUB_REF_NAME"
+          NXRPG_JSC_ARCHIVES=jsc-archives bash scripts/package-release-sources.sh "$GITHUB_REF_NAME"
 
       - name: Verify bilingual release notes for this tag
         if: startsWith(github.ref, 'refs/tags/v')

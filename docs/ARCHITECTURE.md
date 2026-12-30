@@ -13,7 +13,7 @@
 
 ---
 
-## 2. LVGL 启动器与三个独立核心
+## 2. LVGL 启动器与四个独立核心
 
 Switch Homebrew 环境（Atmosphère `hbmenu` / `nro` loader）提供 `libnx` 标准接口 `envSetNextLoad(const char* path, const char* argv)`，允许当前 `.nro` 在退出后由 loader 立即加载下一个 `.nro`，且完全释放前一个进程的堆内存与 GPU 上下文。
 
@@ -33,7 +33,7 @@ Switch Homebrew 环境（Atmosphère `hbmenu` / `nro` loader）提供 `libnx` �
                            │ 调用 envSetNextLoad() 并退出释放全部 RAM/VRAM
                            ▼
 ┌────────────────────────────────────────────────────────┐
-│  Core NRO (easyrpg.nro / nxjs-mvz.nro / mkxp-z.nro)    │
+│  Core NRO (easyrpg / jsc-mvz / nxjs-mvz / mkxp-z)      │
 │  1. 读取 runtime/launch.json，按需应用 clkrst CPU 频率 │
 │  2. 只读访问游戏目录，挂载共享 RTP、字体与隔离存档目录 │
 │  3. 运行游戏主循环；监听游戏内退出或 L+R+PLUS 组合键   │
@@ -44,7 +44,7 @@ Switch Homebrew 环境（Atmosphère `hbmenu` / `nro` loader）提供 `libnx` �
              [返回 LVGL 游戏库并聚焦上次游玩的游戏]
 ```
 
-> **重要细节（`nx.js` 参数特殊性）**：`TooTallNate/nx.js` 会将 `Switch.argv[1]` 解析为入口 JS 脚本覆盖路径（而非普通参数标志）。因此 `Chainloader` 在跳转 `easyrpg.nro` 与 `mkxp-z.nro` 时传入 `--nxrpg-manifest <path>`，而在跳转自包含打包（`--fat`）的 `nxjs-mvz.nro` 时**不传 `argv[1]`**，由内置的 `romfs:/main.js` 直接读取固定路径 `sdmc:/switch/nx.rpg/runtime/launch.json`。
+> **重要细节（`nx.js` 参数特殊性）**：`TooTallNate/nx.js` 会将 `Switch.argv[1]` 解析为入口 JS 脚本覆盖路径（而非普通参数标志）。因此 `Chainloader` 在跳转 `jsc-mvz.nro`、`easyrpg.nro` 与 `mkxp-z.nro` 时传入 `--nxrpg-manifest <path>`，而在跳转自包含打包（`--fat`）的 `nxjs-mvz.nro` 时**不传 `argv[1]`**，由内置的 `romfs:/main.js` 直接读取固定路径 `sdmc:/switch/nx.rpg/runtime/launch.json`。
 
 ---
 
@@ -70,7 +70,9 @@ Switch Homebrew 环境（Atmosphère `hbmenu` / `nro` loader）提供 `libnx` �
 
 ---
 
-## 4. 三大核心真实底层技术栈矩阵（经源码核实）
+## 4. 运行核心技术栈
+
+MV/MZ 默认由 [jsc-mvz](../cores/jsc-mvz/README.md) 在全内存模式下执行，使用 JavaScriptCore LLInt（关闭 JIT）、独立 wasm3 解释器、Skia、GLES3 和 FFmpeg。下表列出三个上游核心，其中 nx.js 是按游戏选择的 V8 回退路径。
 
 | 子系统 | EasyRPG Player (`easyrpg.nro`) | nx.js + Shim (`nxjs-mvz.nro`) | mkxp-z (`mkxp-z.nro`) |
 | :--- | :--- | :--- | :--- |
@@ -90,7 +92,8 @@ sdmc:/switch/nx.rpg/
 ├── nx.rpg.nro                  # C++20 + LVGL 启动器
 ├── cores/
 │   ├── easyrpg.nro             # RM 2000 / 2003 核心
-│   ├── nxjs-mvz.nro            # RM MV / MZ 核心 (--fat 自包含打包)
+│   ├── jsc-mvz.nro             # RM MV / MZ 默认核心
+│   ├── nxjs-mvz.nro            # RM MV / MZ 回退核心 (--fat 自包含打包)
 │   └── mkxp-z.nro              # RM XP / VX / VX Ace 核心
 ├── games/                      # 用户只读游戏库目录（支持 1~2 层子目录分类存放）
 ├── saves/                      # 按 <game_id> 完全隔离的独立存档目录（原子写保护）
@@ -105,7 +108,7 @@ sdmc:/switch/nx.rpg/
 │   └── games/                  # 单游戏覆写配置（<game_id>.json，见 game-config.schema.json）
 ├── logs/
 │   ├── launcher.log            # 前端自身日志（会话横幅 + 调度/诊断行）
-│   └── games/                  # 每游戏独立运行日志 <game_id>.log（三个核心共同追加）
+│   └── games/                  # 每游戏独立运行日志 <game_id>.log（各核心共同追加）
 └── runtime/
     ├── launch.json             # Launcher -> Core 瞬时启动清单（见 launch-manifest.schema.json）
     └── active_session.json     # 游玩中会话（退出后转为游玩时长记录）

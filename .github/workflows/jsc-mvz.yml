@@ -1,0 +1,57 @@
+name: JSC MVZ runtime checks
+on:
+  push:
+    paths: ['cores/jsc-mvz/**', 'cores/nxjs-mvz/shim/**', 'tests/CMakeLists.txt', 'common/**', 'scripts/build-jsc-mvz-switch.sh', '.github/workflows/jsc-mvz.yml']
+  pull_request:
+    paths: ['cores/jsc-mvz/**', 'cores/nxjs-mvz/shim/**', 'tests/CMakeLists.txt', 'common/**', 'scripts/build-jsc-mvz-switch.sh', '.github/workflows/jsc-mvz.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  shim:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Type check and test MV/MZ shim
+        working-directory: cores/nxjs-mvz
+        run: |
+          npm install -g pnpm@9
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          pnpm test --no-cache
+      - run: node --jitless cores/jsc-mvz/tests/mv_logic_bench.js
+  native:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run repository checks and native audio/engine tests
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libjavascriptcoregtk-4.1-dev libavcodec-dev libavutil-dev libswresample-dev libavformat-dev libbz2-dev liblzma-dev libminizip-dev zlib1g-dev python3-jsonschema
+          python3 -I scripts/validate-repo.py
+          for f in scripts/build-jsc-mvz-switch.sh cores/jsc-mvz/toolchain/{,horizon/}*.sh; do bash -n "$f"; done
+          cmake -S tests -B build/check -DNXRPG_TEST_HOST_JSC=ON
+          cmake --build build/check --parallel 2 --target test_jsc_mvz_core test_jsc_engine test_audio_stream test_audio_stream_playback test_horizon_thread test_chainload_argv
+          JSC_useJIT=false ctest --test-dir build/check -R 'test_(jsc_engine|jsc_mvz_core|audio_stream|horizon_thread|chainload_argv)' --output-on-failure
+  wasm:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile interpreter and exercise real JSC imports
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libjavascriptcoregtk-4.1-dev
+          curl -fsSL --retry 3 https://codeload.github.com/wasm3/wasm3/tar.gz/refs/tags/v0.5.0 -o /tmp/m3.tar.gz
+          echo 'b778dd72ee2251f4fe9e2666ee3fe1c26f06f517c3ffce572416db067546536c  /tmp/m3.tar.gz' | sha256sum -c -
+          mkdir /tmp/m3
+          tar -xzf /tmp/m3.tar.gz --strip-components=1 -C /tmp/m3
+          cmake -S /tmp/m3 -B /tmp/m3-build -DBUILD_WASI=none -DCMAKE_BUILD_TYPE=Release
+          cmake --build /tmp/m3-build --target m3 --parallel 2
+          cd cores/jsc-mvz
+          c++ -std=c++20 -O2 -I/tmp/m3/source $(pkg-config --cflags javascriptcoregtk-4.1) \
+            src/jsc_wasm3.cpp tests/test_jsc_wasm3.cpp /tmp/m3-build/source/libm3.a \
+            $(pkg-config --libs javascriptcoregtk-4.1) -lm -o /tmp/test-wasm
+          JSC_useJIT=false /tmp/test-wasm

@@ -147,6 +147,12 @@ int main() {
   write_bytes(log, "[INFO] nxjs-mvz session start game=test-mv engine=rmmv\n[INFO] MV started Scene_Map\n");
   auto history = run();
   NXRPG_CHECK(history.cached && std::ranges::any_of(history.findings, [](auto& f){return f.reason == "reached";}));
+  for (const auto& first : {std::string("jsc-mvz"), std::string("nxjs-mvz")}) {
+    const auto second = first == "jsc-mvz" ? "nxjs-mvz" : "jsc-mvz";
+    write_bytes(log, "[INFO] " + first + " session start game=test-mv engine=rmmv\n[INFO] MV started Scene_Map\n"
+                     "[INFO] " + second + " session start game=test-mv engine=rmmv\n");
+    NXRPG_CHECK(std::ranges::none_of(run().findings, [](auto& f){return f.reason == "reached";}));
+  }
   cached.game.engine = EngineKind::Rmmz;
   write_bytes(log, "[INFO] nxjs-mvz session start game=test-mv engine=rmmz\n[INFO] MZ started Scene_Title\n");
   auto mz = run();

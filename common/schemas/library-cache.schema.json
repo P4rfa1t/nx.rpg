@@ -39,7 +39,7 @@
           },
           "core": {
             "type": "string",
-            "enum": ["easyrpg", "nxjs-mvz", "mkxp-z"]
+            "enum": ["easyrpg", "jsc-mvz", "nxjs-mvz", "mkxp-z"]
           },
           "gamePath": { "type": "string" },
           "contentRoot": { "type": "string" },

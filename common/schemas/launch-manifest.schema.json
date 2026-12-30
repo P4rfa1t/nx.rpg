@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/P4rfa1t/nx.rpg/schemas/launch-manifest.schema.json",
   "title": "nx.rpg Launch Manifest",
-  "description": "Resolved contract written by nx.rpg Launcher to sdmc:/switch/nx.rpg/runtime/launch.json and consumed by EasyRPG, nxjs-mvz, or mkxp-z cores.",
+  "description": "Resolved contract written by nx.rpg Launcher to sdmc:/switch/nx.rpg/runtime/launch.json and consumed by EasyRPG, jsc-mvz, nxjs-mvz, or mkxp-z cores.",
   "type": "object",
   "required": [
     "schemaVersion",
@@ -205,7 +205,7 @@
             "runtime": {
               "type": "string",
               "enum": ["nxjs-mvz", "jsc-mvz"],
-              "default": "nxjs-mvz"
+              "default": "jsc-mvz"
             },
             "gfxBackend": {
               "type": "string",

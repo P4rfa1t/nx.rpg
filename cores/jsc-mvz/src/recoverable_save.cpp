@@ -1,6 +1,7 @@
 #include "jsc_mvz/recoverable_save.hpp"
 
 #include <cstdio>
+#include "nxrpg/paths.hpp"
 #include <fstream>
 #include <iterator>
 #include <system_error>
@@ -24,7 +25,11 @@ constexpr std::string_view kBakSuffix = ".bak";
 constexpr std::string_view kReadySuffix = ".ready";
 
 bool write_and_sync_file(const fs::path& path, std::string_view data) {
-  std::FILE* fp = std::fopen(path.string().c_str(), "wb");
+#ifdef _WIN32
+  std::FILE* fp = _wfopen(path.c_str(), L"wb");
+#else
+  std::FILE* fp = std::fopen(path.c_str(), "wb");
+#endif
   if (!fp) return false;
   bool ok = true;
   if (!data.empty()) {
@@ -36,22 +41,32 @@ bool write_and_sync_file(const fs::path& path, std::string_view data) {
   if (ok) {
 #ifdef _WIN32
     int fd = _fileno(fp);
-    if (fd >= 0 && _commit(fd) != 0) ok = false;
+    if (fd < 0 || _commit(fd) != 0) ok = false;
 #else
     int fd = fileno(fp);
-    if (fd >= 0 && ::fsync(fd) != 0) ok = false;
+    if (fd < 0 || ::fsync(fd) != 0) ok = false;
 #endif
   }
   if (std::fclose(fp) != 0) ok = false;
   return ok;
 }
 
-bool move_replace(const fs::path& from, const fs::path& to) {
+// A journal path must never redirect outside its save tree. Horizon SD
+// does not support symlinks, and its fsdev has no lstat.
+bool unsafe_link(const fs::path& path) {
+#ifdef __SWITCH__
+  (void)path;
+  return false;
+#else
   std::error_code ec;
-  if (fs::exists(to, ec)) {
-    fs::remove(to, ec);
-    if (ec) return false;
-  }
+  const bool link = fs::is_symlink(path, ec);
+  return link || (ec && ec != std::errc::no_such_file_or_directory);
+#endif
+}
+
+bool move_to_empty(const fs::path& from, const fs::path& to) {
+  std::error_code ec;
+  if (fs::exists(to, ec) || ec) return false;
   fs::rename(from, to, ec);
   return !ec;
 }
@@ -102,15 +117,21 @@ std::string RecoverableSaveStore::txn_stem_for(std::string_view relative_name) c
 std::optional<fs::path> RecoverableSaveStore::resolve_safe_target(std::string_view relative_name) const {
   if (relative_name.empty()) return std::nullopt;
   if (relative_name.front() == '/' || relative_name.front() == '\\') return std::nullopt;
-  fs::path rel(relative_name);
+  if (relative_name.find_first_of(":\\") != relative_name.npos ||
+      relative_name.find('\0') != relative_name.npos || unsafe_link(save_root_) ||
+      unsafe_link(txn_dir())) return std::nullopt;
+  auto rel = paths::from_utf8(std::string(relative_name));
   if (rel.is_absolute()) return std::nullopt;
 
   fs::path clean;
   for (const auto& part : rel) {
-    const std::string s = part.string();
+    const auto bytes = part.u8string();
+    std::string s(bytes.begin(), bytes.end());
+    for (char& ch : s) if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
     if (s.empty() || s == ".") continue;
     if (s == ".." || s == kTxnDirName) return std::nullopt;
     clean /= part;
+    if (unsafe_link(save_root_ / clean)) return std::nullopt;
   }
   if (clean.empty()) return std::nullopt;
   return save_root_ / clean;
@@ -120,7 +141,7 @@ SaveRecoveryReport RecoverableSaveStore::recover_all() {
   SaveRecoveryReport report{};
   std::error_code ec;
   const fs::path dir = txn_dir();
-  if (!fs::is_directory(dir, ec)) return report;
+  if (unsafe_link(save_root_) || unsafe_link(dir) || !fs::is_directory(dir, ec)) return report;
 
   // Collect unique stems present in the txn directory.
   std::vector<std::string> stems;
@@ -153,13 +174,7 @@ SaveRecoveryReport RecoverableSaveStore::recover_all() {
     const fs::path tmp_path = dir / (stem + std::string(kTmpSuffix));
     const fs::path ready_path = dir / (stem + std::string(kReadySuffix));
     const fs::path bak_path = dir / (stem + std::string(kBakSuffix));
-    if (!rel_opt) {
-      fs::remove(tmp_path, ec);
-      fs::remove(ready_path, ec);
-      fs::remove(bak_path, ec);
-      ++report.cleaned_stale_files;
-      continue;
-    }
+    if (!rel_opt || unsafe_link(tmp_path) || unsafe_link(bak_path) || unsafe_link(ready_path)) continue;
     const auto target_opt = resolve_safe_target(*rel_opt);
     if (!target_opt) continue;
     const fs::path& target = *target_opt;
@@ -169,18 +184,25 @@ SaveRecoveryReport RecoverableSaveStore::recover_all() {
     const bool has_bak = fs::is_regular_file(bak_path, ec);
     const bool has_target = fs::is_regular_file(target, ec);
 
-    if (has_ready && has_tmp) {
+    std::ifstream marker;
+    if (has_ready) marker.open(ready_path, std::ios::binary);
+    const bool synced = marker.is_open() && marker.get() == '1' && marker.peek() == EOF && !marker.bad();
+    if (marker.is_open()) marker.close();
+    if (synced && has_tmp) {
       // New payload was completely synced before interruption: finish promoting tmp -> target.
       fs::create_directories(target.parent_path(), ec);
-      if (move_replace(tmp_path, target)) {
+      if (ec || (has_target && !move_to_empty(target, bak_path))) continue;
+      if (move_to_empty(tmp_path, target)) {
         fs::remove(ready_path, ec);
         fs::remove(bak_path, ec);
         ++report.recovered_from_tmp;
+      } else if (has_target || has_bak) {
+        (void)move_to_empty(bak_path, target);
       }
     } else if (!has_target && has_bak) {
       // Interrupted after moving target -> bak, before tmp was committed: restore bak -> target.
       fs::create_directories(target.parent_path(), ec);
-      if (move_replace(bak_path, target)) {
+      if (move_to_empty(bak_path, target)) {
         fs::remove(tmp_path, ec);
         fs::remove(ready_path, ec);
         ++report.restored_from_backup;
@@ -222,6 +244,19 @@ bool RecoverableSaveStore::write_save(std::string_view relative_name, std::strin
   const fs::path ready_path = dir / (stem + std::string(kReadySuffix));
   const fs::path bak_path = dir / (stem + std::string(kBakSuffix));
 
+  // Never truncate a previous transaction under a stale ready marker.
+  for (const auto& entry : {tmp_path, ready_path, bak_path}) {
+    if (unsafe_link(entry)) return false;
+    if (fs::exists(entry, ec)) {
+      (void)recover_all();
+      for (const auto& path : {tmp_path, ready_path, bak_path})
+        if (unsafe_link(path) || fs::exists(path, ec) || ec) return false;
+      break;
+    }
+    if (ec) return false;
+  }
+  if (fs::exists(target, ec) && !fs::is_regular_file(target, ec)) return false;
+  if (ec) return false;
   // Step 1: Write & fsync new payload to .tmp, then write .ready commit marker.
   if (!write_and_sync_file(tmp_path, data)) {
     fs::remove(tmp_path, ec);
@@ -236,7 +271,7 @@ bool RecoverableSaveStore::write_save(std::string_view relative_name, std::strin
   // Step 2: Preserve prior target as .bak (Horizon fsdev does not atomically overwrite on rename).
   bool had_existing = fs::is_regular_file(target, ec);
   if (had_existing) {
-    if (!move_replace(target, bak_path)) {
+    if (!move_to_empty(target, bak_path)) {
       fs::remove(ready_path, ec);
       fs::remove(tmp_path, ec);
       return false;
@@ -244,9 +279,9 @@ bool RecoverableSaveStore::write_save(std::string_view relative_name, std::strin
   }
 
   // Step 3: Promote synced .tmp -> target, then retire .ready and .bak.
-  if (!move_replace(tmp_path, target)) {
+  if (!move_to_empty(tmp_path, target)) {
     if (had_existing && fs::is_regular_file(bak_path, ec)) {
-      (void)move_replace(bak_path, target);
+      (void)move_to_empty(bak_path, target);
     }
     fs::remove(ready_path, ec);
     return false;
@@ -277,6 +312,7 @@ bool RecoverableSaveStore::remove_save(std::string_view relative_name) {
   fs::remove(dir / (stem + std::string(kBakSuffix)), ec);
   ec.clear();
   bool existed = fs::exists(*target_opt, ec);
+  if (ec || (existed && !fs::is_regular_file(*target_opt, ec))) return false;
   if (!existed) return true;
   return fs::remove(*target_opt, ec) && !ec;
 }

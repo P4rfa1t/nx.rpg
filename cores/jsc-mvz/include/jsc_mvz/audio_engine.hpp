@@ -44,6 +44,25 @@ class IAudioEngine {
       std::uint32_t source_sample_rate_hz,
       const AudioPlayParams& params) = 0;
 
+  /// Starts an encoded source using a bounded worker-fed PCM queue. Open this
+  /// on a worker unless metadata was already probed and validated. Frame positions
+  /// are in the engine output sample rate. Returns 0 when opening fails or the
+  /// limit of eight retained streaming voices is reached. Stop ended voices to
+  /// release their slots.
+  [[nodiscard]] virtual std::uint64_t play_stream(
+      std::shared_ptr<const std::vector<std::uint8_t>> encoded,
+      const AudioPlayParams& params, std::uint64_t start_frame = 0,
+      bool already_probed = false) = 0;
+
+  /// Requests an asynchronous exact frame seek. False means unknown voice or
+  /// unsupported voice type; out-of-range seeks are reported by stream_status.
+  virtual bool seek_stream(std::uint64_t voice_id, std::uint64_t frame) = 0;
+  enum class StreamStatus { missing, playing, ended, error };
+  [[nodiscard]] virtual StreamStatus stream_status(std::uint64_t voice_id) const = 0;
+  /// Source position consumed by the mixer, in output-rate frames. Resampling
+  /// can make this slightly ahead of what has reached the output device.
+  virtual bool stream_position(std::uint64_t voice_id, std::uint64_t& frame) const = 0;
+
   virtual void update_voice(std::uint64_t voice_id, const AudioPlayParams& params) = 0;
   virtual void stop_voice(std::uint64_t voice_id) = 0;
   virtual void stop_all() = 0;

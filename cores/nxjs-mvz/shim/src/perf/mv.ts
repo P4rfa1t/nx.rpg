@@ -69,6 +69,30 @@ export class MvPass {
     manager.requestUpdate();
   }
 
+  // Install on the stock primitive before plugins capture it. Never replace a
+  // plugin wrapper, change the accumulator or consume externally requested skips.
+  installRender(g: any, paced: boolean) {
+    const graphics = g.Graphics, render = graphics?.render, stats = this;
+    const stock = 'function(stage){if(this._skipCount<=0){varstartTime=Date.now();if(stage){this._renderer.render(stage);if(this._renderer.gl&&this._renderer.gl.flush){this._renderer.gl.flush();}}varendTime=Date.now();varelapsed=endTime-startTime;this._skipCount=Math.min(Math.floor(elapsed/15),this._maxSkip);this._rendered=true;}else{this._skipCount--;this._rendered=false;}this.frameCount++;}';
+    const source = body(render);
+    if (source !== stock && !(paced && source === stock.replace('<=0', '===0'))) return;
+    if (!Object.getOwnPropertyDescriptor(graphics, 'render')?.writable) return;
+    graphics.render = function (stage: any) {
+      const result = render.call(this, stage);
+      if (!this._rendered) stats.skipped++;
+      else if (this._maxSkip === 3 && this._skipCount > 0) {
+        // On JSC avoid one speculative skip, not the entire recovery period.
+        // Keep stock pacing when multiple logic steps are already overdue.
+        const manager = g.SceneManager;
+        const behind = manager?._deltaTime > 0 && manager._accumulator >= 2 * manager._deltaTime;
+        const avoid = paced ? (behind ? 0 : 1) : this._skipCount;
+        stats.prevented += avoid;
+        this._skipCount -= avoid;
+      }
+      return result;
+    };
+  }
+
   install(g: any) {
     const m = g.SceneManager, stats = this;
     if (body(m?.updateMain) === 'function(){if(Utils.isMobileSafari()){this.changeScene();this.updateScene();}else{varnewTime=this._getTimeInMsWithoutMobileSafari();varfTime=(newTime-this._currentTime)/1000;if(fTime>0.25)fTime=0.25;this._currentTime=newTime;this._accumulator+=fTime;while(this._accumulator>=this._deltaTime){this.updateInputData();this.changeScene();this.updateScene();this._accumulator-=this._deltaTime;}}this.renderScene();this.requestUpdate();}') {
@@ -79,21 +103,7 @@ export class MvPass {
       };
     }
 
-    const graphics = g.Graphics;
-    const render = graphics?.render;
-    // Stock MV predicts future skips from CPU draw time, before EGL swap.
-    // Keep the original render/flush and plugin-controlled skips intact.
-    if (body(render) === 'function(stage){if(this._skipCount<=0){varstartTime=Date.now();if(stage){this._renderer.render(stage);if(this._renderer.gl&&this._renderer.gl.flush){this._renderer.gl.flush();}}varendTime=Date.now();varelapsed=endTime-startTime;this._skipCount=Math.min(Math.floor(elapsed/15),this._maxSkip);this._rendered=true;}else{this._skipCount--;this._rendered=false;}this.frameCount++;}') {
-      graphics.render = function (stage: any) {
-        const result = render.call(this, stage);
-        if (!this._rendered) stats.skipped++;
-        else if (this._maxSkip === 3 && this._skipCount > 0) {
-          stats.prevented += this._skipCount;
-          this._skipCount = 0;
-        }
-        return result;
-      };
-    }
+    this.installRender(g, g.__nxJscRuntime === true);
     this.installBlit(g);
     // A cached windowskin fires its load listener synchronously, before
     // Window_Base.move assigns the real geometry. The move repaints all parts.

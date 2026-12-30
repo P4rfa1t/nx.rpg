@@ -104,6 +104,7 @@ export class WindowSkins {
         stock(cmd.createContents) === 'function(){this.contents=newBitmap(this.contentsWidth(),this.contentsHeight());this.resetFontSettings();}') {
       const initialize = cmd.initialize, create = cmd.createContents;
       const fresh = new WeakMap<object, any>();
+      const owned = new WeakMap<object, any>();
       cmd.initialize = function () {
         if (!isMenu() && !(buildingMap && isMap())) return initialize.apply(this, arguments);
         fresh.set(this, null);
@@ -116,7 +117,29 @@ export class WindowSkins {
           stats.reusedContents++;
           return this.resetFontSettings();
         }
-        const result = create.apply(this, arguments);
+        // PIXI 4 keeps uploaded base textures alive for hundreds of frames.
+        // Evict only our superseded window's GPU copy. Never close a bitmap
+        // or mutate its pixels: plugins may still render the previous one.
+        const menu = g.__nxJscRuntime === true && g.Window_MenuCommand &&
+          Object.getPrototypeOf(this) === g.Window_MenuCommand.prototype && isMenu();
+        const previous = menu ? owned.get(this) : undefined;
+        const old = previous && previous === this.contents ? previous : undefined;
+        const source = menu ? g.__nxCanvasSource : undefined;
+        if (menu) g.__nxCanvasSource = 'MenuCommand';
+        let result;
+        try { result = create.apply(this, arguments); }
+        finally { if (menu) g.__nxCanvasSource = source; }
+        if (menu) {
+          const next = this.contents;
+          owned.set(this, next);
+          const texture = old?.__baseTexture, renderer = g.Graphics?._renderer;
+          const tm = renderer?.textureManager;
+          if (old && old !== next && !old._image && !old.cacheEntry && texture &&
+              texture !== next?.__baseTexture && texture.source === old.__canvas &&
+              texture._glTextures?.[renderer?.CONTEXT_UID] && tm?.renderer === renderer &&
+              typeof tm.destroyTexture === 'function' && Array.isArray(tm._managedTextures) &&
+              tm._managedTextures.includes(texture)) tm.destroyTexture(texture);
+        }
         if (fresh.has(this)) fresh.set(this, this.contents);
         return result;
       };

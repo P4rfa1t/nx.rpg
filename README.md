@@ -19,7 +19,7 @@ v0.2.2 fixes MV/MZ startup when Atmosphère version information is unavailable a
 ```text
 switch/nx.rpg/
 ├── nx.rpg.nro           Launcher
-├── cores/               easyrpg.nro, mkxp-z.nro, nxjs-mvz.nro
+├── cores/               easyrpg.nro, mkxp-z.nro, jsc-mvz.nro, nxjs-mvz.nro
 ├── games/               Game folders and archives to install
 ├── rtp/                 Optional shared runtime assets
 ├── fonts/               Optional fallback fonts
@@ -70,7 +70,11 @@ Paths below are relative to one game's directory. Keep the original subdirectori
 | --- | --- | --- |
 | 2000 / 2003 | `RPG_RT.ldb` and `RPG_RT.lmt` | [EasyRPG Player](https://github.com/EasyRPG/Player) |
 | XP / VX / VX Ace | `Game.ini` and a `.rgssad`, `.rgss2a` or `.rgss3a` archive, or unpacked `Data/` | [mkxp-z](https://github.com/mkxp-z/mkxp-z) with Ruby 3.1 |
-| MV / MZ | `js/rpg_core.js` or `js/rmmz_core.js`, at the root or under `www/` | Offline [nx.js](https://github.com/TooTallNate/nx.js) core with V8, WebGL2 and Canvas2D |
+| MV / MZ | `js/rpg_core.js` or `js/rmmz_core.js`, at the root or under `www/` | [JavaScriptCore](cores/jsc-mvz/README.md) with Canvas2D, GLES3 WebGL and interpreter-only wasm3. Optional [nx.js](https://github.com/TooTallNate/nx.js) fallback |
+
+**On main**, MV and MZ use `jsc-mvz.nro` by default. Install the matching launcher and core together. The published v0.2.2 package still uses V8. In Game Details → Compatibility → MV/MZ Core Runtime, choose `nxjs-mvz` for a game that needs V8, including unsupported WASM plugins. The launcher keeps explicit choices and the existing save directory. An older library cache cannot override the new default.
+
+JSC runs with JIT off, streams long audio and verifies accelerated legacy save compression with the game’s decoder. Host tests reached MV maps and initialized Effekseer in a synthetic MZ scene. Real MZ games, effects and a full launcher round trip still need Switch testing.
 
 MV/MZ loads resources from the SD card. Plugins that need remote HTTP requests, WebSockets or a Switch account are outside the offline runtime’s scope. Isolated MV/MZ saves retain the previous file until a replacement is ready and recover interrupted replacements on access.
 
@@ -104,7 +108,7 @@ Set `input.keyboard` in `config/games/<id>.json`, for example `{"ZR":"K","MINUS"
 
 For two-speed movement, set `input.analogDash` to `true` in the global or game settings. With an older launcher, merge `{"schemaVersion":1,"input":{"analogDash":true}}` into the optional `<id>.keys.json` file. The default is off. With standard MV/MZ controls, tilt the left stick lightly to walk and push it to 80% to run. Release below 70% to walk again. D-pad and manual Shift input follow the game settings. Games can disable dashing or implement their own controls.
 
-When FPS is enabled, MV/MZ also shows `H` (allocated native heap bytes in use), `I` (decoded images) and `A` (decoded audio) in MiB. These overlap. The OS may reserve the entire heap before the game starts. The debug log distinguishes loader-managed memory from a growable system heap.
+When FPS is enabled, the V8 fallback also shows `H` (allocated native heap bytes in use), `I` (decoded images) and `A` (decoded audio) in MiB. These overlap. The OS may reserve the entire heap before the game starts. The debug log distinguishes loader-managed memory from a growable system heap.
 
 Open **Game Details → Compatibility report** (Y) for any of the seven engines. Use **X / Check again** to bypass the per-game cache. Only known startup blockers ask for confirmation (Cancel by default); optional features, missing shared RTP and incomplete checks do not interrupt launch. Missing core programs, required entry files and memory restrictions are still enforced.
 
@@ -128,7 +132,7 @@ Shared RTP folders under `switch/nx.rpg/rtp/` are `rmxp`, `rmvx` and `rmvxa` res
 
 MV/MZ sends picture-menu mouse events and touch gestures through the game canvas, document and window. The game log includes a limited number of `[INPUT]` entries for controller detection, touch coordinates and picture hits. `[IO]` samples separate queue delay from submission-to-callback latency, which includes event-loop delays. Large common-event databases can load during plugin startup.
 
-All three cores write `[PERF]` samples to the per-game log after about five seconds and then roughly once a minute, even with the FPS overlay off. MV/MZ reports image, canvas and decoded audio usage. These counters overlap with heap measurements. MV also defers unused menu images and retries a failed background music decode once while the same track is still requested. Switch performance depends on the game and its plugins.
+EasyRPG, mkxp-z and the V8 fallback write `[PERF]` samples to the per-game log after about five seconds and then roughly once a minute, even with the FPS overlay off. The V8 fallback reports image, canvas and decoded audio usage. These counters overlap with heap measurements. MV also defers unused menu images and retries a failed background music decode once while the same track is still requested. Switch performance depends on the game and its plugins.
 
 MV/MZ keeps ordinary plugin console output in a short buffer until the console is requested or an uncaught error occurs. Local image reads can go directly to the native decoder. The MV secondary bitmap cache shrinks as image and canvas use rises.
 
@@ -143,10 +147,10 @@ cmake --build build/host-tests --parallel
 ctest --test-dir build/host-tests --output-on-failure
 ```
 
-The launcher builds independently with `bash scripts/build-launcher-switch.sh`. To build runtimes, first run `make bootstrap-cores` and `make apply-patches` in a clean checkout, then follow the per-core build instructions. Revisions are pinned in [the upstream lockfile](third_party/upstreams.lock.json). Never keep unpublished changes in the disposable upstream checkouts.
+The launcher builds independently with `bash scripts/build-launcher-switch.sh`. For JSC, follow the [Horizon port instructions](cores/jsc-mvz/toolchain/horizon/README.md), install the pinned shim dependencies, then run `make core-jsc-mvz`. Use `build/switch-jsc-launch/jsc-mvz.nro`. The older Stage 1 binary has the same name and uses V8. [Switch CI](.github/workflows/build-jsc-switch.yml) builds the interpreter on manual dispatch. For the [three pinned upstreams](third_party/upstreams.lock.json), use `make bootstrap-cores` and `make apply-patches` in disposable checkouts.
 
 ## Documentation and licensing
 
 [Maintainer handoff](docs/HANDOFF.md) · [Contributor guide](AGENTS.md) · [Architecture](docs/ARCHITECTURE.md) · [Detection](docs/ENGINE_DETECTION.md) · [Launch protocol](docs/LAUNCH_PROTOCOL.md) · [Input](docs/INPUT_AND_UI_SPEC.md) · [Saves](docs/FILESYSTEM_AND_SAVES.md) · [Roadmap](docs/ROADMAP.md)
 
-The project’s original code is [MIT-licensed](LICENSE). EasyRPG Player (GPL-3.0), mkxp-z (GPL-2.0) and nx.js (MIT) run as separate NROs. See [third-party notices](THIRD_PARTY_LICENSES.md) and the corresponding source archive attached to each release.
+The project’s original code is [MIT-licensed](LICENSE). EasyRPG Player (GPL-3.0), mkxp-z (GPL-2.0), JavaScriptCore and nx.js (MIT) run as separate NROs. See [third-party notices](THIRD_PARTY_LICENSES.md) and the corresponding source archive attached to each release.

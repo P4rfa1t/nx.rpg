@@ -10,6 +10,8 @@
 | :--- | :--- | :--- | :--- | :--- |
 | **EasyRPG Player** | [EasyRPG/Player](https://github.com/EasyRPG/Player) | **GPL-3.0** | `cores/easyrpg.nro` | 分发二进制时须同步提供对应版本源码及 `cores/easyrpg/patches/` 补丁 |
 | **mkxp-z** | [mkxp-z/mkxp-z](https://github.com/mkxp-z/mkxp-z) | **GPL-2.0**（启用 `extra_shaders` 时为 **GPL-3.0**） | `cores/mkxp-z.nro` | 分发二进制时须同步提供对应版本源码、Ruby/依赖配置及 `cores/mkxp-z/patches/` 补丁 |
+| **JavaScriptCore / WTF** | [WebKitGTK 2.52.6](https://webkitgtk.org/releases/) | LGPL、BSD 等，按源文件许可 | `cores/jsc-mvz.nro` | 保留上游声明，提供对应源码、Horizon 补丁及重新链接所需材料 |
+| **ICU / wasm3** | [ICU 78.3](https://github.com/unicode-org/icu) / [wasm3 0.5.0](https://github.com/wasm3/wasm3) | Unicode / MIT | `cores/jsc-mvz.nro` | 保留许可证、版权及数据文件声明 |
 | **nx.js** | [TooTallNate/nx.js](https://github.com/TooTallNate/nx.js) | **MIT** | `cores/nxjs-mvz.nro` | 保留原始版权与 MIT 许可声明（含 V8 / Skia / FFmpeg 等内嵌组件声明） |
 
 ---
@@ -32,6 +34,6 @@
 
 ## 合规隔离原则
 
-1. **进程级边界**：`nx.rpg.nro`（前端）与三个核心 `.nro` 之间仅通过 SD 卡上的只读/读写数据文件（`launch.json`）及 `libnx` 的 `envSetNextLoad()` 命令行参数通信，构成独立程序之间的调用（Aggregate），不产生跨核心静态/动态链接。
+1. **进程级边界**：`nx.rpg.nro`（前端）与四个核心 `.nro` 之间仅通过 SD 卡上的只读/读写数据文件（`launch.json`）及 `libnx` 的 `envSetNextLoad()` 命令行参数通信，构成独立程序之间的调用（Aggregate），不产生跨核心静态/动态链接。
 2. **补丁可追溯**：任何对 GPL 核心的 Switch 适配修改均以 `.patch` 文件或独立公开 Fork 形式保存在本仓库中，并在每次 Release 中标注对应的上游 Commit SHA。
 3. **不分发受版权保护的游戏资产**：本仓库**不包含**任何 RPG Maker 官方 RTP（Run Time Package）、商业字体或游戏数据文件；用户需自行准备合法获取的游戏与 RTP 资源并放置于 SD 卡对应目录。

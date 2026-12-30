@@ -145,7 +145,7 @@ export class PerformanceControllerImpl implements PerformanceController {
   private playerDetail = '';
   private costs = { moving: 0, route: 0, collision: 0, followers: 0, interaction: 0, parallel: 0, message: 0, draw: 0, measure: 0, events: 0, screen: 0,
     sceneCreate: 0, terminate: 0, windowInit: 0, skin: 0, map: 0, mapMain: 0, mapScene: 0,
-    plugin: 0, script: 0, pictures: 0, tint: 0, mapLoad: 0, mapEvents: 0, refresh: 0, player: 0, sprites: 0, windows: 0, audio: 0, snapshot: 0, storage: 0 };
+    plugin: 0, script: 0, pictures: 0, tint: 0, mapLoad: 0, mapEvents: 0, refresh: 0, player: 0, sprites: 0, lighting: 0, windows: 0, audio: 0, snapshot: 0, storage: 0 };
   private widthHits = 0;
   private widthMisses = 0;
   private readonly widths = new Map<string, number>();
@@ -160,6 +160,8 @@ export class PerformanceControllerImpl implements PerformanceController {
   private worstLogic = 0;
   private worstChange = 0;
   private worstRender = 0;
+  // Private probe only: independent of both the rolling and short frame windows.
+  private probe?: Record<string, number>;
   private frameWindow = { frames: 0, slow: 0, logic: 0, change: 0, render: 0 };
 
   recordRead(ms: number, background: boolean): void {
@@ -184,6 +186,15 @@ export class PerformanceControllerImpl implements PerformanceController {
   observeScene(manager: any, runtime: any = globalThis): void {
     if (!manager) return;
     const monitor = this;
+    if (runtime.__nxMapProbe === true) {
+      this.probe = Object.create(null);
+      runtime.__nxMapSample = () => {
+        const sample = this.probe!;
+        this.probe = Object.create(null);
+        for (const k of Object.keys(sample)) sample[k] = Math.round(sample[k] * 100) / 100;
+        return JSON.stringify(sample);
+      };
+    }
     this.pictures.install(runtime);
     if (this.mapLog) observeMapTiming(runtime, this.mapLog);
     // Inclusive timings may overlap. Keep only two snapshots per log interval,
@@ -203,7 +214,10 @@ export class PerformanceControllerImpl implements PerformanceController {
         try { return original.apply(this, arguments); }
         finally {
           active.delete(bucket);
-          monitor.costs[bucket] += performance.now() - start;
+          const elapsed = performance.now() - start;
+          monitor.costs[bucket] += elapsed;
+          const probe = monitor.probe;
+          if (probe) probe[bucket] = (probe[bucket] ?? 0) + elapsed;
           if (bucket === 'message' && this._textState) monitor.messageActive = true;
         }
       };
@@ -275,6 +289,84 @@ export class PerformanceControllerImpl implements PerformanceController {
     timeMethod(runtime.Game_Followers?.prototype, 'update', 'followers');
     timeMethod(runtime.Game_Event?.prototype, 'updateParallel', 'parallel');
     timeMethod(runtime.Game_CommonEvent?.prototype, 'update', 'parallel');
+    if (this.probe) {
+      const map = runtime.Game_Map?.prototype, event = runtime.Game_Event?.prototype;
+      const update = map?.updateEvents;
+      let round = 0, sampling = false, slow = false;
+      // Time one complete update periodically, more often after a stall. All
+      // detail buckets are inclusive and use eventSamples as denominator.
+      if (typeof update === 'function') map.updateEvents = function (this: any) {
+        const previous = sampling;
+        sampling = (++round % (slow ? 8 : 32)) === 1;
+        const start = performance.now(), p = monitor.probe!;
+        if (sampling) {
+          p.eventSamples = (p.eventSamples ?? 0) + 1;
+          p.eventSlots = this._events?.length ?? 0;
+          p.activeParallel = this._events?.reduce((n: number, e: any) => n + (e?._interpreter ? 1 : 0), 0) ?? 0;
+          p.mapInterpreter = this._interpreter?._list ? 1 : 0;
+        }
+        try { return update.apply(this, arguments); }
+        finally {
+          if (!sampling) slow = performance.now() - start >= 20;
+          sampling = previous;
+        }
+      };
+      function detail(proto: any, name: string, key: string) {
+        const original = proto?.[name];
+        if (typeof original !== 'function') return;
+        const count = key + 'Calls';
+        proto[name] = function (this: any) {
+          if (!sampling) return original.apply(this, arguments);
+          const p = monitor.probe!, start = performance.now();
+          try { return original.apply(this, arguments); }
+          finally {
+            const ms = performance.now() - start;
+            p[key] = (p[key] ?? 0) + ms;
+            p[count] = (p[count] ?? 0) + 1;
+            if (key === 'eventUpdate' && ms > (p.slowestEventMs ?? 0)) {
+              p.slowestEventMs = ms;
+              p.slowestEventId = this._eventId ?? 0;
+            }
+          }
+        };
+      }
+      detail(map, 'isAnyEventStarting', 'startScan');
+      for (const [name, key] of [['update', 'eventUpdate'], ['updateSelfMovement', 'selfMove'],
+        ['updateChaseMovement', 'chase'], ['updateReturnPhase', 'returnMove'], ['sensorUpdate', 'sensor'],
+        ['refresh', 'eventRefresh'], ['updateParallel', 'eventParallel'], ['updateRoutineMove', 'routine'],
+        ['isCollidedWithCharacters', 'eventCollision'], ['findDirectionTo', 'eventRoute']]) detail(event, name, key);
+      for (const [obj, method, bucket] of [[runtime.LZString, 'compressToBase64', 'compression'],
+        [runtime.JsonEx, 'stringify', 'serialize']]) {
+        const fn = obj?.[method];
+        if (typeof fn !== 'function') continue;
+        obj[method] = function (this: any) {
+          const start = performance.now();
+          try { return fn.apply(this, arguments); }
+          finally {
+            const p = monitor.probe!;
+            p[bucket] = (p[bucket] ?? 0) + performance.now() - start;
+          }
+        };
+      }
+    }
+    // Lightmask is often private to the plugin. Instrument its instance once,
+    // only for the standalone probe, without changing when the mask updates.
+    const spriteset = runtime.Spriteset_Map?.prototype;
+    if (this.probe && typeof spriteset?.createLightmask === 'function' &&
+        Object.getOwnPropertyDescriptor(spriteset, 'createLightmask')?.writable) {
+      const create = spriteset.createLightmask, seen = new WeakSet<object>();
+      spriteset.createLightmask = function () {
+        const result = create.apply(this, arguments);
+        const mask = this._lightmask;
+        if (typeof mask?.update === 'function' && !seen.has(mask) && Object.isExtensible(mask) &&
+            !Object.hasOwn(mask, 'update')) {
+          seen.add(mask);
+          Object.defineProperty(mask, 'update', { configurable: true, writable: true, value: mask.update });
+          timeMethod(mask, 'update', 'lighting');
+        }
+        return result;
+      };
+    }
     timeMethod(runtime.Spriteset_Map?.prototype, 'update', 'sprites');
     timeMethod(runtime.WindowLayer?.prototype, 'update', 'windows');
     timeMethod(runtime.AudioManager, 'playSe', 'audio');
@@ -293,6 +385,8 @@ export class PerformanceControllerImpl implements PerformanceController {
       if (desc && !desc.writable) continue;
       manager[key] = function (this: unknown) {
         const start = performance.now();
+        const graphics = key === 'renderScene' && monitor.probe ? runtime.Graphics : undefined;
+        const before = graphics?.frameCount;
         if (key === 'updateScene') monitor.pictures.beginUpdate();
         try {
           const previous = manager._scene;
@@ -306,6 +400,15 @@ export class PerformanceControllerImpl implements PerformanceController {
           return result;
         } finally {
           const ms = performance.now() - start;
+          const probe = monitor.probe;
+          if (probe) {
+            probe[key] = (probe[key] ?? 0) + ms;
+            if (key === 'updateScene') probe.steps = (probe.steps ?? 0) + 1;
+            if (graphics && graphics.frameCount !== before) {
+              if (graphics._rendered === true) probe.drawn = (probe.drawn ?? 0) + 1;
+              if (graphics._rendered === false) probe.skipped = (probe.skipped ?? 0) + 1;
+            }
+          }
           if (key === 'updateScene') {
             monitor.pictures.endUpdate();
             monitor.frameLogic += ms;
@@ -323,6 +426,16 @@ export class PerformanceControllerImpl implements PerformanceController {
   }
 
   recordUpload(duration: number, direct: boolean, status = 0, bytes = 0): void {
+    // JSC nativeImage returns 1 for canvas, 2 for static and 3 for unchanged.
+    // Do not change the legacy monitor or its upload budget in a profiling run.
+    if (this.probe) {
+      if (status === 3) this.probe.unchanged = (this.probe.unchanged ?? 0) + 1;
+      else {
+        this.probe.uploads = (this.probe.uploads ?? 0) + 1;
+        this.probe.uploadMs = (this.probe.uploadMs ?? 0) + duration;
+        this.probe.sourceBytes = (this.probe.sourceBytes ?? 0) + bytes;
+      }
+    }
     if (status === 2) {
       this.skippedUploads++;
       this.skippedBytes += bytes;
@@ -405,7 +518,7 @@ export class PerformanceControllerImpl implements PerformanceController {
     c.moving = c.route = c.collision = c.followers = c.interaction = c.parallel = 0;
     c.sceneCreate = c.terminate = c.windowInit = c.skin = c.map = c.mapMain = c.mapScene = 0;
     c.plugin = c.script = c.pictures = c.tint = c.mapLoad = 0;
-    c.mapEvents = c.refresh = c.player = c.sprites = c.windows = c.audio = c.snapshot = c.storage = 0;
+    c.mapEvents = c.refresh = c.player = c.sprites = c.lighting = c.windows = c.audio = c.snapshot = c.storage = 0;
     c.message = c.draw = c.measure = c.events = c.screen = 0;
     this.previousFrame = time;
   }

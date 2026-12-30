@@ -190,7 +190,7 @@ std::string LaunchManifest::to_json_string(bool pretty) const {
       core_opts.set("easyrpg", std::move(er));
     } else if (is_mvz_core(game.core)) {
       JsonValue mvz = JsonValue::make_object();
-      mvz.set("runtime", core_options.mvz.runtime.empty() ? std::string(to_string(game.core)) : core_options.mvz.runtime);
+      mvz.set("runtime", std::string(to_string(game.core)));
       mvz.set("gfxBackend", core_options.mvz.gfx_backend.empty() ? "auto" : core_options.mvz.gfx_backend);
       mvz.set("renderer", core_options.mvz.renderer);
       mvz.set("pretendNwjs", core_options.mvz.pretend_nwjs);
@@ -253,6 +253,8 @@ std::optional<LaunchManifest> LaunchManifest::from_json_string(std::string_view 
     m.game.title = *title;
     m.game.engine = *eng;
     m.game.core = *core;
+    // Older manifests omit mvz.runtime. Preserve their actual dispatch target.
+    if (is_mvz_core(*core)) m.core_options.mvz.runtime = to_string(*core);
     m.game.game_path = *gp;
     m.game.content_root = *cr;
     m.game.save_path = *sp;

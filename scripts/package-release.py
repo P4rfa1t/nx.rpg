@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package the Switch launcher and its three cores in one installable ZIP."""
+"""Package the Switch launcher and its default and fallback cores in one installable ZIP."""
 
 import argparse
 from pathlib import Path
@@ -13,12 +13,14 @@ BINARIES = (
     Path("nx.rpg.nro"),
     Path("cores/easyrpg.nro"),
     Path("cores/mkxp-z.nro"),
+    Path("cores/jsc-mvz.nro"),
     Path("cores/nxjs-mvz.nro"),
 )
 NOTICES = (
     "LICENSE",
     "THIRD_PARTY_LICENSES.md",
     "cores/nxjs-mvz/LICENSE.nxjs",
+    "cores/nxjs-mvz/LICENSE.wuffs",
     "launcher/src/transfer/LICENSE.rpynx",
 )
 
@@ -44,6 +46,14 @@ def main() -> None:
 
     for binary in BINARIES:
         verify_nro(args.install_root / binary)
+
+    # The Stage 1 V8 transition executable had the same filename. Never
+    # silently ship that binary or a standalone probe as the default core.
+    jsc = (args.install_root / "cores/jsc-mvz.nro").read_bytes()
+    if b"nx.rpg JSC LLInt runtime v1" not in jsc or b"__nxrpg_wasm3_instantiate" not in jsc:
+        raise ValueError("Expected the launcher-facing JavaScriptCore + wasm3 binary")
+    if "content-root.txt".encode("utf-16-le") in jsc or b"romfs:/content-root.txt" in jsc:
+        raise ValueError("Private probe must not be packaged")
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     output = args.output_dir / f"nx.rpg-{args.version}.zip"

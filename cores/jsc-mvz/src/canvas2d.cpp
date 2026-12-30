@@ -77,6 +77,10 @@ SkColor to_sk_color(ColorRgba c) noexcept {
 
 struct FontRegistry::Impl {
   struct LoadedFace {
+    // FT_New_Memory_Face retains the original allocation across registry growth.
+    LoadedFace() = default;
+    LoadedFace(const LoadedFace&) = delete;
+    LoadedFace(LoadedFace&&) noexcept = default;
     std::string label;
     std::vector<std::uint8_t> owned_bytes;  // Empty for Switch shared-memory ROM fonts
     const std::uint8_t* ptr = nullptr;

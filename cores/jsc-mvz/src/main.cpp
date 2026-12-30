@@ -22,6 +22,9 @@
 #include "jsc_mvz/recoverable_save.hpp"
 #include "jsc_mvz/ring_queue.hpp"
 #include "jsc_mvz/v8_runtime.hpp"
+#ifdef NXRPG_JSC_LAUNCH
+#include "jsc_game_runtime.hpp"
+#endif
 #include "jsc_mvz/window_input.hpp"
 #include "nxrpg/chainload.hpp"
 #include "nxrpg/launch_manifest.hpp"
@@ -156,6 +159,12 @@ int run_mvz_game_session(
   const bool romfs_ok = false;
 #endif
 
+#ifdef NXRPG_JSC_LAUNCH
+  std::string shim_url = "romfs:/main.js";
+  auto shim_src = romfs_ok ? read_text_file(shim_url) : std::nullopt;
+  constexpr size_t pool_mib = 384;
+#else
+  constexpr size_t pool_mib = 256;
   // Optional dev override on SD card, otherwise embedded romfs:/main.js
   std::optional<std::string> shim_src =
       read_text_file(paths::from_utf8("sdmc:/switch/nx.rpg/runtime/jsc-mvz-main.js"));
@@ -165,10 +174,11 @@ int run_mvz_game_session(
     shim_url = "romfs:/main.js";
   }
 
+#endif
   RecoverableSaveStore saves(save_root);
   const auto recovery = saves.recover_all();
 
-  IsolatedPixelPool pixel_pool(256ULL * 1024 * 1024);
+  IsolatedPixelPool pixel_pool(pool_mib * 1024 * 1024);
   auto decoder = create_wuffs_image_decoder(4ULL * 1024 * 1024);
   auto audio = create_miniaudio_engine();
   const bool audio_ok = audio->initialize(48000, 2);
@@ -202,7 +212,11 @@ int run_mvz_game_session(
           " recovered_tmp=" + std::to_string(recovery.recovered_from_tmp) +
           " restored_bak=" + std::to_string(recovery.restored_from_backup));
 
+#ifdef NXRPG_JSC_LAUNCH
+  JscGameRuntime runtime(manifest, WebRuntimeSubsystems{
+#else
   WebGameRuntime runtime(WebRuntimeSubsystems{
+#endif
       &pixel_pool,
       &workers,
       gfx.get(),
@@ -218,13 +232,20 @@ int run_mvz_game_session(
   std::string next_load = manifest.return_to.empty() ? std::string(paths::kLauncherNro) : manifest.return_to;
   std::string next_argv = next_load + " --from-core";
 
-  if (!shim_src) {
+  int result = 0;
+  if (!window_ok || !gfx_ok) {
+    result = 2;
+    write_log_line(log_path, "[nx.rpg][FATAL][core=jsc-mvz][code=GFX_INIT]");
+  } else if (!shim_src) {
+    result = 3;
     write_log_line(log_path, "[nx.rpg][FATAL][core=jsc-mvz][code=SHIM_MISSING] romfs:/main.js not found");
   } else if (!runtime.initialize(true)) {
-    write_log_line(log_path, "[nx.rpg][FATAL][core=jsc-mvz][code=V8_INIT] WebGameRuntime initialize failed");
+    result = 4;
+    write_log_line(log_path, "[nx.rpg][FATAL][core=jsc-mvz][code=RUNTIME_INIT] initialize failed");
   } else {
     std::string boot_err;
     if (!runtime.run_script(*shim_src, shim_url, &boot_err)) {
+      result = 5;
       write_log_line(log_path, "[nx.rpg][FATAL][core=jsc-mvz][code=JS_BOOT] " + boot_err);
     } else {
 #if defined(__SWITCH__) || defined(NINTENDO_SWITCH)
@@ -268,7 +289,7 @@ int run_mvz_game_session(
             std::chrono::duration<double, std::milli>(frame_start - t0).count();
         const WebRuntimeFrameResult res = runtime.tick_frame(inp, now_ms);
         if (res.drew_frame) {
-          (void)gfx->present();
+          if (!gfx->present()) { result = 6; break; }
         }
         if (res.exit_requested) {
           if (!res.next_load_path.empty()) next_load = res.next_load_path;
@@ -313,8 +334,11 @@ int run_mvz_game_session(
     }
   }
 
-  // Ordered teardown: stop workers -> V8 runtime -> audio -> GL -> window -> RomFS -> rpmalloc
+#ifdef NXRPG_JSC_LAUNCH
+  if (runtime.failed()) result = 7;
+#else
   workers.stop_and_drain();
+#endif
   runtime.shutdown();
   audio->shutdown();
   gfx->shutdown();
@@ -322,12 +346,12 @@ int run_mvz_game_session(
 #if defined(__SWITCH__) || defined(NINTENDO_SWITCH)
   if (romfs_ok) romfsExit();
 #endif
-  GeneralHeap::finalize();
-
-  if (!next_load.empty()) {
-    (void)Chainloader::schedule_return_to_launcher(next_load);
+  write_log_line(log_path, "[INFO] shutdown complete status=" + std::to_string(result));
+  if (!next_load.empty() && !Chainloader::schedule_return_to_launcher(next_load)) {
+    write_log_line(log_path, "[ERROR] launcher return unavailable");
+    if (!result) result = 8;
   }
-  return 0;
+  return result;
 }
 
 }  // namespace
@@ -347,13 +371,22 @@ int main(int argc, char** argv) {
     manifest.reset();
   }
 
+#ifdef NXRPG_JSC_LAUNCH
+  if (!manifest || !JscGameRuntime::accepts(*manifest)) {
+    GeneralHeap::finalize();
+    (void)Chainloader::schedule_return_to_launcher(paths::kLauncherNro);
+    return 9;
+  }
+#endif
   if (manifest.has_value()) {
     const std::filesystem::path save_root = paths::from_utf8(manifest->game.save_path);
     const std::filesystem::path log_path =
         manifest->log_path.empty()
             ? paths::from_utf8("sdmc:/switch/nx.rpg/logs/jsc-mvz.log")
             : paths::from_utf8(manifest->log_path);
-    return run_mvz_game_session(*manifest, save_root, log_path);
+    const int result = run_mvz_game_session(*manifest, save_root, log_path);
+    GeneralHeap::finalize();
+    return result;
   }
 
   // Standalone Stage 1 Hardware Self-Test HUD (direct hbmenu launch without jsc-mvz launch.json)

@@ -21,7 +21,8 @@ function fixture() {
   }
   class Scene {
     _spriteset = { _tilemap: new Tiles() };
-    isReady() { return true; }
+    baseReady = true;
+    isReady() { return this.baseReady; }
   }
   installTilesetBarrier({ ShaderTilemap: Tiles, Scene_Map: Scene });
   const scene = new Scene();
@@ -65,5 +66,37 @@ it('preserves the synchronous path for already loaded tiles', () => {
   tiles.bitmaps[0].decode();
   tiles.refreshTileset();
   expect(tiles.binds).toBe(1);
+  expect(scene.isReady()).toBe(true);
+});
+
+it('rechecks decoded slots after a lost notification and ignores late callbacks', () => {
+  const { tiles, scene } = fixture();
+  const first = tiles.bitmaps[0], second = bitmap();
+  tiles.bitmaps.push(second);
+  tiles.refreshTileset();
+  first.texture.valid = true;
+  expect(scene.isReady()).toBe(false);
+  second.texture.valid = true;
+  expect(scene.isReady()).toBe(true);
+  expect(tiles.binds).toBe(1);
+  first.decode(); second.decode();
+  expect(tiles.binds).toBe(1);
+});
+
+it('never releases a failed bind or bypasses the original scene readiness', () => {
+  const { tiles, scene } = fixture();
+  tiles.refreshTileset();
+  tiles.bitmaps[0].texture.valid = true;
+  scene.baseReady = false;
+  expect(scene.isReady()).toBe(false);
+  expect(tiles.binds).toBe(0);
+  scene.baseReady = true;
+  const map = tiles.bitmaps.map;
+  tiles.bitmaps.map = () => { throw Error('atlas error'); };
+  expect(() => scene.isReady()).toThrow('atlas error');
+  tiles.bitmaps.map = map;
+  tiles.bitmaps[0].texture.valid = false;
+  expect(scene.isReady()).toBe(false);
+  tiles.bitmaps[0].decode();
   expect(scene.isReady()).toBe(true);
 });

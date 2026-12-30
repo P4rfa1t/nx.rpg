@@ -43,3 +43,33 @@ it('logs short frame windows without consuming the rolling presentation sample',
     false, false, false, false, true, false, false, false, false, false,
   ]);
 });
+
+it('profiles actual MV draws and skips independently of the rolling window', () => {
+  const graphics = { frameCount: 0, _rendered: false };
+  const runtime: any = { __nxMapProbe: true, Graphics: graphics };
+  const manager = {
+    renderScene(draw?: boolean) {
+      if (draw === undefined) return;
+      graphics.frameCount++;
+      graphics._rendered = draw;
+    },
+    updateScene() { return 42; },
+  };
+  const perf = new PerformanceControllerImpl();
+  perf.observeScene(manager, runtime);
+  expect(manager.updateScene()).toBe(42);
+  manager.renderScene(true);
+  manager.renderScene(false);
+  manager.renderScene();
+  perf.recordUpload(2, true, 1, 4096);
+  perf.recordUpload(3, true, 2, 4096);
+  perf.recordUpload(4, true, 3, 4096);
+  perf.recordFrame(17);
+  expect(JSON.parse(runtime.__nxMapSample())).toMatchObject({
+    drawn: 1, skipped: 1, steps: 1, uploads: 2, uploadMs: 5, sourceBytes: 8192, unchanged: 1,
+  });
+  expect(JSON.parse(runtime.__nxMapSample())).toEqual({});
+  const plain = {};
+  new PerformanceControllerImpl().observeScene({}, plain);
+  expect(plain).not.toHaveProperty('__nxMapSample');
+});

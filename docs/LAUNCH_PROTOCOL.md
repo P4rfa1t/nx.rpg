@@ -43,7 +43,7 @@ MV/MZ 的可选 `input.keyboard` 为手柄按钮到键盘键值的对象，值�
 
 Switch 启动器仅在 `AppletType_Application` 或 `AppletType_SystemApplication` 下进入游戏库。相册模式在读取配置、初始化传输、记录日志或结算会话前进入独立提示页，只能退出或显式确认创建固定的 HOME 快捷方式。提示返回 HOME，按住 **R** 启动一个已安装的游戏，再在 Homebrew Menu 中打开 nx.rpg。旧的 `warnOnAppletMode` 可从既有配置读取并保留，但不再决定是否拦截；`--from-core` 也不会放行相册模式。全内存下从核心返回仍会恢复游戏库焦点并检查异常日志。
 
-相册引导页的「创建快捷方式」与全内存模式「设置 → HOME 菜单快捷方式」共用注册逻辑，默认取消。它经用户确认后为固定 TitleID `056e787270670000` 添加指向 `sdmc:/switch/nx.rpg/nx.rpg.nro` 的应用记录，和 NRO 的 NACP TitleID 分开。入口不安装游戏、不接受自定义目标，发现同 ID 的现有应用时拒绝重装。创建时不要同时使用其他安装器；系统内容注册与 HOME 记录并非一个原子操作。转发器以应用模式运行，按 `envSetNextLoad` 依次替换启动器与核心映像；只接受标准安装目录中的受控 NRO（启动器、`easyrpg.nro`、`mkxp-z.nro`、`nxjs-mvz.nro` 及可选并存的 `jsc-mvz.nro`）。如果无法读取核心，则尝试重新打开启动器并提示检查核心文件，不将该次失败当作一次游玩。不安装快捷方式时仍可用全内存 Homebrew Menu 启动。
+相册引导页的「创建快捷方式」与全内存模式「设置 → HOME 菜单快捷方式」共用注册逻辑，默认取消。它经用户确认后为固定 TitleID `056e787270670000` 添加指向 `sdmc:/switch/nx.rpg/nx.rpg.nro` 的应用记录，和 NRO 的 NACP TitleID 分开。入口不安装游戏、不接受自定义目标，发现同 ID 的现有应用时拒绝重装。创建时不要同时使用其他安装器；系统内容注册与 HOME 记录并非一个原子操作。转发器以应用模式运行，按 `envSetNextLoad` 依次替换启动器与核心映像；只接受标准安装目录中的受控 NRO（启动器、`easyrpg.nro`、`mkxp-z.nro`、`jsc-mvz.nro` 及回退用的 `nxjs-mvz.nro`）。如果无法读取核心，则尝试重新打开启动器并提示检查核心文件，不将该次失败当作一次游玩。不安装快捷方式时仍可用全内存 Homebrew Menu 启动。
 
 经核实三个上游仓库的 `main` 入口实现，**不同核心对 `argv[1]` 的语义假设不同**，因此 `nxrpg::Chainloader::format_core_argv()` 严格执行下表规则：
 
@@ -52,9 +52,11 @@ Switch 启动器仅在 `AppletType_Application` 或 `AppletType_SystemApplicatio
 | **`easyrpg`** | `"sdmc:/switch/nx.rpg/cores/easyrpg.nro --nxrpg-manifest sdmc:/switch/nx.rpg/runtime/launch.json"` | C++ `main(argc, argv)` 标准解析 `--nxrpg-manifest` |
 | **`mkxp-z`** | `"sdmc:/switch/nx.rpg/cores/mkxp-z.nro --nxrpg-manifest sdmc:/switch/nx.rpg/runtime/launch.json"` | C++ `main(argc, argv)` 标准解析 `--nxrpg-manifest` |
 | **`nxjs-mvz`** | `"sdmc:/switch/nx.rpg/cores/nxjs-mvz.nro"`（**严禁附带 `argv[1]`！**） | `nx.js` 运行时会将 `Switch.argv[1]` 当作外部入口 `.js`/`.nro` 文件路径覆盖内置 `romfs:/main.js`！不传 `argv[1]` 可确保稳定启动内置 `romfs:/main.js` 并直接读取固定路径 `sdmc:/switch/nx.rpg/runtime/launch.json` |
-| **`jsc-mvz`** | `"sdmc:/switch/nx.rpg/cores/jsc-mvz.nro --nxrpg-manifest sdmc:/switch/nx.rpg/runtime/launch.json"` | 专用离线 C++20 MV/MZ 核心（见 [jsc-mvz-plan.md](cores/jsc-mvz-plan.md)），标准解析 `--nxrpg-manifest`，缺省回退读取 `sdmc:/switch/nx.rpg/runtime/launch.json`；通过 `mvzOptions.runtime` / `coreOptions.mvz.runtime` 与 `nxjs-mvz` 并存切换，`coreOptions.mvz.gfxBackend` 控制 `auto` / `gles3` / `deko3d` |
+| **`jsc-mvz`** | `sdmc:/switch/nx.rpg/cores/jsc-mvz.nro --nxrpg-manifest sdmc:/switch/nx.rpg/runtime/launch.json` | MV/MZ 默认核心，使用 JavaScriptCore LLInt、GLES3 和 wasm3。deko3d 仅供独立测试。 |
 
 ---
+
+MV/MZ 的 `mvzOptions.runtime` 缺省或为 `inherit` 时选 `jsc-mvz`，明确选择 `nxjs-mvz` 时用 V8。库缓存只记录检测结果。新清单的 `game.core` 与 `coreOptions.mvz.runtime` 一致，旧清单缺少后者时沿用 `game.core`。不新增全局字段，切换核心不改变游戏 ID 和存档目录。正式 JSC 入口只加载 `romfs:/main.js`，校验游戏目录、隔离存档、日志和返回路径。独立 `jsc-game` 使用内存临时存档，禁止放入安装包。
 
 ### 兼容性报告（仅启动器）
 
@@ -76,7 +78,7 @@ Switch 启动器仅在 `AppletType_Application` 或 `AppletType_SystemApplicatio
     "id": "sample-mv-7c8d1a",
     "title": "Sample RPG MV",
     "engine": "rmmv",
-    "core": "nxjs-mvz",
+    "core": "jsc-mvz",
     "gamePath": "sdmc:/switch/nx.rpg/games/SampleMV",
     "contentRoot": "sdmc:/switch/nx.rpg/games/SampleMV/www",
     "savePath": "sdmc:/switch/nx.rpg/saves/sample-mv-7c8d1a",
@@ -110,6 +112,7 @@ Switch 启动器仅在 `AppletType_Application` 或 `AppletType_SystemApplicatio
   },
   "coreOptions": {
     "mvz": {
+      "runtime": "jsc-mvz",
       "renderer": "auto",
       "pretendNwjs": true,
       "maxTextureSize": 4096
@@ -149,7 +152,7 @@ mkxp-z 在 SDL 事件循环结束时先登记回跳。Switch 上由 RGSS 线程�
 
 - **EasyRPG**：上游 `--log-file` 全量 Player 日志（时间戳 + Error/Warning/Info/Debug 各级行）。
 - **mkxp-z**：补丁将 `stderr`（含 `Debug()`、RGSS 脚本错误、SDL 消息）`freopen` 镜像至 `logPath`，并在启动时写入 `---- mkxp-z session start (game=<id>) ----` 横幅。
-- **nxjs-mvz**：shim 追加带 ISO 时间戳的会话开始、VFS 索引完成、插件加载进度、页面加载回调和退出记录。`files`、`statFallbacks`、`indexMs` 分别表示索引项数、额外类型查询次数和索引用时。若启动时单个同步脚本超过 30 秒，核心以 `JS_ERR` 记录脚本名并请求回跳。`SceneManager.catchException` 先记原始堆栈，退出时保留异常，不误记为正常退出。致命记录以 `[nx.rpg][FATAL]` 开头，不加时间戳，兼容旧启动器。
+- **jsc-mvz / nxjs-mvz**：共享 shim 追加带 ISO 时间戳的会话开始、VFS 索引完成、插件加载进度、页面加载回调和退出记录。`files`、`statFallbacks`、`indexMs` 分别表示索引项数、额外类型查询次数和索引用时。若启动时单个同步脚本超过 30 秒，核心以 `JS_ERR` 记录脚本名并请求回跳。`SceneManager.catchException` 先记原始堆栈，退出时保留异常，不误记为正常退出。致命记录以 `[nx.rpg][FATAL]` 开头，不加时间戳，兼容旧启动器。
 - **Launcher**：自身日志独立写入 `logs/launcher.log`，可从 SD 卡或「文件传输」读取。
 
 ## 启动前的资源检查与回退

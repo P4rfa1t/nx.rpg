@@ -161,7 +161,7 @@ LaunchPrecheckResult CoreDispatcher::precheck(
   if (memory_mode == MemoryExecutionMode::AppletRestrictedRam && is_mvz_core(target_core)) {
     // The pinned nx.js normally disables WebGL in applet mode. Standard MZ
     // also needs the Effekseer WASM renderer, unlike MV with a 2D fallback.
-    if (manifest.game.engine == EngineKind::Rmmz || manifest.core_options.mvz.renderer == "webgl2") {
+    if (target_core == CoreKind::JscMvz || manifest.game.engine == EngineKind::Rmmz || manifest.core_options.mvz.renderer == "webgl2") {
       return {LaunchPrecheckStatus::ErrorFullMemoryRequired,
               "The selected game needs full memory for WebGL2 or Effekseer WebAssembly."};
     }

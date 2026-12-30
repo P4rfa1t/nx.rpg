@@ -108,7 +108,7 @@
     },
     "mvzOptions": {
       "type": "object",
-      "description": "Advanced overrides for MV/MZ cores (nxjs-mvz and jsc-mvz).",
+      "description": "Per-game MV/MZ settings. Inherit uses jsc-mvz; nxjs-mvz explicitly selects V8.",
       "properties": {
         "runtime": {
           "type": "string",
